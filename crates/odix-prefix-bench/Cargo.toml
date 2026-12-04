@@ -1,0 +1,21 @@
+[package]
+name = "odix-prefix-bench"
+description = "Prefix-lookup benchmark across groups of ODIX and MDX dictionaries"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+odix-core.workspace = true
+mdx.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+fst.workspace = true
+memmap2.workspace = true
+rand.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

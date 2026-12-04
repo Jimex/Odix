@@ -1,0 +1,20 @@
+[package]
+name = "odix-build"
+description = "Writes ODIX dictionary files"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+odix-core.workspace = true
+anyhow.workspace = true
+fst.workspace = true
+zstd.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+xxhash-rust.workspace = true
+# ZDICT_optimizeTrainFromBuffer_fastCover with threads.
+zstd-sys = { version = "2", features = ["experimental", "zdict_builder", "zstdmt"] }
+
+[dev-dependencies]
+zstd-safe = { workspace = true, features = ["experimental"] }

@@ -1,0 +1,27 @@
+[package]
+name = "odix-tools"
+description = "MDX to ODIX converter and the ODIX vs MDX benchmark"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+zstd.workspace = true
+odix-core.workspace = true
+odix-build.workspace = true
+mdx.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rayon.workspace = true
+regex.workspace = true
+zip.workspace = true
+rand.workspace = true
+strsim.workspace = true
+uuid.workspace = true
+xxhash-rust.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-normalization.workspace = true
+
+[build-dependencies]
+cc = "1"

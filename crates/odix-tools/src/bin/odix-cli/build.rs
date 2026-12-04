@@ -1,0 +1,166 @@
+//! `odix-cli build`: MDict source text (what MdxBuilder reads) → .odix (+ resource ZIP).
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+use odix_core::format::ContentType;
+use odix_core::Odix;
+use odix_tools::convert::{convert_source, ResourcePlan};
+use odix_tools::export::{sidecar, SourceMeta};
+use odix_tools::source_text::TextSource;
+
+use crate::convert::{casefold, print_report, Flags};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Source text files, read in order: each entry is a headword line, its text, then a
+    /// line holding only </>. A text of `@@@LINK=word` makes a redirect.
+    #[arg(required = true)]
+    sources: Vec<PathBuf>,
+    /// The .odix file to write (default: beside the first source, with its name).
+    #[arg(short, long)]
+    out: Option<PathBuf>,
+    /// Take the title, description, key rules, content type and style sheet from this
+    /// settings file (as `odix-cli export` writes it). Default: <first source name>.meta.json
+    /// when it exists.
+    #[arg(long, value_name = "JSON")]
+    meta: Option<PathBuf>,
+    /// Take the same settings from an existing ODIX file.
+    #[arg(long, value_name = "ODIX", conflicts_with = "meta")]
+    like: Option<PathBuf>,
+    /// Dictionary title (default: the output file's name).
+    #[arg(long)]
+    title: Option<String>,
+    /// Description (HTML).
+    #[arg(long, conflicts_with = "description_file")]
+    description: Option<String>,
+    /// Read the description (HTML) from a file.
+    #[arg(long, value_name = "FILE")]
+    description_file: Option<PathBuf>,
+    /// MDict style sheet for compact HTML: for each style its number, opening and closing
+    /// string on three lines. Makes the entries compact HTML.
+    #[arg(long, value_name = "FILE")]
+    stylesheet: Option<PathBuf>,
+    /// What the entries are.
+    #[arg(long, value_parser = ["html", "text", "markdown"])]
+    format: Option<String>,
+    /// Languages of the dictionary, as BCP 47 tags (en, zh-Hans, …), comma separated.
+    #[arg(long, value_delimiter = ',')]
+    languages: Option<Vec<String>>,
+    #[arg(long)]
+    author: Option<String>,
+    #[arg(long)]
+    licence: Option<String>,
+    /// Resource sources for <name>.zip: MDD, MDX, ZIP files or folders (see `odix-cli res pack`).
+    #[arg(long, num_args = 1.., value_name = "SOURCE")]
+    resources: Vec<PathBuf>,
+    #[command(flatten)]
+    flags: Flags,
+}
+
+pub fn run(a: Args) -> Result<()> {
+    let first = &a.sources[0];
+    let out = a.out.clone().unwrap_or_else(|| first.with_extension("odix"));
+    a.flags.check_overwrite(&out)?;
+    let stem = out.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let out_dir = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+
+    // Settings: --like, --meta, <source>.meta.json, then the options on the command line.
+    let auto = sidecar(first, "meta.json");
+    let base: Option<SourceMeta> = if let Some(o) = &a.like {
+        let odix = Odix::open(o).with_context(|| format!("opening {}", o.display()))?;
+        Some(SourceMeta::from_odix(&odix, true))
+    } else if let Some(m) = &a.meta {
+        Some(SourceMeta::read(m)?)
+    } else if auto.is_file() {
+        println!("Settings from {}", auto.display());
+        Some(SourceMeta::read(&auto)?)
+    } else {
+        None
+    };
+    let mut meta = base.clone().unwrap_or(SourceMeta {
+        title: stem.clone(),
+        description: String::new(),
+        languages: Vec::new(),
+        author: None,
+        licence: None,
+        content: ContentType::Html,
+        compact_styles: Default::default(),
+        casefold: odix_core::CaseFold::Full,
+        strip_marks: false,
+        strip_chars: String::new(),
+        fts: true,
+    });
+    if let Some(t) = &a.title {
+        meta.title = t.clone();
+    }
+    if let Some(d) = &a.description {
+        meta.description = d.clone();
+    }
+    if let Some(f) = &a.description_file {
+        meta.description = odix_tools::source_text::read_text(f)?;
+    }
+    if let Some(f) = &a.stylesheet {
+        meta.compact_styles = odix_tools::convert::parse_stylesheet(&odix_tools::source_text::read_text(f)?);
+        if meta.compact_styles.is_empty() {
+            anyhow::bail!("{}: no styles found (each style is its number, opening and closing string on three lines)", f.display());
+        }
+        meta.content = ContentType::HtmlCompact;
+    }
+    if let Some(f) = &a.format {
+        meta.content = match f.as_str() {
+            "text" => ContentType::Text,
+            "markdown" => ContentType::Markdown,
+            _ if !meta.compact_styles.is_empty() => ContentType::HtmlCompact,
+            _ => ContentType::Html,
+        };
+        if meta.content != ContentType::HtmlCompact {
+            meta.compact_styles.clear();
+        }
+    }
+    if let Some(l) = &a.languages {
+        meta.languages = l.iter().map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect();
+    }
+    if a.author.is_some() {
+        meta.author = a.author.clone();
+    }
+    if a.licence.is_some() {
+        meta.licence = a.licence.clone();
+    }
+
+    let mut o = a.flags.options();
+    o.casefold = a.flags.casefold.as_deref().map(casefold).unwrap_or(meta.casefold);
+    o.casefold_from_source = false;
+    // Accents are only ever removed for a file made that way before (its settings file says so).
+    o.strip_marks = meta.strip_marks;
+    o.strip_chars = a.flags.strip_chars.clone().unwrap_or_else(|| meta.strip_chars.clone());
+    o.settings.fts = !a.flags.no_fts && meta.fts;
+    o.languages = meta.languages.clone();
+    o.author = meta.author.clone();
+    o.licence = meta.licence.clone();
+
+    let src = TextSource::open(&a.sources, meta.to_header())?;
+    for w in &src.warnings {
+        eprintln!("warning: {w}");
+    }
+    for r in &a.resources {
+        if !r.exists() {
+            anyhow::bail!("resource source {} not found", r.display());
+        }
+    }
+    let start = std::time::Instant::now();
+    let r = convert_source(&src, &stem, &ResourcePlan::Sources(a.resources.clone()), &out_dir, &o)?;
+    let total = start.elapsed().as_secs_f64();
+    let label = a.sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+    print_report(&format!("Built {} from {label}", out.display()), Path::new(first), &r, total, &a.flags, false)?;
+    if let Some(v) = &r.verify {
+        if v.lookup_failures + v.body_mismatches + v.redirect_failures > 0 {
+            anyhow::bail!("the check against the source found problems (see above)");
+        }
+    }
+    Ok(())
+}

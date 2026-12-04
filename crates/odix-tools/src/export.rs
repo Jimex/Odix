@@ -1,0 +1,200 @@
+//! ODIX → MDict source text (see [`crate::source_text`]), and the dictionary settings
+//! that go with it (`<name>.meta.json`), so `odix-cli build` can make the same dictionary again.
+
+use std::collections::BTreeMap;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use odix_core::format::ContentType;
+use odix_core::{CaseFold, Odix};
+
+use crate::links;
+use crate::source_text::END;
+
+/// What `odix-cli build` needs besides the entries: written by `odix-cli export` as `<name>.meta.json`,
+/// or taken from an existing ODIX file with `--like`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SourceMeta {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licence: Option<String>,
+    pub content: ContentType,
+    /// MDict compact HTML style sheet: marker number → [opening, closing], links as in the source.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub compact_styles: BTreeMap<String, [String; 2]>,
+    pub casefold: CaseFold,
+    #[serde(default)]
+    pub strip_marks: bool,
+    /// Characters ignored in keys, as an array of one-character strings (a string is read too).
+    #[serde(default, with = "odix_core::normalize::char_list")]
+    pub strip_chars: String,
+    /// Whether the dictionary has a full-text index.
+    #[serde(default = "yes")]
+    pub fts: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl SourceMeta {
+    /// The settings of an ODIX file, with links in the style sheet turned back into source links
+    /// when `source_links` is set.
+    pub fn from_odix(odix: &Odix, source_links: bool) -> SourceMeta {
+        let m = &odix.meta;
+        let fix = |s: &str| if source_links { links::unrewrite(s).into_owned() } else { s.to_owned() };
+        SourceMeta {
+            title: m.title.clone(),
+            description: m.description.clone(),
+            languages: m.languages.clone(),
+            author: m.author.clone(),
+            licence: m.licence.clone(),
+            content: m.content,
+            compact_styles: m.compact_styles.iter().map(|(k, [o, c])| (k.clone(), [fix(o), fix(c)])).collect(),
+            casefold: m.normalization.casefold,
+            strip_marks: m.normalization.strip_marks,
+            strip_chars: m.normalization.strip_chars.clone(),
+            fts: m.fts.is_some(),
+        }
+    }
+
+    pub fn read(path: &Path) -> Result<SourceMeta> {
+        let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_str(&s).with_context(|| format!("{} is not a dictionary settings file", path.display()))
+    }
+
+    /// The MDict header attributes the converter reads: Title, Description, Format, Compact, StyleSheet.
+    pub fn to_header(&self) -> BTreeMap<String, String> {
+        let mut h = BTreeMap::new();
+        h.insert("Title".into(), self.title.clone());
+        if !self.description.is_empty() {
+            h.insert("Description".into(), self.description.clone());
+        }
+        let format = match self.content {
+            ContentType::Text => "Text",
+            ContentType::Markdown => "Markdown",
+            ContentType::Html | ContentType::HtmlCompact => "Html",
+        };
+        h.insert("Format".into(), format.into());
+        if !self.compact_styles.is_empty() {
+            h.insert("Compact".into(), "Yes".into());
+            h.insert("StyleSheet".into(), stylesheet_text(&self.compact_styles));
+        }
+        h
+    }
+}
+
+/// An MDict style sheet: for each style, its number, opening and closing string on three lines.
+pub fn stylesheet_text(styles: &BTreeMap<String, [String; 2]>) -> String {
+    let mut v: Vec<(u32, &[String; 2])> = styles.iter().filter_map(|(k, x)| k.parse().ok().map(|n| (n, x))).collect();
+    v.sort_by_key(|x| x.0);
+    v.iter().map(|(n, [o, c])| format!("{n}\n{o}\n{c}\n")).collect()
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportOptions {
+    /// Turn `res://` links back into the relative and `sound://` links MDict uses.
+    pub source_links: bool,
+    /// Put the page head (style sheet and script links moved out of the entries) back at
+    /// the start of every entry, as MDict sources have them.
+    pub page_head: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        ExportOptions { source_links: true, page_head: true }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ExportReport {
+    pub entries: usize,
+    pub pages: usize,
+    pub redirects: usize,
+    /// Entries with a line that is only `</>`, which can't be written as source text.
+    pub unsafe_bodies: Vec<String>,
+    pub text_path: PathBuf,
+    pub meta_path: PathBuf,
+    pub stylesheet_path: Option<PathBuf>,
+    pub bytes: u64,
+}
+
+/// `<out>` (UTF-8, CRLF between lines) with every entry and every variant or redirect key
+/// as an `@@@LINK=` entry, `<out stem>.meta.json`, and for compact HTML `<out stem>.stylesheet.txt`.
+pub fn export_text(odix: &Odix, out: &Path, opts: &ExportOptions) -> Result<ExportReport> {
+    let mut rep = ExportReport { text_path: out.to_path_buf(), ..Default::default() };
+    let is_html = matches!(odix.meta.content, ContentType::Html | ContentType::HtmlCompact);
+    let links = opts.source_links && is_html;
+    let tm = odix.templates()?.clone();
+    let head = if opts.page_head && is_html { tm.page_head.clone() } else { String::new() };
+    let fix = |s: String| if links { links::unrewrite(&s).into_owned() } else { s };
+    let head = fix(head);
+
+    let tmp = PathBuf::from(format!("{}.tmp", out.display()));
+    let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+    let mut w = BufWriter::with_capacity(1 << 20, file);
+    let n = odix.entry_count();
+    let pages = odix.meta.page_count.min(n);
+    let mut headwords = Vec::with_capacity(n as usize);
+    for id in 0..n {
+        let hw = odix.headword(id)?;
+        let raw = String::from_utf8_lossy(&odix.entry_raw(id)?).into_owned();
+        let mut body = String::with_capacity(head.len() + tm.entry_header.len() + raw.len() + tm.entry_footer.len());
+        body.push_str(&head);
+        body.push_str(&fix(format!("{}{raw}{}", tm.entry_header, tm.entry_footer)));
+        if body.lines().any(|l| l.trim_end() == END) {
+            rep.unsafe_bodies.push(hw.clone());
+            body = body.lines().map(|l| if l.trim_end() == END { "&lt;/&gt;" } else { l }).collect::<Vec<_>>().join("\r\n");
+        }
+        write!(w, "{}\r\n{body}\r\n{END}\r\n", hw.replace(['\r', '\n'], " "))?;
+        if id >= n - pages {
+            rep.pages += 1;
+        } else {
+            rep.entries += 1;
+        }
+        headwords.push(hw);
+    }
+    let mut redirects: Vec<(String, u32)> = Vec::new();
+    odix.for_each_variant(|key, id| redirects.push((key.to_owned(), id)))?;
+    for (key, id) in redirects {
+        let target = &headwords[id as usize];
+        if key == *target {
+            continue;
+        }
+        write!(w, "{}\r\n@@@LINK={target}\r\n{END}\r\n", key.replace(['\r', '\n'], " "))?;
+        rep.redirects += 1;
+    }
+    let f = w.into_inner().map_err(|e| e.into_error())?;
+    f.sync_all()?;
+    drop(f);
+    if out.exists() {
+        std::fs::remove_file(out)?;
+    }
+    std::fs::rename(&tmp, out)?;
+    rep.bytes = std::fs::metadata(out)?.len();
+
+    let meta = SourceMeta::from_odix(odix, links);
+    rep.meta_path = sidecar(out, "meta.json");
+    std::fs::write(&rep.meta_path, serde_json::to_string_pretty(&meta)?)?;
+    if !meta.compact_styles.is_empty() {
+        let p = sidecar(out, "stylesheet.txt");
+        std::fs::write(&p, stylesheet_text(&meta.compact_styles).replace('\n', "\r\n"))?;
+        rep.stylesheet_path = Some(p);
+    }
+    Ok(rep)
+}
+
+/// `dir/name.txt` → `dir/name.<suffix>`.
+pub fn sidecar(text_path: &Path, suffix: &str) -> PathBuf {
+    let stem = text_path.file_stem().unwrap_or_default().to_string_lossy();
+    text_path.with_file_name(format!("{stem}.{suffix}"))
+}

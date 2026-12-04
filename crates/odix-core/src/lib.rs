@@ -1,0 +1,24 @@
+//! ODIX dictionary format: the reader core shared by the Android and Windows apps.
+//!
+//! The format is described in "ODIX Dictionary Format — Spec v0.1". This crate
+//! holds the on-disk constants, the key normalization and tokenizer profiles,
+//! the reader (lookup, prefix, fuzzy, full-text search) and the HTML rendering.
+//! The writer lives in `odix-build`.
+
+pub mod bitpack;
+pub mod error;
+pub mod format;
+pub mod fts;
+mod lev;
+pub mod memtrace;
+pub mod normalize;
+pub mod reader;
+pub mod render;
+pub mod text;
+pub mod varint;
+
+pub use error::{Error, Result};
+pub use format::{ContentType, Meta};
+pub use normalize::{CaseFold, NormProfile};
+pub use reader::{Hit, KeyMatch, Odix};
+pub use render::Templates;

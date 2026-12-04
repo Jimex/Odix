@@ -1,0 +1,17 @@
+[package]
+name = "odix-ffi"
+description = "JNI bindings of the ODIX reader and converter for the Android app (cn.jimex.dict.engine.odix.OdixNative)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+odix-core.workspace = true
+odix-tools = { path = "../odix-tools" }
+anyhow.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+jni = { version = "0.21", default-features = false }

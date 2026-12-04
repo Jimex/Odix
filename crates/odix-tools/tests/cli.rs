@@ -1,0 +1,515 @@
+//! The `odix-cli` command: convert, info, verify and res run as a user would run them.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn data() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data")
+}
+
+fn odix(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_odix-cli")).args(args).output().expect("running odix-cli")
+}
+
+fn ok(args: &[&str]) -> String {
+    let o = odix(args);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "odix {args:?} failed:\n{out}\n{}", String::from_utf8_lossy(&o.stderr));
+    out
+}
+
+fn fails(args: &[&str]) -> String {
+    let o = odix(args);
+    assert!(!o.status.success(), "odix {args:?} should have failed");
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+/// Test_Link.mdx (with redirects) copied into `dir` and converted next to itself.
+fn converted(dir: &Path) -> (PathBuf, PathBuf) {
+    let mdx = dir.join("Test_Link.mdx");
+    std::fs::copy(data().join("Test_Link.mdx"), &mdx).unwrap();
+    ok(&["convert", s(&mdx), "--level", "3", "--no-resources"]);
+    let o = dir.join("Test_Link.odix");
+    assert!(o.is_file());
+    (mdx, o)
+}
+
+#[test]
+fn convert_info_verify() {
+    let dir = tempdir::Dir::new("cli-convert");
+    let (mdx, o) = converted(dir.path());
+
+    let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(&o), "--json"])).unwrap();
+    assert_eq!(v["format"], "ODIX 1.0");
+    assert!(v["entries"].as_u64().unwrap() > 0);
+    assert!(v["sections"].as_array().unwrap().iter().any(|x| x["name"] == "KEYS"));
+    assert_eq!(v["meta"]["normalization"]["name"], "odix-norm-1");
+    assert!(ok(&["info", s(&o)]).contains("ODIX 1.0"));
+
+    let out = ok(&["verify", s(&o), "--against", s(&mdx)]);
+    assert!(out.contains("variant keys checked") && out.trim_end().ends_with("OK"), "{out}");
+    ok(&["verify", s(&o), "--quick"]);
+}
+
+/// `odix-cli convert`: keys lose only the characters given with --strip-chars; the MDX's
+/// StripKey is reported and ignored, its KeyCaseSensitive followed.
+#[test]
+fn convert_key_rules() {
+    let dir = tempdir::Dir::new("cli-keyrules");
+    let run = |name: &str, extra: &[&str]| -> (String, serde_json::Value) {
+        let w = dir.path().join(format!("{name}{}", extra.len()));
+        std::fs::create_dir_all(&w).unwrap();
+        let mdx = w.join(format!("{name}.mdx"));
+        std::fs::copy(data().join(format!("{name}.mdx")), &mdx).unwrap();
+        let mut args = vec!["convert", s(&mdx), "--level", "3", "--no-resources"];
+        args.extend_from_slice(extra);
+        let out = ok(&args);
+        let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(&mdx.with_extension("odix")), "--json"])).unwrap();
+        (out, v["meta"]["normalization"].clone())
+    };
+    let (out, n) = run("StripKey", &[]);
+    assert!(out.contains("MDX StripKey        Yes (ignored"), "{out}");
+    assert!(out.contains("KeyCaseSensitive No (followed)"), "{out}");
+    assert_eq!((&n["strip_chars"], &n["strip_marks"], &n["casefold"]), (&serde_json::json!([]), &serde_json::json!(false), &serde_json::json!("full")), "{n}");
+
+    let (_, n) = run("StripKey", &["--strip-chars", "-_'’"]);
+    assert_eq!(n["strip_chars"], serde_json::json!(["-", "_", "'", "’"]), "{n}");
+    assert_eq!(n["strip_marks"], false);
+
+    let (out, n) = run("NoStripKey", &["--casefold", "none"]);
+    assert!(out.contains("(overridden by --casefold)"), "{out}");
+    assert_eq!(n["casefold"], "none");
+}
+
+/// One KEYS index: entries sharing a key are all found, the one spelled as typed first;
+/// a key the characters would empty is kept whole; dangling redirects get hints only.
+#[test]
+fn shared_keys_ranking_and_fallbacks() {
+    let dir = tempdir::Dir::new("cli-ranking");
+    let d = dir.path();
+    let txt = d.join("rank.txt");
+    std::fs::write(
+        &txt,
+        concat!(
+            "email
+<p>email</p>
+</>
+",
+            "e-mail
+<p>e-mail</p>
+</>
+",
+            "E-Mail
+<p>E-Mail</p>
+</>
+",
+            "insight
+<p>insight</p>
+</>
+",
+            "in/within sight
+<p>in/within sight</p>
+</>
+",
+            "in sight
+@@@LINK=in/within sight
+</>
+",
+            "-
+<p>dash</p>
+</>
+",
+            "o.k.
+<p>o.k.</p>
+</>
+",
+            "okay
+@@@LINK=OK
+</>
+",
+        ),
+    )
+    .unwrap();
+    let o = d.join("rank.odix");
+    let out = ok(&["build", s(&txt), "-o", s(&o), "--level", "3", "--strip-chars", "-/ "]);
+    assert!(out.contains("empty-key fallbacks 1"), "{out}");
+    assert!(out.contains("redirect hints      1 dangling"), "{out}");
+    assert!(out.contains("okay → OK: only \"o.k.\" matches"), "{out}");
+    let heads = |w: &str| -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(&ok(&["lookup", s(&o), w, "--json"])).unwrap();
+        v.as_array().unwrap().iter().map(|x| x["headword"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(heads("e-mail"), ["e-mail", "E-Mail", "email"]);
+    assert_eq!(heads("email"), ["email", "E-Mail", "e-mail"]);
+    assert_eq!(heads("E-MAIL"), ["E-Mail", "e-mail", "email"]);
+    assert_eq!(heads("insight"), ["insight", "in/within sight"]);
+    assert_eq!(heads("in sight"), ["in/within sight", "insight"]);
+    assert_eq!(heads("-"), ["-"]);
+    assert_eq!(heads("okay"), Vec::<String>::new());
+    // Periods are not ignored unless listed.
+    assert_eq!(heads("ok"), Vec::<String>::new());
+    assert_eq!(heads("O.K."), ["o.k."]);
+    // The word list shows redirect spellings, as the app does.
+    let v: serde_json::Value = serde_json::from_str(&ok(&["lookup", s(&o), "in s", "--prefix", "10", "--json"])).unwrap();
+    let rows: Vec<&str> = v.as_array().unwrap().iter().map(|x| x["display"].as_str().unwrap()).collect();
+    assert_eq!(rows, ["insight", "in sight"], "{v}");
+}
+
+#[test]
+fn verify_finds_a_damaged_file() {
+    let dir = tempdir::Dir::new("cli-damaged");
+    let (_, o) = converted(dir.path());
+    let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(&o), "--json"])).unwrap();
+    let blks = v["sections"].as_array().unwrap().iter().find(|x| x["name"] == "BLKS").unwrap();
+    let at = (blks["offset"].as_u64().unwrap() + blks["length"].as_u64().unwrap() / 2) as usize;
+    let mut raw = std::fs::read(&o).unwrap();
+    raw[at] ^= 0xff;
+    std::fs::write(&o, raw).unwrap();
+    let out = fails(&["verify", s(&o)]);
+    assert!(out.contains("BLKS"), "{out}");
+}
+
+#[test]
+fn resource_packages() {
+    let dir = tempdir::Dir::new("cli-res");
+    let d = dir.path();
+    let (_, o) = converted(d);
+
+    let src = d.join("src");
+    std::fs::create_dir_all(src.join("img")).unwrap();
+    std::fs::write(src.join("style.css"), "b{color:red}").unwrap();
+    std::fs::write(src.join("img").join("Pic.PNG"), [137u8, 80, 78, 71]).unwrap();
+
+    // --for: <name>.zip beside the ODIX file, with its UUID.
+    let out = ok(&["res", "pack", s(&src), "--for", s(&o)]);
+    let zip = d.join("Test_Link.zip");
+    assert!(zip.is_file() && out.contains("2 files"), "{out}");
+    let listed: serde_json::Value = serde_json::from_str(&ok(&["res", "list", s(&zip), "--json"])).unwrap();
+    let mut names: Vec<&str> = listed.as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["img/Pic.PNG", "style.css"]);
+    ok(&["res", "verify", s(&zip), "--for", s(&o)]);
+    assert!(ok(&["info", s(&o)]).contains("UUID matches"));
+    ok(&["verify", s(&o)]);
+
+    // No overwrite without --force; a ZIP with another UUID fails the check.
+    fails(&["res", "pack", s(&src), "--for", s(&o)]);
+    let other = d.join("other.zip");
+    ok(&["res", "pack", s(&src), "-o", s(&other), "--uuid", "00000000-0000-0000-0000-000000000000"]);
+    assert!(fails(&["res", "verify", s(&other), "--for", s(&o)]).contains("does NOT match"));
+
+    // Earlier sources win; the ZIP is a source too.
+    let src2 = d.join("src2");
+    std::fs::create_dir_all(&src2).unwrap();
+    std::fs::write(src2.join("style.css"), "b{color:blue}").unwrap();
+    std::fs::write(src2.join("new.js"), "1").unwrap();
+    let merged = d.join("merged.zip");
+    let out = ok(&["res", "pack", s(&src2), s(&zip), "-o", s(&merged)]);
+    assert!(out.contains("3 files") && out.contains("1 duplicates"), "{out}");
+    let x = d.join("x");
+    ok(&["res", "extract", s(&merged), "-o", s(&x)]);
+    assert_eq!(std::fs::read_to_string(x.join("style.css")).unwrap(), "b{color:blue}");
+    assert!(x.join("img").join("Pic.PNG").is_file());
+}
+
+#[test]
+fn extract_leaves_out_unsafe_names() {
+    let dir = tempdir::Dir::new("cli-unsafe");
+    let d = dir.path();
+    let zip_path = d.join("evil.zip");
+    {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let opt = zip::write::SimpleFileOptions::default();
+        for name in ["../escape.txt", "ok/fine.txt", "C:/abs.txt"] {
+            z.start_file(name, opt).unwrap();
+            z.write_all(b"x").unwrap();
+        }
+        z.finish().unwrap();
+    }
+    let out = d.join("out");
+    let text = ok(&["res", "extract", s(&zip_path), "-o", s(&out)]);
+    assert!(text.contains("1 files written") && text.contains("2 unsafe names"), "{text}");
+    assert!(out.join("ok").join("fine.txt").is_file());
+    assert!(!d.join("escape.txt").exists());
+}
+
+/// Every test dictionary: convert, export, build from the export (settings from the
+/// .meta.json beside it), export again: the two exports are the same text.
+#[test]
+fn export_and_build_round_trip() {
+    let dir = tempdir::Dir::new("cli-roundtrip");
+    let d = dir.path();
+    let mut names: Vec<PathBuf> = std::fs::read_dir(data()).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "mdx")).collect();
+    names.sort();
+    assert_eq!(names.len(), 7);
+    for (i, mdx) in names.iter().enumerate() {
+        let w = d.join(i.to_string());
+        std::fs::create_dir_all(&w).unwrap();
+        let copy = w.join(mdx.file_name().unwrap());
+        std::fs::copy(mdx, &copy).unwrap();
+        ok(&["convert", s(&copy), "--level", "3", "--no-resources"]);
+        let a = copy.with_extension("odix");
+        let txt = w.join("a.txt");
+        ok(&["export", s(&a), "-o", s(&txt)]);
+        let b = w.join("b.odix");
+        ok(&["build", s(&txt), "-o", s(&b), "--level", "3"]);
+        let txt2 = w.join("b.txt");
+        ok(&["export", s(&b), "-o", s(&txt2)]);
+        assert_eq!(std::fs::read_to_string(&txt).unwrap(), std::fs::read_to_string(&txt2).unwrap(), "{}", mdx.display());
+        let (ia, ib): (serde_json::Value, serde_json::Value) =
+            (serde_json::from_str(&ok(&["info", s(&a), "--json"])).unwrap(), serde_json::from_str(&ok(&["info", s(&b), "--json"])).unwrap());
+        assert_eq!((&ia["entries"], &ia["keys"]), (&ib["entries"], &ib["keys"]), "{}", mdx.display());
+        for k in ["title", "content", "normalization", "compact_styles"] {
+            assert_eq!(ia["meta"][k], ib["meta"][k], "{} {k}", mdx.display());
+        }
+        ok(&["verify", s(&b)]);
+    }
+}
+
+#[test]
+fn build_from_source_text() {
+    let dir = tempdir::Dir::new("cli-build");
+    let d = dir.path();
+    let txt = d.join("mini.txt");
+    std::fs::write(
+        &txt,
+        concat!(
+            "apple\r\n<link rel=\"stylesheet\" href=\"mini.css\"><b>apple</b> <a href=\"sound://snd/apple.mp3\">♪</a><img src=\"img/apple.png\">\r\n</>\r\n",
+            "Apples\r\n@@@LINK=apple\r\n</>\r\n",
+            "café\r\n<link rel=\"stylesheet\" href=\"mini.css\"><b>café</b> see <a href=\"entry://apple\">apple</a>\r\n</>\r\n",
+        ),
+    )
+    .unwrap();
+    let res = d.join("res");
+    std::fs::create_dir_all(res.join("img")).unwrap();
+    std::fs::write(res.join("mini.css"), "b{color:red}").unwrap();
+    std::fs::write(res.join("img").join("apple.png"), [137u8, 80, 78, 71]).unwrap();
+
+    let out = ok(&["build", s(&txt), "--title", "Mini", "--strip-chars", "-", "--languages", "en,fr", "--resources", s(&res)]);
+    assert!(out.contains("0 lookup failures") && out.contains("1 redirects"), "{out}");
+    let o = d.join("mini.odix");
+    let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(&o), "--json"])).unwrap();
+    assert_eq!(v["meta"]["title"], "Mini");
+    assert_eq!(v["meta"]["languages"], serde_json::json!(["en", "fr"]));
+    assert_eq!(v["meta"]["normalization"]["strip_marks"], false);
+    assert_eq!(v["meta"]["normalization"]["strip_chars"], serde_json::json!(["-"]));
+    assert_eq!(v["entries"], 2);
+    assert_eq!(v["resource_zips"][0]["uuid_matches"], true);
+    ok(&["verify", s(&o)]);
+    // Without --force the file is kept.
+    assert!(fails(&["build", s(&txt)]).contains("--force"));
+
+    // Export: head links back in every entry, source links restored, the redirect kept.
+    let back = d.join("back.txt");
+    ok(&["export", s(&o), "-o", s(&back)]);
+    let t = std::fs::read_to_string(&back).unwrap();
+    assert!(t.contains("apple\r\n<link rel=\"stylesheet\" href=\"mini.css\"><b>apple</b> <a href=\"sound://snd/apple.mp3\">♪</a><img src=\"img/apple.png\">\r\n</>\r\n"), "{t}");
+    assert!(t.contains("Apples\r\n@@@LINK=apple\r\n</>\r\n"), "{t}");
+    let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.join("back.meta.json")).unwrap()).unwrap();
+    assert_eq!((&meta["title"], &meta["strip_chars"]), (&serde_json::json!("Mini"), &serde_json::json!(["-"])));
+}
+
+#[test]
+fn build_compact_and_text() {
+    let dir = tempdir::Dir::new("cli-compact");
+    let d = dir.path();
+    let txt = d.join("c.txt");
+    std::fs::write(&txt, "one\n`1`first`2` line\n</>\ntwo\n`1`second`2`\n</>\n").unwrap();
+    let css = d.join("c.style.txt");
+    std::fs::write(&css, "1\n<b>\n</b>\n2\n<i>\n</i>\n").unwrap();
+    ok(&["build", s(&txt), "--stylesheet", s(&css)]);
+    let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(&d.join("c.odix")), "--json"])).unwrap();
+    assert_eq!(v["meta"]["content"], "html-compact");
+    assert_eq!(v["meta"]["compact_styles"]["1"], serde_json::json!(["<b>", "</b>"]));
+
+    let plain = d.join("p.txt");
+    std::fs::write(&plain, "word\nline one\nline two\n</>\n").unwrap();
+    ok(&["build", s(&plain), "--format", "text"]);
+    let back = d.join("p2.txt");
+    ok(&["export", s(&d.join("p.odix")), "-o", s(&back)]);
+    assert_eq!(std::fs::read_to_string(&back).unwrap(), "word\r\nline one\nline two\r\n</>\r\n");
+
+    let bad = d.join("bad.txt");
+    std::fs::write(&bad, b"w\n\xb4\xca\n</>\n").unwrap();
+    assert!(fails(&["build", s(&bad)]).contains("not UTF-8"));
+}
+
+/// A small dictionary for the merge tests: a head link, homographs, a redirect and a resource.
+fn merge_base(d: &Path) -> PathBuf {
+    let txt = d.join("base.txt");
+    std::fs::write(
+        &txt,
+        concat!(
+            "bank\n<link rel=\"stylesheet\" href=\"d.css\">bank (river)\n</>\n",
+            "bank\n<link rel=\"stylesheet\" href=\"d.css\">bank (money)\n</>\n",
+            "cat\n<link rel=\"stylesheet\" href=\"d.css\">a cat <img src=\"cat.png\">\n</>\n",
+            "dog\n<link rel=\"stylesheet\" href=\"d.css\">a dog\n</>\n",
+            "kitty\n@@@LINK=cat\n</>\n",
+        ),
+    )
+    .unwrap();
+    let res = d.join("res");
+    std::fs::create_dir_all(&res).unwrap();
+    std::fs::write(res.join("d.css"), "b{}").unwrap();
+    std::fs::write(res.join("cat.png"), [1u8, 2, 3]).unwrap();
+    let o = d.join("base.odix");
+    ok(&["build", s(&txt), "--level", "3", "--resources", s(&res)]);
+    o
+}
+
+fn lookup(o: &Path, w: &str) -> Vec<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_str(&ok(&["lookup", s(o), w, "--json", "--html"])).unwrap();
+    v.as_array().unwrap().clone()
+}
+
+fn htmls(o: &Path, w: &str) -> Vec<String> {
+    lookup(o, w).iter().map(|x| x["html"].as_str().unwrap().to_owned()).collect()
+}
+
+fn uuid(o: &Path) -> String {
+    let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(o), "--json"])).unwrap();
+    v["uuid"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn merge_source_text() {
+    let dir = tempdir::Dir::new("cli-merge-text");
+    let d = dir.path();
+    let o = merge_base(d);
+    let id = uuid(&o);
+    let meta = |o: &Path| -> serde_json::Value { serde_json::from_str::<serde_json::Value>(&ok(&["info", s(o), "--json"])).unwrap()["meta"].clone() };
+    let m0 = meta(&o);
+    assert!(m0.get("modified").is_none(), "a new file has no modified date");
+    let patch = d.join("p.txt");
+    std::fs::write(
+        &patch,
+        concat!(
+            "dog\n<b>a loyal dog</b> <img src=\"dog.png\">\n</>\n",
+            "emu\nan emu\n</>\n",
+            "puppy\n@@@LINK=dog\n</>\n",
+            "kitty\n@@@DELETE\n</>\n",
+        ),
+    )
+    .unwrap();
+    let extra = d.join("extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    std::fs::write(extra.join("dog.png"), [9u8]).unwrap();
+
+    let out = ok(&["merge", s(&o), s(&patch), "--level", "3", "--resources-add", s(&extra)]);
+    assert!(out.contains("1 replaced, 1 added, 0 deleted") && out.contains("1 redirects added, 1 removed"), "{out}");
+    assert_eq!(htmls(&o, "dog"), ["<b>a loyal dog</b> <img src=\"res://dog.png\">"]);
+    assert_eq!(htmls(&o, "puppy"), htmls(&o, "dog"));
+    assert_eq!(htmls(&o, "emu"), ["an emu"]);
+    assert!(lookup(&o, "kitty").is_empty());
+    assert_eq!(htmls(&o, "bank").len(), 2);
+    // Same file identity, its ZIP has the new file and still pairs, the old file is kept.
+    assert_eq!(uuid(&o), id);
+    // When and from what it was made stay; the merge is dated and noted.
+    let m1 = meta(&o);
+    assert_eq!(m1["created"], m0["created"]);
+    assert_eq!(m1["source"]["file"], m0["source"]["file"]);
+    assert!(m1["modified"].as_str().unwrap().ends_with('Z'));
+    let merges = m1["source"]["merges"].as_array().unwrap();
+    assert_eq!(merges.len(), 1);
+    assert_eq!((&merges[0]["replaced"], &merges[0]["added"], &merges[0]["patches"]), (&serde_json::json!(1), &serde_json::json!(1), &serde_json::json!(["p.txt"])));
+    assert!(ok(&["info", s(&o)]).contains("(1 merges noted)"));
+    assert!(d.join("base.odix.bak").is_file() && d.join("base.zip.bak").is_file());
+    ok(&["res", "verify", s(&d.join("base.zip")), "--for", s(&o)]);
+    assert!(ok(&["res", "list", s(&d.join("base.zip"))]).contains("dog.png"));
+    ok(&["verify", s(&o)]);
+    // Unchanged entries keep their head link (exported back in front of them).
+    let back = d.join("back.txt");
+    ok(&["export", s(&o), "-o", s(&back)]);
+    assert!(std::fs::read_to_string(&back).unwrap().contains("cat\r\n<link rel=\"stylesheet\" href=\"d.css\">a cat"));
+
+    // A second merge adds to the notes and keeps the created date.
+    let p2 = d.join("p2.txt");
+    std::fs::write(&p2, "emu\na large emu\n</>\n").unwrap();
+    ok(&["merge", s(&o), s(&p2), "--level", "3"]);
+    let m2 = meta(&o);
+    assert_eq!(m2["created"], m0["created"]);
+    assert_eq!(m2["source"]["merges"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn merge_json_lines() {
+    let dir = tempdir::Dir::new("cli-merge-json");
+    let d = dir.path();
+    let o = merge_base(d);
+    let cat_hash = lookup(&o, "cat")[0]["base_hash"].as_str().unwrap().to_owned();
+    let p = d.join("p.jsonl");
+    let lines = [
+        serde_json::json!({"op": "replace", "headword": "cat", "html": "a new cat", "base_hash": cat_hash}),
+        serde_json::json!({"op": "replace", "headword": "dog", "html": "stale edit", "base_hash": "0000000000000000"}),
+        serde_json::json!({"op": "delete", "headword": "bank", "index": 1}),
+        serde_json::json!({"op": "note-after", "headword": "bank", "html": "<p>note</p>"}),
+        serde_json::json!({"op": "add", "headword": "bank", "html": "bank (aviation)"}),
+        serde_json::json!({"op": "redirect", "key": "hound", "target": "dog"}),
+        serde_json::json!({"op": "unlink", "key": "kitty"}),
+        serde_json::json!({"op": "delete", "headword": "nothing"}),
+    ];
+    std::fs::write(&p, lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n")).unwrap();
+
+    // A dry run and a strict run write nothing.
+    let before = std::fs::read(&o).unwrap();
+    let out = ok(&["merge", s(&o), s(&p), "--dry-run"]);
+    assert!(out.contains("not found: delete \"nothing\"") && out.contains("conflict"), "{out}");
+    assert!(fails(&["merge", s(&o), s(&p), "--strict"]).contains("--strict"));
+    assert_eq!(std::fs::read(&o).unwrap(), before);
+    assert!(!d.join("base.odix.bak").exists());
+
+    let out = ok(&["merge", s(&o), s(&p), "--level", "3", "--no-backup"]);
+    assert!(out.contains("1 replaced, 1 added, 1 deleted, 1 notes; 1 redirects added, 1 removed"), "{out}");
+    assert!(!d.join("base.odix.bak").exists());
+    assert_eq!(htmls(&o, "cat"), ["a new cat"]);
+    assert_eq!(htmls(&o, "dog"), ["a dog"], "the stale edit is skipped");
+    let banks = htmls(&o, "bank");
+    assert_eq!(banks.len(), 2, "{banks:?}");
+    assert!(banks.iter().any(|b| b == "bank (river)<p>note</p>"), "{banks:?}");
+    assert!(banks.iter().any(|b| b == "bank (aviation)"), "{banks:?}");
+    assert_eq!(htmls(&o, "hound"), ["a dog"]);
+    assert!(lookup(&o, "kitty").is_empty());
+
+    // --force applies the stale edit; -o writes elsewhere and leaves the file alone.
+    let p2 = d.join("p2.jsonl");
+    std::fs::write(&p2, lines[1].to_string()).unwrap();
+    let other = d.join("other").join("copy.odix");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    ok(&["merge", s(&o), s(&p2), "--force", "-o", s(&other), "--level", "3"]);
+    assert_eq!(htmls(&other, "dog"), ["stale edit"]);
+    assert_eq!(htmls(&o, "dog"), ["a dog"]);
+    // In another folder the resources come along, paired with the same UUID.
+    assert_eq!(uuid(&other), uuid(&o));
+    ok(&["res", "verify", s(&other.with_extension("zip")), "--for", s(&other)]);
+    ok(&["verify", s(&other)]);
+}
+
+mod tempdir {
+    use std::path::{Path, PathBuf};
+
+    /// A folder under the system temp folder, deleted on drop.
+    pub struct Dir(PathBuf);
+
+    impl Dir {
+        pub fn new(tag: &str) -> Dir {
+            let p = std::env::temp_dir().join(format!("odix-cli-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Dir(p)
+        }
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}

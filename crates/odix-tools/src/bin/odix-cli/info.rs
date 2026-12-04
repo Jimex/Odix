@@ -1,0 +1,133 @@
+//! `odix-cli info`: what is in an ODIX file, without decoding the entries.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+use odix_core::format::resource_zip_uuid;
+use odix_core::Odix;
+use odix_tools::resources::zip_comment;
+
+use crate::mb;
+
+#[derive(clap::Args)]
+pub struct Args {
+    odix: PathBuf,
+    /// Print everything as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+/// The resource ZIPs a dictionary uses: the ones META lists, or `<name>.zip` beside it.
+pub fn resource_zips(path: &Path, odix: &Odix) -> Vec<PathBuf> {
+    if odix.meta.resources.is_empty() {
+        let p = path.with_extension("zip");
+        if p.is_file() {
+            return vec![p];
+        }
+        return Vec::new();
+    }
+    odix.meta.resources.iter().map(|r| path.with_file_name(r)).collect()
+}
+
+/// (path, exists, bytes, comment UUID)
+fn zip_facts(path: &Path, odix: &Odix) -> Vec<(PathBuf, bool, u64, Option<String>)> {
+    resource_zips(path, odix)
+        .into_iter()
+        .map(|p| {
+            let len = std::fs::metadata(&p).map(|m| m.len()).ok();
+            let uuid = zip_comment(&p).ok().and_then(|c| resource_zip_uuid(&c).map(str::to_owned));
+            (p, len.is_some(), len.unwrap_or(0), uuid)
+        })
+        .collect()
+}
+
+pub fn run(a: Args) -> Result<()> {
+    let odix = Odix::open(&a.odix).with_context(|| format!("opening {}", a.odix.display()))?;
+    let h = &odix.header;
+    let m = &odix.meta;
+    let file_bytes = std::fs::metadata(&a.odix)?.len();
+    let zips = zip_facts(&a.odix, &odix);
+    let uuid = odix.uuid();
+
+    if a.json {
+        let v = serde_json::json!({
+            "file": a.odix, "bytes": file_bytes, "format": h.format_name(), "flags": h.flags,
+            "uuid": uuid, "entries": h.entry_count, "keys": h.key_count,
+            "blocks": odix.block_count(),
+            "sections": odix.sections.iter().map(|s| serde_json::json!({
+                "name": s.name(), "offset": s.offset, "length": s.length, "flags": s.flags,
+            })).collect::<Vec<_>>(),
+            "meta": m,
+            "resource_zips": zips.iter().map(|(p, e, b, u)| serde_json::json!({
+                "path": p, "exists": e, "bytes": b, "uuid": u,
+                "uuid_matches": u.as_deref().map(|u| u.eq_ignore_ascii_case(&uuid)),
+            })).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+
+    println!("{}", a.odix.display());
+    println!("  format        {} (flags {:#x}), {}", h.format_name(), h.flags, mb(file_bytes));
+    println!("  uuid          {uuid}");
+    println!("  title         {}", m.title);
+    if !m.description.is_empty() {
+        let d: String = m.description.chars().take(200).collect();
+        let more = if m.description.chars().count() > 200 { "…" } else { "" };
+        println!("  description   {}{more}", d.replace('\n', " "));
+    }
+    if !m.languages.is_empty() {
+        println!("  languages     {}", m.languages.join(", "));
+    }
+    if let Some(x) = &m.author {
+        println!("  author        {x}");
+    }
+    if let Some(x) = &m.licence {
+        println!("  licence       {x}");
+    }
+    println!("  content       {:?}{}", m.content, if m.compact_styles.is_empty() { String::new() } else { format!(", {} compact styles", m.compact_styles.len()) });
+    println!("  entries       {} ({} pages), {} keys, {} blocks", h.entry_count, m.page_count, h.key_count, odix.block_count());
+    let n = &m.normalization;
+    println!(
+        "  keys          {}: ignore {}; casefold {:?}, strip marks {}, NFKC {}, collapse spaces {}",
+        n.name, odix_core::normalize::describe_chars(&n.strip_chars), n.casefold, n.strip_marks, n.nfkc, n.collapse_whitespace
+    );
+    match &m.fts {
+        Some(f) => println!("  full-text     {}", serde_json::to_string(f)?),
+        None => println!("  full-text     none"),
+    }
+    if !m.created.is_empty() {
+        println!("  created       {}", m.created);
+    }
+    if !m.modified.is_empty() {
+        let n = m.source.as_ref().and_then(|s| s.get("merges")).and_then(|x| x.as_array()).map_or(0, |a| a.len());
+        println!("  modified      {} ({n} merges noted)", m.modified);
+    }
+    if let Some(s) = &m.source {
+        // Without the MDX header, which can hold a long style sheet (--json shows it).
+        let mut s = s.clone();
+        if let Some(o) = s.as_object_mut() {
+            o.remove("mdx_header");
+            o.remove("merges");
+        }
+        println!("  source        {}", serde_json::to_string(&s)?);
+    }
+    println!("  sections");
+    for s in &odix.sections {
+        println!("    {}  {:>12} bytes  {:>10}  at {}", s.name(), s.length, mb(s.length), s.offset);
+    }
+    if zips.is_empty() {
+        println!("  resources     none");
+    }
+    for (p, exists, bytes, u) in &zips {
+        let state = match (exists, u) {
+            (false, _) => "MISSING".to_owned(),
+            (true, Some(u)) if u.eq_ignore_ascii_case(&uuid) => format!("{}, UUID matches", mb(*bytes)),
+            (true, Some(u)) => format!("{}, UUID {u} does NOT match", mb(*bytes)),
+            (true, None) => format!("{}, no ODIX-UUID comment", mb(*bytes)),
+        };
+        println!("  resources     {}  ({state})", p.display());
+    }
+    Ok(())
+}

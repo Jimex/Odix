@@ -1,0 +1,127 @@
+# ODIX
+
+ODIX (Open Dictionary Index & Text) is an open, high-performance dictionary format designed for fast indexing and structured text storage. A dictionary is one read-only `.odix` file; images, audio and other media go in optional standard `.zip` resource packages. This repository holds the format's specification and its reference implementation in Rust: a reader, a writer, a converter from MDict (`.mdx`/`.mdd`) and a command-line tool, `odix-cli`.
+
+- **Specification:** [docs/spec.md](docs/spec.md) (English) · [docs/spec.zh-CN.md](docs/spec.zh-CN.md) (简体中文)
+- **Status:** draft v0.1. The on-disk format may still change before v1.0; see the spec's open questions.
+
+What it does, in short:
+
+- **Opens in constant time.** Opening a file reads one page and maps the rest; nothing is decompressed and nothing grows with dictionary size.
+- **Searches in place.** Exact, prefix and fuzzy headword lookup walk an FST in the mapped file; full-text search reads an inverted index. A lookup decompresses at most one block of about 16 KB.
+- **Stays small.** Entries are compressed with zstd and a dictionary trained on the entries themselves, so small blocks stay compact.
+- **Says how to read it.** Key normalization and tokenization are declared in the file, so every reader finds the same entries.
+
+A file starts with the 9-byte magic `ODIX\0\r\n\x1a\n` and a 64-byte header (format version 1.0, `Header::format_name()` gives "ODIX 1.0"); any other file is refused ("not an ODIX file"). META names the profiles `odix-norm-1` and `odix-uax29-cjk2-1`, and a resource ZIP `<name>.zip` carries an `ODIX-UUID=` comment. ODIX was called LDX while it was being designed; files from that time are not read.
+
+`crates/odix-tools/tests/convert.rs` converts the small MDX dictionaries in `tests/data` and checks the result; `tests/cli.rs` runs the `odix-cli` command. The test dictionaries are small files made for testing; no real dictionary content is included in this repository.
+
+## Crates
+
+| Crate | What it is |
+|---|---|
+| `crates/odix-core` | The reader shared by the Android and Windows apps: open, exact/prefix/fuzzy lookup, full-text search, rendering (compact HTML, Markdown, text) and page assembly. No bindings yet (UniFFI for Kotlin and csbindgen for C# are planned). |
+| `crates/odix-build` | The writer. |
+| `crates/odix-ffi` | JNI bindings for the DictTango Android app (`cn.jimex.dict.engine.odix.OdixNative`, `libodix_ffi.so`), built with `bench/build-android-ffi.sh`. |
+| `crates/mdx` | MDict MDX/MDD reader (1.2 and 2.0, key-index encryption, zlib/LZO), used by the converter and as the MDX baseline. |
+| `crates/odix-tools` | The `odix-cli` command (see below) and the library behind it (conversion, resource ZIPs), which `odix-ffi` uses too. |
+| `crates/odix-prefix-bench` | The multi-dictionary prefix-search benchmark (desktop and Android). |
+| `bench/readmdict_baseline.py` | The plain MDX baseline (readmdict), run on the queries `odix-cli bench` writes. |
+
+## Building
+
+Needs Rust (stable; the MSVC toolchain on Windows).
+
+```sh
+cargo build --release
+cargo test --release
+```
+
+The command is then `target/release/odix-cli` (`odix-cli.exe` on Windows). For example, to convert a dictionary, check it and compare it with the MDX:
+
+```sh
+odix-cli convert path/to/example.mdx -o out --json out/convert.json
+odix-cli verify out/example.odix --against path/to/example.mdx
+odix-cli bench --mdx path/to/example.mdx --odix out/example.odix --out out/bench
+python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json out/bench/readmdict.json
+```
+
+**MDX key order check (optional).** `convert` can check that an MDX's keys are in the order MDict's builders write them, using the C++ sort module of the DictTango app. The build looks for it in `../Android/libCommon/src/main/cpp`, or in the folder `ODIX_SORT_CPP` names, and compiles it with a C++17 compiler. Without it the build prints a warning and the check is skipped; nothing else changes.
+
+**Android.** `bench/build-android-ffi.sh` builds `libodix_ffi.so` for arm64-v8a, armeabi-v7a and x86 with the Android NDK (set `ANDROID_NDK_HOME`, or pass the NDK folder) and copies it into the app's `libDictEngine/src/main/jniLibs`. `bench/build-android.sh` builds the prefix-search benchmark for an arm64 phone. Both scripts use the NDK's Windows toolchain.
+
+## The `odix-cli` command
+
+`odix-cli --help` lists the commands and `odix-cli <command> --help` their options. Anything wrong makes the command exit with an error, so scripts can rely on it.
+
+| Command | What it does |
+|---|---|
+| `odix-cli convert <x.mdx> [-o folder]` | MDX (and its MDD files) → `x.odix` + `x.zip`, beside the MDX unless `-o` is given, then a full check against the MDX. Options: block size, zstd dictionary size and level, `--no-fts`, `--expand-compact`, `--casefold` (default: the MDX's KeyCaseSensitive), `--strip-chars` (characters to ignore in keys; default none, see [Keys](#keys)), `--no-redirect-hints`, `--no-templates`, `--no-resources`, `--no-verify`, `--json report.json`, `--force` to overwrite the `.odix`. |
+| `odix-cli build <source.txt…> [-o x.odix]` | MDict source text (what MdxBuilder reads) → `.odix`, then the same check against the source as `convert`. Settings come from `--like x.odix`, `--meta x.meta.json`, or `<source>.meta.json` when it is there, and then the options: `--title`, `--description` or `--description-file`, `--stylesheet` (MDict compact HTML style sheet), `--format html, text or markdown`, `--languages`, `--author`, `--licence`, the key options of `convert`, and `--resources <sources…>` (as `odix-cli res pack` takes them) for `<name>.zip`. |
+| `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict source text: every entry, then every variant or redirect key as an `@@@LINK=` entry, UTF-8 with CRLF. `res://` links go back to the relative and `sound://` links MDict uses, and the shared style sheet and script links back to the start of every entry (`--keep-links`, `--no-page-head` to leave them). Writes `x.meta.json` (the settings `build` reads) and, for compact HTML, `x.stylesheet.txt` beside it, and prints the `build` command that makes the dictionary again. |
+| `odix-cli merge <x.odix> <patch…> [-o out.odix]` | Applies changes and rebuilds the file in place, keeping the old one as `x.odix.bak` (`--no-backup`). The UUID, settings, `created` date, `source` note and resource ZIPs stay; META gets a `modified` date and the merge is noted in `source.merges`. Patches are applied in order (see below). `--dry-run` only reports, `--strict` writes nothing when a change is not found or conflicts, `--force` applies changes whose `base_hash` no longer matches, `--resources-add <sources…>` adds files to the resource ZIP. Nothing is replaced when the check of the result fails. |
+| `odix-cli lookup <x.odix> <word> [--html] [--json] [--prefix n]` | The entries a word finds, in lookup order, with the `base_hash` a JSON Lines change can carry. `--prefix n` lists the first n rows of the word list instead, as the app shows them. |
+| `odix-cli res pack <sources…> (-o x.zip or --for x.odix)` | Packs MDD files (with their `.1.mdd`, `.2.mdd` parts), an MDX's resources (its MDD files and the loose css, js, font and image files beside it), ZIPs and folders into one resource ZIP. When two sources have a file of the same name, the first wins. `--for` writes `<name>.zip` beside the ODIX file with its `ODIX-UUID=` comment; `--uuid` sets the comment by hand. Won't overwrite without `--force`. |
+| `odix-cli res list <x.mdd, x.zip or folder> [--json]` | The files and their sizes. |
+| `odix-cli res extract <x.mdd or x.zip…> -o folder [--force]` | Extracts into a folder. Names with `..`, a drive or a leading slash are left out; files already there are skipped unless `--force`. |
+| `odix-cli res verify <x.mdd or x.zip…> [--for x.odix]` | Reads every file (ZIP CRCs are checked) and checks the ZIP's UUID comment. |
+| `odix-cli info <x.odix> [--json]` | Header, META, sections and the resource ZIPs (present, UUID matching). |
+| `odix-cli verify <x.odix> [--quick] [--no-resource-read] [--against x.mdx]` | Section checksums, every entry decoded, every headword and variant key found by lookup, the resource ZIPs read and their UUIDs checked. `--against` also looks up every key of the MDX. |
+| `odix-cli bench --mdx x.mdx --odix x.odix --out folder` | ODIX against an optimized MDX reader: open, lookups, prefixes, fuzzy and full-text search. |
+
+### Keys
+
+An ODIX file has one key index (KEYS). Each entry keeps its display headword as written, and each redirect keeps its own spelling (VARS); the key both are found by is the normalized form:
+
+1. NFKC (full-width letters become ASCII, `ﬁ` becomes `fi`);
+2. case folding, unless the dictionary is case-sensitive (`convert` follows the MDX's `KeyCaseSensitive`; `--casefold full, turkic or none` overrides it);
+3. the characters given with `--strip-chars` removed, and no others: `--strip-chars "-"` makes `e-mail` and `email` one key, `--strip-chars "-_'’"` also ignores underscores and both apostrophes, `--strip-chars ""` (the default) ignores nothing;
+4. spaces trimmed at the ends and runs of spaces made one.
+
+Spaces, periods and accents stay unless listed: `o.k.` and `ok`, `café` and `cafe` are different keys. When removing the characters would leave a key empty (a headword `-` with `-` listed), the key is the text with nothing removed, for headwords, redirects and queries alike; the report counts these as empty-key fallbacks. The rules are stored in META (`normalization`, with `strip_chars` as an array of one-character strings) and every lookup uses them, in the command-line tools and in the app alike (both call `odix-core`).
+
+The MDX header's `StripKey` is not used: the report shows its value and that it was ignored. Several entries can share a key; lookups return all of them, first those whose headword is spelled as typed, then those reached by a redirect spelled as typed, then those that match ignoring case, then the rest, each group in entry order.
+
+Redirects (`@@@LINK=`) find their target by its key as written, then by the same key rules lookups use. A target still not found is reported as a dangling redirect. Unless `--no-redirect-hints` is given, it is also looked up with MDict's punctuation (`` @_&$/.,-'()[]#<>!``) ignored, and a unique match is listed under redirect hints; this is a diagnostic only and changes neither the redirect nor the keys.
+
+### MDict source text
+
+The format MdxBuilder reads, which `build` reads and `export` writes:
+
+```text
+apple
+<link rel="stylesheet" href="dict.css"><b>apple</b> <a href="sound://snd/apple.mp3">♪</a>
+</>
+Apples
+@@@LINK=apple
+</>
+```
+
+Each entry is the headword line, the entry's lines, then a line holding only `</>`. An entry whose text is `@@@LINK=word` is a redirect, which becomes a variant key of the entries it leads to. A headword can have several entries. Blank lines between entries are skipped. The files are UTF-8, with or without a BOM, or UTF-16 with a BOM; other encodings are refused with the line where the text stops being UTF-8. `export` followed by `build` gives the same dictionary: the round trip is tested on every test dictionary and on a large real dictionary.
+
+### Patches for `odix-cli merge`
+
+**MDict source text** (`.txt`): the entries and redirects of each headword replace the file's entries and redirects of that headword, and a new headword is added. An entry whose text is `@@@DELETE` removes the headword and its redirects.
+
+**JSON Lines** (`.jsonl` or `.json`), one change per line, the format the app's edits are exported in:
+
+```text
+{"op": "replace", "headword": "cat", "html": "<b>cat</b> …", "base_hash": "c1f0182ef1741e75"}
+{"op": "add", "headword": "catnip", "html": "…"}
+{"op": "delete", "headword": "bank", "index": 1}
+{"op": "note-before", "headword": "dog", "html": "<p>…</p>"}
+{"op": "note-after", "headword": "dog", "html": "<p>…</p>"}
+{"op": "redirect", "key": "hound", "target": "dog"}
+{"op": "unlink", "key": "kitty"}
+```
+
+`replace`, `delete` and the notes act on every entry of the headword, or on the `index`-th (from 0) of its entries when there are several. With `base_hash` (XXH3-64 of the entry's HTML, as `odix-cli lookup` shows it), a change whose entry has changed since is skipped as a conflict. `delete` also accepts `hide`. Headwords are matched as spelled, or else by the dictionary's key rules. A redirect whose target is deleted is dropped and reported.
+
+## License
+
+The code and the specification are licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in this work, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

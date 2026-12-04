@@ -1,0 +1,901 @@
+//! MDX/MDD → ODIX + resource ZIP, following the spec's converter steps.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+
+use odix_build::{BodySource, BuildInput, BuildReport, InputEntry, InputKey, Settings};
+use odix_core::format::{ContentType, Meta};
+use odix_core::render::{self, Templates};
+use odix_core::{CaseFold, Odix, NormProfile};
+use mdx::{Inflater, Mdx};
+
+use crate::links;
+use crate::resources::{self, ResReport};
+use crate::sortcheck::{self, SortCheck};
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub settings: Settings,
+    /// Expand compact HTML markers instead of keeping html-compact.
+    pub expand_compact: bool,
+    pub casefold: CaseFold,
+    /// Take the case rule from the source header instead: no folding when the MDX
+    /// says `KeyCaseSensitive="Yes"`, otherwise full folding.
+    pub casefold_from_source: bool,
+    /// Kept false by the converters (accents stay in keys); only a merge of an
+    /// older file whose profile has it sets it.
+    pub strip_marks: bool,
+    /// Characters removed from keys, exactly as the user chose them.
+    pub strip_chars: String,
+    /// For dangling redirects, also look the target up with MDict's punctuation
+    /// removed and report a unique match (the redirect stays dangling).
+    pub redirect_hints: bool,
+    /// Move shared CSS/script links and the common entry prefix and suffix into TMPL.
+    pub templates: bool,
+    pub resources: bool,
+    pub verify: bool,
+    /// META fields an MDX header doesn't have (`odix-cli build` takes them from its settings).
+    pub languages: Vec<String>,
+    pub author: Option<String>,
+    pub licence: Option<String>,
+    /// Keep this UUID (a merge keeps the file's identity, so its resource ZIP still pairs).
+    pub uuid: Option<[u8; 16]>,
+    /// META `created`, `modified` and `source` to write instead of the new file's own
+    /// (a merge keeps where the dictionary came from and when it was made).
+    pub created: Option<String>,
+    pub modified: Option<String>,
+    pub source_note: Option<serde_json::Value>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            settings: Settings::default(),
+            expand_compact: false,
+            casefold: CaseFold::Full,
+            casefold_from_source: false,
+            strip_marks: false,
+            strip_chars: String::new(),
+            redirect_hints: true,
+            templates: true,
+            resources: true,
+            verify: true,
+            languages: Vec::new(),
+            author: None,
+            licence: None,
+            uuid: None,
+            created: None,
+            modified: None,
+            source_note: None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Verify {
+    pub checked: usize,
+    pub lookup_failures: usize,
+    pub body_mismatches: usize,
+    pub headword_mismatches: usize,
+    pub redirects_checked: usize,
+    pub redirect_failures: usize,
+    pub examples: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub mdx_keys: usize,
+    pub entries: usize,
+    pub redirects: usize,
+    pub redirect_keys: usize,
+    pub dangling_redirects: Vec<String>,
+    /// Dangling redirects whose target matches exactly one entry once MDict's
+    /// punctuation is ignored: diagnostics only, nothing was redirected.
+    pub redirect_hints: Vec<String>,
+    /// Dangling redirects whose target matches several entries that way.
+    pub redirect_hints_ambiguous: usize,
+    pub redirect_loops: Vec<String>,
+    /// The key rules used (META `normalization`).
+    pub normalization: Option<NormProfile>,
+    /// The source header's StripKey value, if it has one. It is not used: keys
+    /// lose only the characters in `strip_chars`.
+    pub source_strip_key: Option<String>,
+    /// The source header's KeyCaseSensitive value, if it has one.
+    pub source_key_case_sensitive: Option<String>,
+    pub content: Option<ContentType>,
+    pub styles: usize,
+    pub page_head: String,
+    pub entry_header_len: usize,
+    /// Entries whose leading head tags moved to the page head.
+    pub head_moved: usize,
+    pub entry_footer_len: usize,
+    pub mdx_body_bytes: u64,
+    pub stored_body_bytes: u64,
+    pub sort: SortCheck,
+    pub build: BuildReport,
+    pub resources: Option<ResReport>,
+    pub verify: Option<Verify>,
+    pub timings: Vec<(String, f64)>,
+    pub odix_path: PathBuf,
+    pub zip_path: Option<PathBuf>,
+}
+
+/// MDict's StyleSheet attribute: number, opening string, closing string, one per line.
+pub fn parse_stylesheet(s: &str) -> BTreeMap<String, [String; 2]> {
+    let lines: Vec<&str> = s.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let mut out = BTreeMap::new();
+    let mut i = 0;
+    while i + 2 < lines.len() {
+        if let Ok(n) = lines[i].trim().parse::<u32>() {
+            out.insert(n.to_string(), [lines[i + 1].to_string(), lines[i + 2].to_string()]);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The prefix and suffix every body shares, tracked one body at a time
+/// against the first body seen.
+#[derive(Default)]
+struct Shared {
+    first: Option<String>,
+    pre: usize,
+    suf: usize,
+    min_len: usize,
+}
+
+impl Shared {
+    fn add(&mut self, b: &str) {
+        let Some(f) = &self.first else {
+            self.first = Some(b.to_owned());
+            (self.pre, self.suf, self.min_len) = (b.len(), b.len(), b.len());
+            return;
+        };
+        let m = Self::measure(f, self.pre, self.suf, b);
+        self.merge(m);
+    }
+
+    /// The prefix and suffix `b` shares with `first` (at most `pre` and `suf`
+    /// bytes) and its length: [`Shared::add`]'s work, for a worker thread.
+    fn measure(first: &str, pre: usize, suf: usize, b: &str) -> (usize, usize, usize) {
+        let (fb, bb) = (first.as_bytes(), b.as_bytes());
+        let p = fb[..pre].iter().zip(bb).take_while(|(x, y)| x == y).count();
+        let s = fb[fb.len() - suf..].iter().rev().zip(bb.iter().rev()).take_while(|(x, y)| x == y).count();
+        (p, s, b.len())
+    }
+
+    fn merge(&mut self, (p, s, len): (usize, usize, usize)) {
+        self.pre = self.pre.min(p);
+        self.suf = self.suf.min(s);
+        self.min_len = self.min_len.min(len);
+    }
+
+    /// Length of the shared prefix, cut back to just after a '>' (and before
+    /// the first compact marker when `stop_at_marker`).
+    fn prefix_len(&self, stop_at_marker: bool) -> usize {
+        let Some(first) = &self.first else { return 0 };
+        let mut n = self.pre;
+        if n == 0 {
+            return 0;
+        }
+        while !first.is_char_boundary(n) {
+            n -= 1;
+        }
+        let mut p = &first[..n];
+        if stop_at_marker {
+            if let Some(m) = p.find('`') {
+                p = &p[..m];
+            }
+        }
+        p.rfind('>').map_or(0, |i| i + 1)
+    }
+
+    /// Length of the shared suffix, at most `max`, cut forward to start at a '<'.
+    fn suffix_len(&self, max: usize) -> usize {
+        let Some(first) = &self.first else { return 0 };
+        let mut n = self.suf.min(max);
+        if n == 0 {
+            return 0;
+        }
+        while !first.is_char_boundary(first.len() - n) {
+            n -= 1;
+        }
+        match first[first.len() - n..].find('<') {
+            Some(i) => n - i,
+            None => 0,
+        }
+    }
+}
+
+/// Reads a whole range of a file at an offset, from any thread.
+fn read_at(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.read_exact_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            let n = f.seek_read(&mut buf[done..], off + done as u64)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
+
+/// The prepared entry bodies, written to a temporary file in the output folder
+/// during the first pass and read back by the builder, so the converter never
+/// holds the dictionary's text in memory. The file is deleted when this is dropped.
+struct SpillFile {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        self.file = None;
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// zstd level for the spill file: fast, and it keeps the temporary file at
+/// about a quarter of the text (8 GB of text from a very large dictionary would not fit on many phones).
+const SPILL_LEVEL: i32 = 1;
+
+/// One body in the spill file, compressed on its own so it can be read in any order.
+#[derive(Clone, Copy, Default)]
+struct SpillRange {
+    offset: u64,
+    stored: u32,
+    /// Length of the whole prepared body.
+    raw: u32,
+    /// Bytes left out at the start (moved head tags, entry header) and the length kept.
+    skip: u32,
+    len: u32,
+}
+
+/// Bodies in the spill file by input entry index, with the moved head tags
+/// and the shared header and footer left out when they are read.
+struct SpillBodies {
+    spill: SpillFile,
+    ranges: Vec<SpillRange>,
+}
+
+impl BodySource for SpillBodies {
+    fn body_len(&self, i: usize) -> usize {
+        self.ranges[i].len as usize
+    }
+    fn read_body(&self, i: usize, out: &mut Vec<u8>) -> Result<()> {
+        let r = self.ranges[i];
+        let mut stored = vec![0u8; r.stored as usize];
+        read_at(self.spill.file.as_ref().unwrap(), &mut stored, r.offset).context("reading the body spill file")?;
+        let body = zstd::bulk::decompress(&stored, r.raw as usize).context("decompressing a spilled body")?;
+        if body.len() != r.raw as usize {
+            anyhow::bail!("a spilled body has the wrong length");
+        }
+        out.extend_from_slice(&body[r.skip as usize..(r.skip + r.len) as usize]);
+        Ok(())
+    }
+}
+
+/// Raw MDX text gathered before a batch is prepared on worker threads. One
+/// batch is being prepared while the next is gathered.
+const BATCH_BYTES: usize = 16 << 20;
+
+fn head_tag_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?is)^\s*(?:<link\b[^>]*>|<script\b[^>]*\bsrc\s*=[^>]*>\s*</script\s*>|<style\b[^>]*>.*?</style\s*>)"#,
+        )
+        .unwrap()
+    })
+}
+
+/// The leading `<link>`, `<script src>` and `<style>` tags of a body, and how
+/// many bytes they (with the whitespace around them) take.
+fn take_head_tags(body: &str) -> (Vec<String>, usize) {
+    let mut tags = Vec::new();
+    let mut pos = 0usize;
+    while let Some(m) = head_tag_re().find(&body[pos..]) {
+        tags.push(m.as_str().trim().to_owned());
+        pos += m.end();
+    }
+    let ws = body[pos..].len() - body[pos..].trim_start().len();
+    let consumed = if tags.is_empty() { 0 } else { pos + ws };
+    (tags, consumed)
+}
+
+/// Tags are the same head resource when they load the same URL.
+fn head_key(tag: &str) -> String {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r#"(?i)\b(?:href|src)\s*=\s*["']([^"']*)["']"#).unwrap());
+    match re.captures(tag) {
+        Some(c) => c[1].to_owned(),
+        None => tag.split_whitespace().collect::<Vec<_>>().join(" "),
+    }
+}
+
+/// Moves a body's leading head tags out (see step 4) unless they use template
+/// placeholders. Returns the tags taken, or None if the body is unchanged.
+fn strip_head_tags(r: &mut String) -> Option<Vec<String>> {
+    let (tags, consumed) = take_head_tags(r);
+    if tags.is_empty() || tags.iter().any(|t| t.contains("{{")) {
+        return None;
+    }
+    r.drain(..consumed);
+    Some(tags)
+}
+
+/// A record as stored before templates: compact markers expanded if asked,
+/// links rewritten and trailing whitespace dropped (HTML only).
+fn prepare_body(b: String, is_html: bool, expand: Option<&render::Styles>) -> String {
+    let b = match expand {
+        Some(st) => render::expand_compact(&b, st),
+        None => b,
+    };
+    if is_html {
+        // Trailing whitespace is insignificant in HTML.
+        let rewritten = match links::rewrite(&b) {
+            std::borrow::Cow::Owned(o) => Some(o),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        let mut r = rewritten.unwrap_or(b);
+        r.truncate(r.trim_end().len());
+        r
+    } else {
+        b
+    }
+}
+
+/// Memory: the converter does not hold the dictionary's text. Entry bodies go to
+/// a spill file in `out_dir` (deleted afterwards), the builder reads them back
+/// block by block, and the check against the MDX reads the records again.
+/// Where a converter's input comes from: an MDX file or MDict source text. Records are
+/// numbered `0..len()`; a record whose text starts with `@@@LINK=` is a redirect.
+pub trait Source: Sync {
+    fn len(&self) -> usize;
+    fn key(&self, i: usize) -> &str;
+    /// MDict header attributes: Title, Description, StyleSheet, Compact, Format, …
+    fn header(&self) -> &BTreeMap<String, String>;
+    /// Calls `f` once with each record's text, in whatever order is cheapest.
+    fn for_each_record(&self, f: &mut dyn FnMut(usize, String) -> Result<()>) -> Result<()>;
+    /// For the META source note.
+    fn file_name(&self) -> String;
+    /// The MDX key order check; not available for other sources.
+    fn sort_check(&self) -> SortCheck {
+        SortCheck::default()
+    }
+}
+
+pub struct MdxSource {
+    pub mdx: Mdx,
+    name: String,
+}
+
+impl MdxSource {
+    pub fn open(path: &Path) -> Result<MdxSource> {
+        Ok(MdxSource {
+            mdx: Mdx::open(path, Inflater::Libdeflate)?,
+            name: path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
+        })
+    }
+}
+
+impl Source for MdxSource {
+    fn len(&self) -> usize {
+        self.mdx.keys.len()
+    }
+    fn key(&self, i: usize) -> &str {
+        &self.mdx.keys[i].key
+    }
+    fn header(&self) -> &BTreeMap<String, String> {
+        &self.mdx.header
+    }
+    fn for_each_record(&self, f: &mut dyn FnMut(usize, String) -> Result<()>) -> Result<()> {
+        self.mdx.for_each_record_par(|b| self.mdx.record_text(b), |i, t| f(i, t))
+    }
+    fn file_name(&self) -> String {
+        self.name.clone()
+    }
+    fn sort_check(&self) -> SortCheck {
+        sortcheck::check(&self.mdx)
+    }
+}
+
+/// Where the resource ZIP's files come from.
+pub enum ResourcePlan {
+    /// The MDD files and loose files beside an MDX, as MDict readers find them.
+    BesideMdx(PathBuf),
+    /// MDD, MDX, ZIP files or folders, as `odix-cli res pack` takes them; the first file of a name wins.
+    Sources(Vec<PathBuf>),
+    /// Resource ZIPs that are already there: listed in META, nothing written.
+    Keep(Vec<String>),
+}
+
+/// MDX (and the MDD files beside it) → `<out_dir>/<name>.odix` and `<name>.zip`.
+pub fn convert(mdx_path: &Path, out_dir: &Path, opts: &Options) -> Result<Report> {
+    let src = MdxSource::open(mdx_path)?;
+    let stem = mdx_path.file_stem().unwrap().to_string_lossy().into_owned();
+    convert_source(&src, &stem, &ResourcePlan::BesideMdx(mdx_path.to_path_buf()), out_dir, opts)
+}
+
+fn header_flag(h: &BTreeMap<String, String>, name: &str) -> bool {
+    h.get(name).is_some_and(|v| v.eq_ignore_ascii_case("yes"))
+}
+
+/// The characters MDict readers ignore in keys (DictTango's MDX lookup). Used only
+/// for the redirect diagnostics, never for ODIX keys.
+pub const LEGACY_MDICT_PUNCTUATION: &str = " @_&$/.,-'()[]#<>!
+";
+
+/// The case rule an MDX header asks for: none with `KeyCaseSensitive="Yes"`, else full.
+pub fn source_casefold(h: &BTreeMap<String, String>) -> CaseFold {
+    if header_flag(h, "KeyCaseSensitive") {
+        CaseFold::None
+    } else {
+        CaseFold::Full
+    }
+}
+
+/// Any [`Source`] → `<out_dir>/<stem>.odix` (and `<stem>.zip` when there are resources).
+pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir: &Path, opts: &Options) -> Result<Report> {
+    let mut rep = Report::default();
+    let mut t = Instant::now();
+
+    rep.mdx_keys = src.len();
+    let n_keys = src.len();
+    let stem = stem.to_owned();
+
+    // Content type, from the header: compact HTML, plain text or HTML.
+    let compact = header_flag(src.header(), "Compact") || header_flag(src.header(), "Compat");
+    let stylesheet = src.header().get("StyleSheet").cloned().unwrap_or_default();
+    let mut styles = if compact { parse_stylesheet(&stylesheet) } else { BTreeMap::new() };
+    let format_attr = src.header().get("Format").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    let mut content = if format_attr == "text" {
+        ContentType::Text
+    } else if format_attr == "markdown" {
+        ContentType::Markdown
+    } else if !styles.is_empty() && !opts.expand_compact {
+        ContentType::HtmlCompact
+    } else {
+        ContentType::Html
+    };
+    let style_map = render::styles_from_meta(&styles);
+    let is_html = matches!(content, ContentType::Html | ContentType::HtmlCompact);
+    let expand = if !styles.is_empty() && opts.expand_compact { Some(&style_map) } else { None };
+
+    std::fs::create_dir_all(out_dir)?;
+
+    // 1. Read the MDX once, in record order. Each entry is prepared (compact
+    // markers, link rewriting) in batches on worker threads and written to the
+    // spill file; only the redirects, offsets and template candidates stay in
+    // memory. Head tags (step 4) and the shared prefix and suffix are found here
+    // too, and taken out of the bodies only when they are read back.
+    let spill_path = out_dir.join(format!("{stem}.bodies.tmp"));
+    let mut spill = SpillFile { file: Some(std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&spill_path).with_context(|| format!("creating {}", spill_path.display()))?), path: spill_path };
+    let mut link: Vec<Option<String>> = vec![None; n_keys];
+    // Entry key index → where its body is in the spill file (skip: bytes of movable head tags).
+    let mut slots: Vec<SpillRange> = vec![SpillRange::default(); n_keys];
+    // Head key → (key index, position, tag) of the first entry, in key order, that has it.
+    let mut heads: HashMap<String, (usize, usize, String)> = HashMap::new();
+    let mut shared = Shared::default();
+    let mut head_moves = 0usize;
+    // Reading and decoding (on the source's threads) and preparing a batch (on
+    // a worker thread, which spreads it over the rayon pool) overlap: the
+    // reader fills the next batch while the worker prepares this one.
+    let mut too_big: Option<usize> = None;
+    std::thread::scope(|scope| -> Result<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(usize, String)>>(1);
+        let file = spill.file.as_ref().unwrap();
+        let (slots, heads, shared, head_moves, too_big) = (&mut slots, &mut heads, &mut shared, &mut head_moves, &mut too_big);
+        let worker = scope.spawn(move || -> Result<()> {
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+            let mut pos = 0u64;
+            for batch in rx {
+                let prepared: Vec<(usize, String, usize, Vec<String>, Vec<u8>)> = batch
+                    .into_par_iter()
+                    .map_init(
+                        || zstd::bulk::Compressor::new(SPILL_LEVEL).expect("zstd"),
+                        |c, (i, raw)| -> Result<_> {
+                            let body = prepare_body(raw, is_html, expand);
+                            let (tags, consumed) = take_head_tags(&body);
+                            let movable = !tags.is_empty() && !tags.iter().any(|t| t.contains("{{"));
+                            let stored = c.compress(body.as_bytes()).context("compressing a body for the spill file")?;
+                            Ok(if movable { (i, body, consumed, tags, stored) } else { (i, body, 0, Vec::new(), stored) })
+                        },
+                    )
+                    .collect::<Result<_>>()?;
+                // The first body starts the shared prefix and suffix; the others are
+                // compared with it on worker threads, which also free them.
+                if shared.first.is_none() {
+                    if let Some((_, body, consumed, _, _)) = prepared.first() {
+                        shared.add(&body[*consumed..]);
+                    }
+                }
+                let first = shared.first.as_deref().unwrap_or("");
+                let (pre, suf) = (shared.pre, shared.suf);
+                let measured: Vec<(usize, usize, usize, Vec<String>, Vec<u8>, (usize, usize, usize))> = prepared
+                    .into_par_iter()
+                    .map(|(i, body, consumed, tags, stored)| (i, body.len(), consumed, tags, stored, Shared::measure(first, pre, suf, &body[consumed..])))
+                    .collect();
+                for (i, body_len, consumed, tags, stored, m) in measured {
+                    if !tags.is_empty() {
+                        *head_moves += 1;
+                        for (p, tag) in tags.into_iter().enumerate() {
+                            let k = head_key(&tag);
+                            match heads.get_mut(&k) {
+                                Some(e) if (e.0, e.1) <= (i, p) => {}
+                                Some(e) => *e = (i, p, tag),
+                                None => {
+                                    heads.insert(k, (i, p, tag));
+                                }
+                            }
+                        }
+                    }
+                    shared.merge(m);
+                    if body_len > u32::MAX as usize {
+                        *too_big = Some(i);
+                        anyhow::bail!("an entry is over 4 GB");
+                    }
+                    slots[i] = SpillRange { offset: pos, stored: stored.len() as u32, raw: body_len as u32, skip: consumed as u32, len: 0 };
+                    w.write_all(&stored)?;
+                    pos += stored.len() as u64;
+                }
+            }
+            w.flush()?;
+            Ok(())
+        });
+        let mut batch: Vec<(usize, String)> = Vec::new();
+        let mut batch_bytes = 0usize;
+        // A send fails only when the worker has stopped on an error, which join returns.
+        let read = src.for_each_record(&mut |i, raw| {
+            rep.mdx_body_bytes += raw.len() as u64;
+            let l = raw.trim_start().strip_prefix("@@@LINK=").map(|t| t.lines().next().unwrap_or("").trim().to_owned());
+            if l.is_some() {
+                link[i] = l;
+                return Ok(());
+            }
+            batch_bytes += raw.len();
+            batch.push((i, raw));
+            if batch_bytes >= BATCH_BYTES {
+                tx.send(std::mem::take(&mut batch)).map_err(|_| anyhow::anyhow!("the batch worker stopped"))?;
+                batch_bytes = 0;
+            }
+            Ok(())
+        });
+        if read.is_ok() && !batch.is_empty() {
+            let _ = tx.send(batch);
+        }
+        drop(tx);
+        let worked = worker.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+        worked.and(read)
+    })
+    .map_err(|e| match too_big {
+        Some(i) => anyhow::anyhow!("entry {:?} is over 4 GB", src.key(i)),
+        None => e,
+    })?;
+    lap(&mut rep, &mut t, "read MDX and rewrite links");
+
+    rep.sort = src.sort_check();
+    lap(&mut rep, &mut t, "check key order (C++ module)");
+
+    // 2. Resolve redirects, with the same key rules lookups use.
+    let casefold = if opts.casefold_from_source { source_casefold(src.header()) } else { opts.casefold };
+    let norm = NormProfile::new(casefold, opts.strip_marks, &opts.strip_chars);
+    rep.normalization = Some(norm.clone());
+    rep.source_strip_key = src.header().get("StripKey").cloned();
+    rep.source_key_case_sensitive = src.header().get("KeyCaseSensitive").cloned();
+    // Key indexes sorted by key and by normalized key (ascending index within
+    // equal keys): flat lists rather than maps with a list per key.
+    let mut by_key: Vec<(&str, u32)> = (0..n_keys).map(|i| (src.key(i), i as u32)).collect();
+    by_key.par_sort_unstable();
+    let mut by_norm: Vec<(Box<str>, u32)> = (0..n_keys).into_par_iter().map(|i| (norm.normalize(src.key(i)).into_boxed_str(), i as u32)).collect();
+    by_norm.par_sort_unstable();
+    fn equal_range<'a, K: std::borrow::Borrow<str>>(v: &'a [(K, u32)], key: &'a str) -> impl Iterator<Item = usize> + 'a {
+        let a = v.partition_point(|x| x.0.borrow() < key);
+        v[a..].iter().take_while(move |x| x.0.borrow() == key).map(|x| x.1 as usize)
+    }
+    let candidates = |target: &str, from: usize| -> Vec<usize> {
+        let c: Vec<usize> = equal_range(&by_key, target).filter(|&c| c != from).collect();
+        if !c.is_empty() {
+            return c;
+        }
+        equal_range(&by_norm, &norm.normalize(target)).filter(|&c| c != from).collect()
+    };
+    let mut redirect_targets: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut dangling: Vec<usize> = Vec::new();
+    for (i, l) in link.iter().enumerate() {
+        let Some(target) = l else { continue };
+        rep.redirects += 1;
+        let mut found: Vec<usize> = Vec::new();
+        let mut visited: HashSet<usize> = HashSet::from([i]);
+        let mut frontier: Vec<(String, usize)> = vec![(target.clone(), i)];
+        let mut looped = false;
+        while let Some((tgt, from)) = frontier.pop() {
+            let c = candidates(&tgt, from);
+            let direct: Vec<usize> = c.iter().copied().filter(|&x| link[x].is_none()).collect();
+            if !direct.is_empty() {
+                found.extend(direct);
+                continue;
+            }
+            for x in c {
+                if visited.insert(x) {
+                    frontier.push((link[x].clone().unwrap(), x));
+                } else {
+                    looped = true;
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        if found.is_empty() {
+            let what = format!("{} → {}", src.key(i), target);
+            if looped {
+                rep.redirect_loops.push(what);
+            } else {
+                rep.dangling_redirects.push(what);
+                dangling.push(i);
+            }
+        } else {
+            redirect_targets.push((i, found));
+        }
+    }
+    if opts.redirect_hints && !dangling.is_empty() {
+        // Diagnostics only: would the target match with MDict's punctuation ignored?
+        let legacy = NormProfile::new(casefold, false, LEGACY_MDICT_PUNCTUATION);
+        let mut by_legacy: Vec<(Box<str>, u32)> =
+            (0..n_keys).into_par_iter().filter(|&i| link[i].is_none()).map(|i| (legacy.normalize(src.key(i)).into_boxed_str(), i as u32)).collect();
+        by_legacy.par_sort_unstable();
+        for &i in &dangling {
+            let target = link[i].as_deref().unwrap_or("");
+            let mut keys: Vec<&str> = equal_range(&by_legacy, &legacy.normalize(target)).map(|c| src.key(c)).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            match keys.len() {
+                0 => {}
+                1 => rep.redirect_hints.push(format!("{} → {}: only {:?} matches with punctuation ignored", src.key(i), target, keys[0])),
+                _ => rep.redirect_hints_ambiguous += 1,
+            }
+        }
+    }
+    lap(&mut rep, &mut t, "resolve redirects");
+
+    // 3. Compact styles get their links rewritten as well.
+    let entry_idx: Vec<usize> = (0..n_keys).filter(|&i| link[i].is_none()).collect();
+    if content == ContentType::HtmlCompact {
+        for v in styles.values_mut() {
+            v[0] = links::rewrite(&v[0]).into_owned();
+            v[1] = links::rewrite(&v[1]).into_owned();
+        }
+    }
+    if opts.expand_compact {
+        styles.clear();
+    }
+
+    // 4. Templates. First, each entry's leading <link>, <script src> and
+    // <style> tags move to the page head (one copy of each, by URL). Then the
+    // prefix and suffix every entry still shares become the entry header and footer.
+    let mut templates = Templates::default();
+    let (mut pre, mut suf) = (0usize, 0usize);
+    let moved = opts.templates && entry_idx.len() > 1 && is_html;
+    if moved {
+        let mut tags: Vec<(usize, usize, String)> = heads.into_values().collect();
+        tags.sort_unstable_by_key(|x| (x.0, x.1));
+        templates.page_head = tags.into_iter().map(|x| x.2).collect::<Vec<_>>().join("");
+        rep.head_moved = head_moves;
+
+        let is_compact = content == ContentType::HtmlCompact;
+        pre = shared.prefix_len(is_compact);
+        suf = if is_compact { 0 } else { shared.suffix_len(shared.min_len - pre) };
+        let first = shared.first.as_deref().unwrap_or("");
+        let prefix = &first[..pre];
+        let suffix = &first[first.len() - suf..];
+        if prefix.contains("{{") || suffix.contains("{{") {
+            pre = 0;
+            suf = 0;
+        } else {
+            templates.entry_header = prefix.to_owned();
+            templates.entry_footer = suffix.to_owned();
+        }
+    }
+    drop(shared);
+    rep.page_head = templates.page_head.clone();
+    rep.entry_header_len = templates.entry_header.len();
+    rep.entry_footer_len = templates.entry_footer.len();
+    rep.content = Some(content);
+    rep.styles = styles.len();
+    if content == ContentType::HtmlCompact && styles.is_empty() {
+        content = ContentType::Html;
+    }
+
+    // 5–7. Build the ODIX file.
+    let odix_path = out_dir.join(format!("{stem}.odix"));
+    let zip_name = format!("{stem}.zip");
+    let with_res = opts.resources
+        && match res {
+            ResourcePlan::BesideMdx(mdx_path) => !resources::find_mdds(mdx_path).is_empty() || resources::has_loose_files(mdx_path),
+            ResourcePlan::Sources(v) => !v.is_empty(),
+            ResourcePlan::Keep(v) => !v.is_empty(),
+        };
+    let uuid = match opts.uuid {
+        Some(u) => uuid::Uuid::from_bytes(u),
+        None => uuid::Uuid::new_v4(),
+    };
+
+    let mut input_index = vec![usize::MAX; n_keys];
+    let mut entries = Vec::with_capacity(entry_idx.len());
+    let mut ranges = Vec::with_capacity(entry_idx.len());
+    for (j, &i) in entry_idx.iter().enumerate() {
+        input_index[i] = j;
+        let r = slots[i];
+        let skip = if moved { r.skip as usize } else { 0 } + pre;
+        let len = r.raw as usize - skip - suf;
+        ranges.push(SpillRange { skip: skip as u32, len: len as u32, ..r });
+        rep.stored_body_bytes += len as u64;
+        entries.push(InputEntry { headword: src.key(i).to_owned(), is_page: false });
+    }
+    drop(slots);
+    let mut extra_keys = Vec::new();
+    for (i, targets) in &redirect_targets {
+        for t in targets {
+            extra_keys.push(InputKey { key: src.key(*i).to_owned(), entry: input_index[*t] });
+        }
+    }
+    rep.redirect_keys = extra_keys.len();
+    rep.entries = entries.len();
+
+    let title = src.header().get("Title").filter(|t| !t.trim().is_empty()).cloned().unwrap_or_else(|| stem.clone());
+    let mut src_header: BTreeMap<String, String> = src.header().clone();
+    src_header.remove("Description");
+    let meta = Meta {
+        title,
+        description: src.header().get("Description").cloned().unwrap_or_default(),
+        languages: opts.languages.clone(),
+        author: opts.author.clone(),
+        licence: opts.licence.clone(),
+        content,
+        compact_styles: styles,
+        normalization: norm.clone(),
+        tokenizer: None,
+        resources: match res {
+            ResourcePlan::Keep(v) => v.clone(),
+            _ if with_res => vec![zip_name.clone()],
+            _ => Vec::new(),
+        },
+        page_count: 0,
+        created: opts.created.clone().unwrap_or_else(crate::now_iso8601),
+        modified: opts.modified.clone().unwrap_or_default(),
+        fts: None,
+        source: Some(opts.source_note.clone().unwrap_or_else(|| {
+            serde_json::json!({
+                "converter": format!("odix {}", env!("CARGO_PKG_VERSION")),
+                "file": src.file_name(),
+                "mdx_header": src_header,
+                "mdx_keys": src.len(),
+                "redirects": rep.redirects,
+            })
+        })),
+    };
+    lap(&mut rep, &mut t, "prepare entries");
+    let build = odix_build::build(
+        BuildInput {
+            meta,
+            entries,
+            bodies: Box::new(SpillBodies { spill: std::mem::replace(&mut spill, SpillFile { path: PathBuf::new(), file: None }), ranges }),
+            extra_keys,
+            templates: templates.clone(),
+            uuid: *uuid.as_bytes(),
+            resources: with_res,
+        },
+        &opts.settings,
+        &odix_path,
+    )
+    .context("building the ODIX file")?;
+    for (name, secs) in &build.timings {
+        rep.timings.push((format!("build: {name}"), *secs));
+    }
+    t = Instant::now();
+
+    // 8. Resources.
+    if with_res && !matches!(res, ResourcePlan::Keep(_)) {
+        let zip_path = out_dir.join(&zip_name);
+        rep.resources = Some(match res {
+            ResourcePlan::BesideMdx(mdx_path) => resources::write_zip(mdx_path, &resources::find_mdds(mdx_path), &zip_path, &uuid.to_string())?,
+            ResourcePlan::Sources(v) => resources::pack(v, &zip_path, Some(&uuid.to_string()))?,
+            ResourcePlan::Keep(_) => unreachable!(),
+        });
+        rep.zip_path = Some(zip_path);
+        lap(&mut rep, &mut t, "write resource ZIP");
+    }
+
+    // 9. Check every headword and redirect against the MDX.
+    if opts.verify {
+        let odix = Odix::open(&odix_path)?;
+        odix.verify()?;
+        let tm = odix.templates()?.clone();
+        let mut v = Verify::default();
+        let mut by_id: Vec<(u32, usize)> =
+            entry_idx.iter().enumerate().map(|(j, &i)| (build.entry_id_of[j], i)).collect();
+        by_id.sort_unstable();
+        for &(id, i) in &by_id {
+            v.checked += 1;
+            let key = src.key(i);
+            let hits = odix.lookup(key)?;
+            if !hits.iter().any(|h| h.entry_id == id) {
+                v.lookup_failures += 1;
+                if v.examples.len() < 20 {
+                    v.examples.push(format!("lookup {key:?} misses entry {id}"));
+                }
+            }
+            if odix.headword(id)? != *key {
+                v.headword_mismatches += 1;
+            }
+        }
+        // Bodies: each MDX record prepared again, one at a time, against the stored entry.
+        src.for_each_record(&mut |i, raw| {
+            let j = input_index[i];
+            if j == usize::MAX {
+                return Ok(());
+            }
+            let id = build.entry_id_of[j];
+            let mut expected = prepare_body(raw, is_html, expand);
+            if moved {
+                strip_head_tags(&mut expected);
+            }
+            let raw = odix.entry_raw(id)?;
+            let mut full = String::with_capacity(raw.len() + pre + suf);
+            full.push_str(&tm.entry_header);
+            full.push_str(&String::from_utf8_lossy(&raw));
+            full.push_str(&tm.entry_footer);
+            if full != expected {
+                v.body_mismatches += 1;
+                if v.examples.len() < 20 {
+                    v.examples.push(format!("body of {:?} (entry {id}) differs", src.key(i)));
+                }
+            }
+            Ok(())
+        })?;
+        for (i, targets) in &redirect_targets {
+            v.redirects_checked += 1;
+            let hits = odix.lookup(src.key(*i))?;
+            let ok = targets.iter().all(|t| {
+                let id = build.entry_id_of[input_index[*t]];
+                hits.iter().any(|h| h.entry_id == id)
+            });
+            if !ok {
+                v.redirect_failures += 1;
+                if v.examples.len() < 20 {
+                    v.examples.push(format!("redirect {:?} misses a target", src.key(*i)));
+                }
+            }
+        }
+        rep.verify = Some(v);
+        lap(&mut rep, &mut t, "verify");
+    }
+
+    rep.build = build;
+    rep.odix_path = odix_path;
+    Ok(rep)
+}
+
+fn lap(rep: &mut Report, t: &mut Instant, name: &str) {
+    let now = Instant::now();
+    rep.timings.push((name.to_owned(), (now - *t).as_secs_f64()));
+    odix_core::memtrace::mark(name);
+    *t = now;
+}

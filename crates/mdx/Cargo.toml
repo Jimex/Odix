@@ -1,0 +1,17 @@
+[package]
+name = "mdx"
+description = "MDict MDX/MDD reader (versions 1.2 and 2.0) for the ODIX converter and benchmark"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rayon.workspace = true
+memmap2.workspace = true
+flate2.workspace = true
+libdeflater.workspace = true
+ripemd.workspace = true
+encoding_rs.workspace = true
+regex.workspace = true
+lzokay-native = "0.1"

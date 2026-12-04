@@ -1,0 +1,21 @@
+[package]
+name = "odix-core"
+description = "ODIX dictionary reader: lookup, search and rendering"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+memmap2.workspace = true
+fst.workspace = true
+zstd-safe = { workspace = true, features = ["std"] }
+xxhash-rust.workspace = true
+crc32c.workspace = true
+unicode-normalization.workspace = true
+caseless.workspace = true
+unicode-segmentation.workspace = true
+levenshtein_automata.workspace = true
+pulldown-cmark.workspace = true
+serde.workspace = true
+serde_json.workspace = true

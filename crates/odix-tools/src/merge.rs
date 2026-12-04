@@ -1,0 +1,591 @@
+//! Changes applied to an existing ODIX file, which is rebuilt with them.
+//!
+//! The file is loaded as a list of records: one per entry, and one `@@@LINK=` redirect per
+//! variant key. Patches change that list in the order given, and the result goes through
+//! the converter like any other [`Source`], keeping the file's UUID, settings and
+//! resource ZIPs. Two patch formats:
+//!
+//! - **MDict source text** (`.txt`, see [`crate::source_text`]): the entries of a headword
+//!   replace the file's entries and redirects of that headword; a new headword is added.
+//!   A text of `@@@DELETE` removes the headword.
+//! - **JSON Lines** (`.jsonl` or `.json`), one change per line, as [`Change`] describes:
+//!   the app's edit export. A change with `base_hash` is skipped as a conflict when the
+//!   entry no longer matches it (see [`entry_hash`]).
+//!
+//! Headwords are matched as spelled; when nothing is spelled the same, by the file's key
+//! rules (so `Apple` finds `apple` when the keys ignore case).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use odix_core::render::Templates;
+use odix_core::Odix;
+
+use crate::convert::{convert_source, Options, Report, ResourcePlan, Source};
+use crate::export::SourceMeta;
+use crate::source_text::TextSource;
+
+/// The hash a change's `base_hash` is checked against: XXH3-64 of the entry's HTML as
+/// [`Odix::entry_html`] gives it, as 16 lowercase hex digits.
+pub fn entry_hash(odix: &Odix, id: u32) -> Result<String> {
+    let html = odix.entry_html(id)?;
+    Ok(format!("{:016x}", xxhash_rust::xxh3::xxh3_64(html.as_bytes())))
+}
+
+/// One change of a JSON Lines patch.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum Change {
+    /// The entries of `headword` (or only the `index`-th, counting from 0) get `html`.
+    Replace {
+        headword: String,
+        html: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_hash: Option<String>,
+    },
+    /// A new entry, even when the headword is already there.
+    Add { headword: String, html: String },
+    /// Removes the entries of `headword` (or the `index`-th) and its redirects.
+    #[serde(alias = "hide")]
+    Delete {
+        headword: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_hash: Option<String>,
+    },
+    /// HTML put before the entry's own text.
+    NoteBefore {
+        headword: String,
+        html: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_hash: Option<String>,
+    },
+    /// HTML put after the entry's own text.
+    NoteAfter {
+        headword: String,
+        html: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_hash: Option<String>,
+    },
+    /// `key` leads to the entries of `target`.
+    Redirect { key: String, target: String },
+    /// `key` no longer leads anywhere (its redirects are removed; entries are kept).
+    Unlink { key: String },
+}
+
+#[derive(Clone, Debug)]
+enum Body {
+    /// An entry of the file, by id.
+    Base(u32),
+    Text(String),
+    Link(String),
+}
+
+#[derive(Clone, Debug)]
+struct Rec {
+    key: String,
+    body: Body,
+    before: String,
+    after: String,
+    live: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct MergeReport {
+    pub replaced: usize,
+    pub added: usize,
+    pub deleted: usize,
+    pub noted: usize,
+    pub redirects_added: usize,
+    pub redirects_removed: usize,
+    /// Changes whose headword isn't in the dictionary.
+    pub not_found: Vec<String>,
+    /// Changes skipped because the entry no longer matches their `base_hash`.
+    pub conflicts: Vec<String>,
+    pub entries_before: u32,
+    pub entries_after: usize,
+    #[serde(skip)]
+    pub build: Option<Report>,
+    pub odix_path: Option<PathBuf>,
+    pub zip_path: Option<PathBuf>,
+    pub backup_path: Option<PathBuf>,
+    pub seconds: f64,
+}
+
+/// The file's records and the changes made to them so far.
+pub struct Model<'a> {
+    odix: &'a Odix,
+    recs: Vec<Rec>,
+    by_key: HashMap<String, Vec<usize>>,
+    by_norm: HashMap<String, Vec<usize>>,
+    /// Ignore `base_hash` mismatches.
+    pub force: bool,
+    pub report: MergeReport,
+}
+
+impl<'a> Model<'a> {
+    pub fn load(odix: &'a Odix) -> Result<Model<'a>> {
+        let mut m = Model {
+            odix,
+            recs: Vec::new(),
+            by_key: HashMap::new(),
+            by_norm: HashMap::new(),
+            force: false,
+            report: MergeReport { entries_before: odix.entry_count(), ..Default::default() },
+        };
+        let n = odix.entry_count();
+        let mut headwords = Vec::with_capacity(n as usize);
+        for id in 0..n {
+            let hw = odix.headword(id)?;
+            headwords.push(hw.clone());
+            m.push(hw, Body::Base(id));
+        }
+        let mut variants = Vec::new();
+        odix.for_each_variant(|k, id| variants.push((k.to_owned(), id)))?;
+        for (k, id) in variants {
+            let target = headwords[id as usize].clone();
+            if k != target {
+                m.push(k, Body::Link(target));
+            }
+        }
+        Ok(m)
+    }
+
+    fn push(&mut self, key: String, body: Body) {
+        let i = self.recs.len();
+        self.by_key.entry(key.clone()).or_default().push(i);
+        self.by_norm.entry(self.odix.normalize(&key)).or_default().push(i);
+        self.recs.push(Rec { key, body, before: String::new(), after: String::new(), live: true });
+    }
+
+    /// Live records of `key` as spelled or, when there are none, by the key rules;
+    /// entries (`links` false) or redirects (`links` true).
+    fn find(&self, key: &str, links: bool) -> Vec<usize> {
+        let pick = |v: Option<&Vec<usize>>| -> Vec<usize> {
+            v.map(|v| v.iter().copied().filter(|&i| self.recs[i].live && matches!(self.recs[i].body, Body::Link(_)) == links).collect()).unwrap_or_default()
+        };
+        let exact = pick(self.by_key.get(key));
+        if !exact.is_empty() {
+            return exact;
+        }
+        pick(self.by_norm.get(&self.odix.normalize(key)))
+    }
+
+    /// The entries a change acts on: all of `headword`'s, or the `index`-th.
+    fn targets(&mut self, what: &str, headword: &str, index: Option<usize>, base_hash: Option<&str>) -> Result<Option<Vec<usize>>> {
+        let all = self.find(headword, false);
+        let picked = match index {
+            None => all,
+            Some(n) => all.get(n).map(|&i| vec![i]).unwrap_or_default(),
+        };
+        if picked.is_empty() {
+            let at = index.map(|n| format!(" #{n}")).unwrap_or_default();
+            self.report.not_found.push(format!("{what} {headword:?}{at}"));
+            return Ok(None);
+        }
+        if let (Some(h), false) = (base_hash, self.force) {
+            for &i in &picked {
+                let ok = match &self.recs[i].body {
+                    Body::Base(id) if self.recs[i].before.is_empty() && self.recs[i].after.is_empty() => entry_hash(self.odix, *id)?.eq_ignore_ascii_case(h),
+                    _ => false,
+                };
+                if !ok {
+                    self.report.conflicts.push(format!("{what} {headword:?}: the entry changed since the edit was made"));
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(picked))
+    }
+
+    pub fn apply(&mut self, c: &Change) -> Result<()> {
+        match c {
+            Change::Replace { headword, html, index, base_hash } => {
+                if let Some(t) = self.targets("replace", headword, *index, base_hash.as_deref())? {
+                    for i in t {
+                        let r = &mut self.recs[i];
+                        r.body = Body::Text(html.clone());
+                        r.before.clear();
+                        r.after.clear();
+                        self.report.replaced += 1;
+                    }
+                }
+            }
+            Change::Add { headword, html } => {
+                self.push(headword.clone(), Body::Text(html.clone()));
+                self.report.added += 1;
+            }
+            Change::Delete { headword, index, base_hash } => {
+                if let Some(t) = self.targets("delete", headword, *index, base_hash.as_deref())? {
+                    for i in t {
+                        self.recs[i].live = false;
+                        self.report.deleted += 1;
+                    }
+                    if index.is_none() {
+                        for i in self.find(headword, true) {
+                            self.recs[i].live = false;
+                            self.report.redirects_removed += 1;
+                        }
+                    }
+                }
+            }
+            Change::NoteBefore { headword, html, index, base_hash } | Change::NoteAfter { headword, html, index, base_hash } => {
+                let before = matches!(c, Change::NoteBefore { .. });
+                if let Some(t) = self.targets("note", headword, *index, base_hash.as_deref())? {
+                    for i in t {
+                        let r = &mut self.recs[i];
+                        if before {
+                            r.before = format!("{html}{}", r.before);
+                        } else {
+                            r.after.push_str(html);
+                        }
+                        self.report.noted += 1;
+                    }
+                }
+            }
+            Change::Redirect { key, target } => {
+                if self.find(target, false).is_empty() {
+                    self.report.not_found.push(format!("redirect {key:?} → {target:?}"));
+                } else {
+                    self.push(key.clone(), Body::Link(target.clone()));
+                    self.report.redirects_added += 1;
+                }
+            }
+            Change::Unlink { key } => {
+                let v = self.find(key, true);
+                if v.is_empty() {
+                    self.report.not_found.push(format!("unlink {key:?}"));
+                }
+                for i in v {
+                    self.recs[i].live = false;
+                    self.report.redirects_removed += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A patch in MDict source text: each headword's entries and redirects replace the
+    /// file's (or are added); a text of `@@@DELETE` removes the headword.
+    pub fn apply_text(&mut self, path: &Path) -> Result<Vec<String>> {
+        let src = TextSource::open(&[path.to_path_buf()], BTreeMap::new())?;
+        // Group by headword, in the order headwords first appear.
+        let mut order: Vec<&str> = Vec::new();
+        let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
+        for i in 0..src.len() {
+            let k = src.key(i);
+            groups.entry(k).or_insert_with(|| {
+                order.push(k);
+                Vec::new()
+            });
+            groups.get_mut(k).unwrap().push(i);
+        }
+        for k in order {
+            let recs = &groups[k];
+            let delete = recs.iter().any(|&i| src.body(i).trim() == "@@@DELETE");
+            let old_entries = self.find(k, false);
+            let old_links = self.find(k, true);
+            if delete {
+                if old_entries.is_empty() && old_links.is_empty() {
+                    self.report.not_found.push(format!("delete {k:?}"));
+                    continue;
+                }
+                self.report.deleted += old_entries.len();
+                self.report.redirects_removed += old_links.len();
+            } else {
+                for &i in recs {
+                    let body = src.body(i);
+                    match body.trim_start().strip_prefix("@@@LINK=") {
+                        Some(t) => {
+                            self.push(k.to_owned(), Body::Link(t.lines().next().unwrap_or("").trim().to_owned()));
+                            self.report.redirects_added += 1;
+                        }
+                        None => self.push(k.to_owned(), Body::Text(body.to_owned())),
+                    }
+                }
+                let new_entries = recs.iter().filter(|&&i| !src.body(i).trim_start().starts_with("@@@LINK=")).count();
+                let replaced = new_entries.min(old_entries.len());
+                self.report.replaced += replaced;
+                self.report.added += new_entries - replaced;
+                self.report.deleted += old_entries.len() - replaced;
+                self.report.redirects_removed += old_links.len();
+            }
+            for i in old_entries.into_iter().chain(old_links) {
+                self.recs[i].live = false;
+            }
+        }
+        Ok(src.warnings)
+    }
+
+    /// A patch file: JSON Lines (`.jsonl`, `.json`) or MDict source text (anything else).
+    /// Returns warnings about the file.
+    pub fn apply_file(&mut self, path: &Path) -> Result<Vec<String>> {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if ext != "jsonl" && ext != "json" {
+            return self.apply_text(path);
+        }
+        let text = crate::source_text::read_text(path)?;
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with("//") {
+                continue;
+            }
+            let c: Change = serde_json::from_str(line).with_context(|| format!("{} line {}", path.display(), n + 1))?;
+            self.apply(&c)?;
+        }
+        Ok(Vec::new())
+    }
+
+    /// The records as a converter source, with the file's settings as its header.
+    pub fn into_source(self) -> Result<(MergeSource<'a>, MergeReport)> {
+        let meta = SourceMeta::from_odix(self.odix, false);
+        let tm = self.odix.templates()?.clone();
+        let mut report = self.report;
+        let recs: Vec<Rec> = self.recs.into_iter().filter(|r| r.live).collect();
+        report.entries_after = recs.iter().filter(|r| !matches!(r.body, Body::Link(_))).count();
+        Ok((MergeSource { odix: self.odix, recs, header: meta.to_header(), tm, name: "merge".into() }, report))
+    }
+}
+
+/// The merged records, read by the converter.
+pub struct MergeSource<'a> {
+    odix: &'a Odix,
+    recs: Vec<Rec>,
+    header: BTreeMap<String, String>,
+    tm: Templates,
+    name: String,
+}
+
+impl Source for MergeSource<'_> {
+    fn len(&self) -> usize {
+        self.recs.len()
+    }
+    fn key(&self, i: usize) -> &str {
+        &self.recs[i].key
+    }
+    fn header(&self) -> &BTreeMap<String, String> {
+        &self.header
+    }
+    fn for_each_record(&self, f: &mut dyn FnMut(usize, String) -> Result<()>) -> Result<()> {
+        for (i, r) in self.recs.iter().enumerate() {
+            let text = match &r.body {
+                // The page head goes back in front, so the converter finds it again; notes
+                // go after it, so they don't hide it.
+                Body::Base(id) => {
+                    let raw = String::from_utf8_lossy(&self.odix.entry_raw(*id)?).into_owned();
+                    format!("{}{}{}{raw}{}{}", self.tm.page_head, r.before, self.tm.entry_header, self.tm.entry_footer, r.after)
+                }
+                Body::Text(t) => format!("{}{t}{}", r.before, r.after),
+                Body::Link(t) => format!("@@@LINK={t}"),
+            };
+            f(i, text)?;
+        }
+        Ok(())
+    }
+    fn file_name(&self) -> String {
+        self.name.clone()
+    }
+}
+
+/// How many merges META `source.merges` remembers.
+pub const MAX_MERGES: usize = 50;
+
+#[derive(Clone, Debug)]
+pub struct MergeOptions {
+    /// Build settings; the key rules, content type and full-text index follow the file.
+    pub convert: Options,
+    /// Write here instead of replacing the file.
+    pub out: Option<PathBuf>,
+    /// Keep the replaced file as `<name>.odix.bak` (and `<name>.zip.bak` when the ZIP is rewritten).
+    pub backup: bool,
+    /// Ignore `base_hash` mismatches.
+    pub force: bool,
+    /// Only report what would change.
+    pub dry_run: bool,
+    /// Fail, writing nothing, when a change is not found or conflicts.
+    pub strict: bool,
+    /// Resource sources added to the resource ZIP (they win over files already in it).
+    pub resources_add: Vec<PathBuf>,
+}
+
+impl Default for MergeOptions {
+    fn default() -> Self {
+        MergeOptions { convert: Options::default(), out: None, backup: true, force: false, dry_run: false, strict: false, resources_add: Vec::new() }
+    }
+}
+
+/// The resource ZIPs `odix` at `path` uses: those META lists, or `<name>.zip` beside it.
+pub fn resource_zips(path: &Path, odix: &Odix) -> Vec<PathBuf> {
+    if odix.meta.resources.is_empty() {
+        let p = path.with_extension("zip");
+        return if p.is_file() { vec![p] } else { Vec::new() };
+    }
+    odix.meta.resources.iter().map(|r| path.with_file_name(r)).filter(|p| p.is_file()).collect()
+}
+
+fn replace_file(new: &Path, target: &Path, backup: bool) -> Result<Option<PathBuf>> {
+    let mut bak = None;
+    if target.exists() {
+        if backup {
+            let b = PathBuf::from(format!("{}.bak", target.display()));
+            if b.exists() {
+                std::fs::remove_file(&b)?;
+            }
+            std::fs::rename(target, &b).with_context(|| format!("moving {} aside", target.display()))?;
+            bak = Some(b);
+        } else {
+            std::fs::remove_file(target).with_context(|| format!("removing {}", target.display()))?;
+        }
+    }
+    std::fs::rename(new, target).with_context(|| format!("moving the merged file to {}", target.display()))?;
+    Ok(bak)
+}
+
+/// Applies `patches` to the ODIX file `base` and rebuilds it (see the module notes).
+/// Nothing is written when the check of the result fails, or in `strict` mode when a
+/// change is not found or conflicts.
+pub fn merge(base: &Path, patches: &[PathBuf], opts: &MergeOptions, warn: &mut dyn FnMut(&str)) -> Result<MergeReport> {
+    let start = std::time::Instant::now();
+    let target = opts.out.clone().unwrap_or_else(|| base.to_path_buf());
+    let stem = target.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let work = dir.join(format!(".odix-merge-{stem}"));
+
+    let built = {
+        let odix = Odix::open(base).with_context(|| format!("opening {}", base.display()))?;
+        let mut model = Model::load(&odix)?;
+        model.force = opts.force;
+        for p in patches {
+            for w in model.apply_file(p)? {
+                warn(&format!("{}: {w}", p.display()));
+            }
+        }
+        if opts.strict && (!model.report.not_found.is_empty() || !model.report.conflicts.is_empty()) {
+            bail!("{} changes not found and {} conflicts; nothing written (--strict)", model.report.not_found.len(), model.report.conflicts.len());
+        }
+        let (src, mut report) = model.into_source()?;
+        if opts.dry_run {
+            report.seconds = start.elapsed().as_secs_f64();
+            return Ok(report);
+        }
+        if report.entries_after == 0 {
+            bail!("every entry would be removed; nothing written");
+        }
+
+        let meta = SourceMeta::from_odix(&odix, false);
+        let mut o = opts.convert.clone();
+        o.casefold = meta.casefold;
+        o.strip_marks = meta.strip_marks;
+        o.strip_chars = meta.strip_chars.clone();
+        o.settings.fts = o.settings.fts && meta.fts;
+        o.languages = meta.languages.clone();
+        o.author = meta.author.clone();
+        o.licence = meta.licence.clone();
+        o.uuid = Some(odix.header.uuid);
+        // Where the dictionary came from and when it was made stay; the merge is dated and
+        // noted in source.merges (the last MAX_MERGES).
+        let now = crate::now_iso8601();
+        if !odix.meta.created.is_empty() {
+            o.created = Some(odix.meta.created.clone());
+        }
+        o.modified = Some(now.clone());
+        let mut source = match odix.meta.source.clone() {
+            Some(serde_json::Value::Object(m)) => m,
+            Some(other) => serde_json::Map::from_iter([("original".to_owned(), other)]),
+            None => serde_json::Map::new(),
+        };
+        let mut merges = match source.remove("merges") {
+            Some(serde_json::Value::Array(a)) => a,
+            _ => Vec::new(),
+        };
+        merges.push(serde_json::json!({
+            "at": now,
+            "tool": format!("odix {}", env!("CARGO_PKG_VERSION")),
+            "patches": patches.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            "replaced": report.replaced, "added": report.added, "deleted": report.deleted, "notes": report.noted,
+            "redirects_added": report.redirects_added, "redirects_removed": report.redirects_removed,
+        }));
+        if merges.len() > MAX_MERGES {
+            merges.drain(..merges.len() - MAX_MERGES);
+        }
+        source.insert("merges".into(), serde_json::Value::Array(merges));
+        o.source_note = Some(serde_json::Value::Object(source));
+        o.expand_compact = false;
+
+        let zips = resource_zips(base, &odix);
+        // The existing ZIPs can stay as they are only when the result keeps the file's place and name.
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let same_place = opts.out.is_none() || canon(&target.with_extension("")) == canon(&base.with_extension(""))
+            || (canon(&dir) == canon(base.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))) && stem == base.file_stem().unwrap_or_default().to_string_lossy());
+        let plan = if !opts.resources_add.is_empty() || (!same_place && !zips.is_empty()) {
+            let mut v = opts.resources_add.clone();
+            v.extend(zips.iter().cloned());
+            ResourcePlan::Sources(v)
+        } else {
+            ResourcePlan::Keep(zips.iter().map(|z| z.file_name().unwrap().to_string_lossy().into_owned()).collect())
+        };
+
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work)?;
+        let r = convert_source(&src, &stem, &plan, &work, &o);
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&work);
+                return Err(e);
+            }
+        };
+        if let Some(v) = &r.verify {
+            if v.lookup_failures + v.body_mismatches + v.redirect_failures > 0 {
+                let _ = std::fs::remove_dir_all(&work);
+                bail!("the merged file failed its check ({} lookup failures, {} body mismatches, {} redirect failures); nothing replaced: {:?}", v.lookup_failures, v.body_mismatches, v.redirect_failures, v.examples);
+            }
+        }
+        report.build = Some(r);
+        report
+        // The base file is closed here, so it can be moved on every system.
+    };
+    let mut report = built;
+    let r = report.build.as_ref().unwrap();
+    let new_odix = r.odix_path.clone();
+    let new_zip = r.zip_path.clone();
+    report.backup_path = replace_file(&new_odix, &target, opts.backup && target.exists())?;
+    report.odix_path = Some(target.clone());
+    if let Some(z) = new_zip {
+        let zt = dir.join(z.file_name().unwrap());
+        replace_file(&z, &zt, opts.backup)?;
+        report.zip_path = Some(zt);
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    report.seconds = start.elapsed().as_secs_f64();
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_parse() {
+        let c: Change = serde_json::from_str(r#"{"op":"replace","headword":"a","html":"<b>a</b>","base_hash":"00ff"}"#).unwrap();
+        assert_eq!(c, Change::Replace { headword: "a".into(), html: "<b>a</b>".into(), index: None, base_hash: Some("00ff".into()) });
+        let c: Change = serde_json::from_str(r#"{"op":"hide","headword":"a","index":1}"#).unwrap();
+        assert_eq!(c, Change::Delete { headword: "a".into(), index: Some(1), base_hash: None });
+        let c: Change = serde_json::from_str(r#"{"op":"note-after","headword":"a","html":"x"}"#).unwrap();
+        assert!(matches!(c, Change::NoteAfter { .. }));
+        assert!(serde_json::from_str::<Change>(r#"{"op":"rename","headword":"a"}"#).is_err());
+    }
+}
