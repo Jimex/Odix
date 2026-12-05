@@ -1,0 +1,133 @@
+# ODIX
+
+[English](README.md) · 简体中文
+
+> 本文是英文 [README.md](README.md) 的简体中文译本。两者如有出入，以英文版为准。
+
+ODIX（Open Dictionary Index & Text，开放词典索引与文本格式）是一种开放、高性能的词典格式，专为快速索引和结构化文本存储而设计。一部词典就是一个只读的 `.odix` 文件；图片、音频等媒体放在可选的标准 `.zip` 资源包中。本仓库包含该格式的规范及其 Rust 参考实现：读取器、写入器、MDict（`.mdx`/`.mdd`）转换器，以及命令行工具 `odix-cli`。
+
+- **规范：**[docs/spec.md](docs/spec.md)（English）· [docs/spec.zh-CN.md](docs/spec.zh-CN.md)（简体中文）
+- **状态：**草案 v0.1。v1.0 之前，磁盘格式仍可能变化；参见规范中的待定问题。
+
+简而言之，它能做到：
+
+- **打开耗时恒定。**打开文件只读取一页，其余部分通过内存映射访问；不解压任何内容，也不随词典大小增长。
+- **原地搜索。**精确、前缀和模糊词头查询直接在映射的文件中遍历 FST；全文搜索读取倒排索引。一次查询最多解压一个约 16 KB 的块。
+- **文件小巧。**词条用 zstd 压缩，并使用由词条本身训练出的训练字典，因此小块也能压得很紧。
+- **自带读取规则。**键的规范化和分词方式都声明在文件中，因此每个读取器找到的词条都相同。
+
+文件以 9 字节魔数 `ODIX\0\r\n\x1a\n` 和 64 字节文件头开始（格式版本 1.0，`Header::format_name()` 返回 "ODIX 1.0"）；其他文件一律拒绝（"not an ODIX file"）。META 中注明了配置 `odix-norm-1` 和 `odix-uax29-cjk2-1`；资源 ZIP 带有 `ODIX-UUID=` 注释，转换器将其命名为 `<名称>.res.zip`（与 MDict 读取器使用的名称相同；早期转换器生成的文件可能名为 `<名称>.zip`，读取器仍能找到）。ODIX 在设计阶段曾叫 LDX；那一时期的文件不会被读取。
+
+`crates/odix-tools/tests/convert.rs` 会转换 `tests/data` 中的小型 MDX 词典并检查结果；`tests/cli.rs` 会运行 `odix-cli` 命令。这些测试词典都是专为测试制作的小文件；本仓库不包含任何真实词典的内容。
+
+## Crate
+
+| Crate | 说明 |
+|---|---|
+| `crates/odix-core` | Android 和 Windows 应用共用的读取器：打开文件、精确/前缀/模糊查询、全文搜索、渲染（紧凑 HTML、Markdown、纯文本）和页面组装。尚无语言绑定（计划用 UniFFI 生成 Kotlin 绑定，用 csbindgen 生成 C# 绑定）。 |
+| `crates/odix-build` | 写入器。 |
+| `crates/odix-ffi` | 供 DictTango Android 应用使用的 JNI 绑定（`cn.jimex.dict.engine.odix.OdixNative`、`libodix_ffi.so`），用 `bench/build-android-ffi.sh` 构建。 |
+| `crates/mdx` | MDict MDX/MDD 读取器（1.2 和 2.0 版，支持键索引加密和 zlib/LZO），供转换器使用，也用作 MDX 基准。 |
+| `crates/odix-tools` | `odix-cli` 命令（见下文）及其背后的库（转换、资源 ZIP），`odix-ffi` 也使用该库。 |
+| `crates/odix-prefix-bench` | 多词典前缀搜索基准测试（桌面和 Android）。 |
+| `bench/readmdict_baseline.py` | 纯 MDX 基准（readmdict），运行 `odix-cli bench` 写出的查询。 |
+
+## 构建
+
+需要 Rust（stable；Windows 上使用 MSVC 工具链）。
+
+```sh
+cargo build --release
+cargo test --release
+```
+
+生成的命令为 `target/release/odix-cli`（Windows 上为 `odix-cli.exe`）。例如，转换一部词典、检查它并与 MDX 对比：
+
+```sh
+odix-cli convert path/to/example.mdx -o out --json out/convert.json
+odix-cli verify out/example.odix --against path/to/example.mdx
+odix-cli bench --mdx path/to/example.mdx --odix out/example.odix --out out/bench
+python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json out/bench/readmdict.json
+```
+
+**MDX 键顺序检查（可选）。**`convert` 可以检查 MDX 的键是否按 MDict 构建工具写入的顺序排列，这需要 DictTango 应用的 C++ 排序模块。构建时会在 `../Android/libCommon/src/main/cpp` 或 `ODIX_SORT_CPP` 指定的文件夹中查找该模块，并用 C++17 编译器编译。找不到时，构建会给出警告并跳过这项检查，其他不受影响。
+
+**Android。**`bench/build-android-ffi.sh` 用 Android NDK（设置 `ANDROID_NDK_HOME`，或传入 NDK 文件夹）为 arm64-v8a、armeabi-v7a 和 x86 构建 `libodix_ffi.so`，并复制到应用的 `libDictEngine/src/main/jniLibs`。`bench/build-android.sh` 为 arm64 手机构建前缀搜索基准测试。两个脚本都使用 NDK 的 Windows 工具链。
+
+**Android 示例。**[`examples/android`](examples/android) 是一个小应用，通过 `libodix_ffi.so` 在 ODIX 文件中查词：前缀搜索和全文搜索、在 WebView 中显示词条及其资源，并附带一部演示词典。它的 `build-ffi.sh` 可在 Linux、macOS 或 Windows 上构建该库；详见其 README。
+
+## `odix-cli` 命令
+
+`odix-cli --help` 列出所有命令，`odix-cli <命令> --help` 列出其选项。出现任何错误时，命令都会以错误状态退出，脚本可以据此判断。
+
+| 命令 | 作用 |
+|---|---|
+| `odix-cli convert <x.mdx> [-o folder]` | MDX（及其 MDD 文件，或其 `x.res.zip` 文件）→ `x.odix` + `x.res.zip`，未给出 `-o` 时放在 MDX 旁边，然后对照 MDX 做完整检查。选项：块大小、zstd 训练字典大小和压缩级别、`--no-fts`、`--expand-compact`、`--casefold`（默认跟随 MDX 的 KeyCaseSensitive）、`--strip-chars`（键中要忽略的字符；默认不忽略任何字符，见[键](#键)）、`--no-redirect-hints`、`--no-templates`、`--no-resources`、`--no-verify`、`--json report.json`，以及覆盖 `.odix` 的 `--force`。 |
+| `odix-cli build <source.txt…> [-o x.odix]` | MDict 源文本（MdxBuilder 读取的格式）→ `.odix`，然后像 `convert` 一样对照源文本检查。设置依次来自 `--like x.odix`、`--meta x.meta.json`，或存在时的 `<source>.meta.json`，再由以下选项覆盖：`--title`、`--description` 或 `--description-file`、`--stylesheet`（MDict 紧凑 HTML 样式表）、`--format html, text or markdown`、`--languages`、`--author`、`--licence`、`convert` 的键选项，以及生成 `<名称>.res.zip` 的 `--resources <sources…>`（来源写法同 `odix-cli res pack`）。 |
+| `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict 源文本：先是所有词条，然后把每个变体键或重定向键写成 `@@@LINK=` 词条，UTF-8 编码，CRLF 换行。`res://` 链接还原为 MDict 使用的相对链接和 `sound://` 链接，共用的样式表和脚本链接也放回每个词条开头（用 `--keep-links`、`--no-page-head` 可保持原样）。同时在旁边写出 `x.meta.json`（`build` 读取的设置），紧凑 HTML 词典还会写出 `x.stylesheet.txt`，并打印可重新生成该词典的 `build` 命令。 |
+| `odix-cli merge <x.odix> <patch…> [-o out.odix]` | 应用修改并原地重建文件，旧文件保留为 `x.odix.bak`（`--no-backup` 则不保留）。UUID、设置、`created` 日期、`source` 说明和资源 ZIP 保持不变；META 会加上 `modified` 日期，并在 `source.merges` 中记录这次合并。补丁按顺序应用（见下文）。`--dry-run` 只报告不写入，`--strict` 在有修改找不到目标或冲突时什么也不写，`--force` 会应用 `base_hash` 已不匹配的修改，`--resources-add <sources…>` 向资源 ZIP 添加文件。结果检查不通过时，不替换任何文件。 |
+| `odix-cli lookup <x.odix> <word> [--html] [--json] [--prefix n]` | 按查询顺序列出一个词查到的词条，并附上 JSON Lines 修改可携带的 `base_hash`。`--prefix n` 则改为列出单词列表的前 n 行，与应用中显示的一样。 |
+| `odix-cli res pack <sources…> (-o x.zip or --for x.odix)` | 把 MDD 文件（含其 `.1.mdd`、`.2.mdd` 分卷）、MDX 的资源（其 MDD 文件及旁边零散的 css、js、字体和图片文件）、ZIP 和文件夹打包成一个资源 ZIP。多个来源中有同名文件时，以先出现的为准。`--for` 在 ODIX 文件旁边写出带 `ODIX-UUID=` 注释的 `<名称>.res.zip`；`--uuid` 可手动设置该注释。没有 `--force` 时不覆盖已有文件。 |
+| `odix-cli res list <x.mdd, x.zip or folder> [--json]` | 列出文件及其大小。 |
+| `odix-cli res extract <x.mdd or x.zip…> -o folder [--force]` | 解压到文件夹。名称中含 `..`、盘符或以斜杠开头的文件会被略过；已存在的文件也会跳过，除非指定 `--force`。 |
+| `odix-cli res verify <x.mdd or x.zip…> [--for x.odix]` | 读取每个文件（检查 ZIP 的 CRC），并检查 ZIP 的 UUID 注释。 |
+| `odix-cli info <x.odix> [--json]` | 文件头、META、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 |
+| `odix-cli verify <x.odix> [--quick] [--no-resource-read] [--against x.mdx]` | 检查各节的校验和，解码每个词条，确认每个词头和变体键都能查到，读取资源 ZIP 并检查其 UUID。`--against` 还会查询 MDX 的每个键。 |
+| `odix-cli bench --mdx x.mdx --odix x.odix --out folder` | 把 ODIX 与优化过的 MDX 读取器对比：打开、查询、前缀、模糊和全文搜索。 |
+
+### 键
+
+一个 ODIX 文件只有一个键索引（KEYS）。每个词条保留原样的显示词头，每个重定向保留自己的拼写（VARS）；两者都按规范化后的形式查到：
+
+1. NFKC（全角字母变为 ASCII，`ﬁ` 变为 `fi`）；
+2. 大小写折叠，除非词典区分大小写（`convert` 跟随 MDX 的 `KeyCaseSensitive`；`--casefold full, turkic or none` 可覆盖）；
+3. 去掉 `--strip-chars` 给出的字符，且只去掉这些字符：`--strip-chars "-"` 让 `e-mail` 和 `email` 成为同一个键，`--strip-chars "-_'’"` 还会忽略下划线和两种撇号，`--strip-chars ""`（默认）不忽略任何字符；
+4. 去掉首尾空格，连续空格合并为一个。
+
+空格、句点和重音符号除非列出，否则都保留：`o.k.` 和 `ok`、`café` 和 `cafe` 是不同的键。如果去掉这些字符后键会变为空（例如列出了 `-` 时的词头 `-`），则该键使用未去掉任何字符的文本，词头、重定向和查询都是如此；报告中把这种情况计为空键回退。这些规则存储在 META 中（`normalization`，其中 `strip_chars` 是由单字符字符串组成的数组），每次查询都使用它们，命令行工具和应用都一样（两者都调用 `odix-core`）。
+
+MDX 文件头中的 `StripKey` 不会被使用：报告会显示它的值，并注明已忽略。多个词条可以共用一个键；查询会全部返回，顺序为：先是词头拼写与输入相同的词条，然后是通过拼写与输入相同的重定向找到的词条，再是忽略大小写后匹配的词条，最后是其余词条，每组内按词条顺序排列。
+
+重定向（`@@@LINK=`）先按原样的键查找目标，再按查询所用的同一套键规则查找。仍然找不到的目标会报告为悬空重定向。除非给出 `--no-redirect-hints`，还会在忽略 MDict 标点（`` @_&$/.,-'()[]#<>!``）的情况下再查一次，唯一的匹配会列在重定向提示中；这只用于诊断，不会改变重定向或键。
+
+### MDict 源文本
+
+MdxBuilder 读取的格式，也是 `build` 读取、`export` 写出的格式：
+
+```text
+apple
+<link rel="stylesheet" href="dict.css"><b>apple</b> <a href="sound://snd/apple.mp3">♪</a>
+</>
+Apples
+@@@LINK=apple
+</>
+```
+
+每个词条依次是词头行、词条内容的各行，以及只有 `</>` 的一行。内容为 `@@@LINK=word` 的词条是重定向，它会成为所指向词条的变体键。一个词头可以有多个词条。词条之间的空行会被跳过。文件须为 UTF-8（有无 BOM 均可）或带 BOM 的 UTF-16；其他编码会被拒绝，并指出文本从哪一行起不再是 UTF-8。先 `export` 再 `build` 得到的是同一部词典：这一往返在每部测试词典和一部大型真实词典上都测试过。
+
+### `odix-cli merge` 的补丁
+
+**MDict 源文本**（`.txt`）：每个词头的词条和重定向替换文件中该词头原有的词条和重定向；新词头则会被添加。内容为 `@@@DELETE` 的词条会删除该词头及其重定向。
+
+**JSON Lines**（`.jsonl` 或 `.json`），每行一个修改，也是应用导出编辑内容所用的格式：
+
+```text
+{"op": "replace", "headword": "cat", "html": "<b>cat</b> …", "base_hash": "c1f0182ef1741e75"}
+{"op": "add", "headword": "catnip", "html": "…"}
+{"op": "delete", "headword": "bank", "index": 1}
+{"op": "note-before", "headword": "dog", "html": "<p>…</p>"}
+{"op": "note-after", "headword": "dog", "html": "<p>…</p>"}
+{"op": "redirect", "key": "hound", "target": "dog"}
+{"op": "unlink", "key": "kitty"}
+```
+
+`replace`、`delete` 和两种注释作用于该词头的所有词条；词头有多个词条时，也可以用 `index`（从 0 开始）指定其中一个。带有 `base_hash`（词条 HTML 的 XXH3-64，即 `odix-cli lookup` 显示的值）时，如果该词条之后已被修改，这项修改会作为冲突跳过。`delete` 也可写作 `hide`。词头先按拼写匹配，否则按词典的键规则匹配。目标被删除的重定向会被去掉并报告。
+
+## 许可证
+
+代码和规范采用以下任一许可证授权，由你选择：
+
+- Apache License, Version 2.0（[LICENSE-APACHE](LICENSE-APACHE)）
+- MIT license（[LICENSE-MIT](LICENSE-MIT)）
+
+除非你明确另行声明，你有意提交以纳入本作品的任何贡献（按 Apache-2.0 许可证的定义）均按上述方式双重授权，不附加任何其他条款或条件。

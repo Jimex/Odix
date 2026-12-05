@@ -1,5 +1,7 @@
 # ODIX
 
+English · [简体中文](README.zh-CN.md)
+
 ODIX (Open Dictionary Index & Text) is an open, high-performance dictionary format designed for fast indexing and structured text storage. A dictionary is one read-only `.odix` file; images, audio and other media go in optional standard `.zip` resource packages. This repository holds the format's specification and its reference implementation in Rust: a reader, a writer, a converter from MDict (`.mdx`/`.mdd`) and a command-line tool, `odix-cli`.
 
 - **Specification:** [docs/spec.md](docs/spec.md) (English) · [docs/spec.zh-CN.md](docs/spec.zh-CN.md) (简体中文)
