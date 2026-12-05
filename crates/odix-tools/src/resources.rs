@@ -42,6 +42,54 @@ fn method_for(path: &str) -> CompressionMethod {
     }
 }
 
+/// The resource ZIP the converter writes for `<stem>.odix`: `<stem>.res.zip`, the name MDict
+/// readers give a dictionary's resource ZIP. (A plain `<stem>.zip` is often the archive the
+/// dictionary was downloaded in, so it is never written.)
+pub fn res_zip_name(stem: &str) -> String {
+    format!("{stem}.res.zip")
+}
+
+/// The resource ZIP of an ODIX file whose META lists none: `<name>.res.zip` beside it, or
+/// `<name>.zip`, which converters wrote before.
+pub fn default_res_zip(odix: &Path) -> Option<PathBuf> {
+    let stem = odix.with_extension("");
+    [format!("{}.res.zip", stem.display()), format!("{}.zip", stem.display())]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+/// `name.res.zip`, then `name.res.1.zip`, `name.res.2.zip`, …: the resource ZIPs MDict readers
+/// load in place of the MDD files.
+pub fn find_res_zips(mdx: &Path) -> Vec<PathBuf> {
+    let stem = mdx.with_extension("");
+    let mut out = Vec::new();
+    let first = PathBuf::from(format!("{}.res.zip", stem.display()));
+    if !first.is_file() {
+        return out;
+    }
+    out.push(first);
+    for n in 1.. {
+        let p = PathBuf::from(format!("{}.res.{n}.zip", stem.display()));
+        if !p.is_file() {
+            break;
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// The packed resources an MDX has, as MDict readers choose them: its resource ZIPs when there
+/// are any, otherwise its MDD files.
+pub fn mdx_resources(mdx: &Path) -> Vec<PathBuf> {
+    let zips = find_res_zips(mdx);
+    if zips.is_empty() {
+        find_mdds(mdx)
+    } else {
+        zips
+    }
+}
+
 /// `name.mdd`, then `name.1.mdd`, `name.2.mdd`, … as MDict splits them.
 pub fn find_mdds(mdx: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -81,7 +129,9 @@ pub fn has_loose_files(mdx_path: &Path) -> bool {
     !loose_files(mdx_path).is_empty()
 }
 
-/// MDD files and loose files next to the MDX → `out`, as the converter packs them.
+/// The MDX's packed resources ([`mdx_resources`]: MDD files or resource ZIPs) and the loose files
+/// next to it → `out`, as the converter packs them. `out` may be one of those ZIPs: they are read
+/// before it is replaced.
 pub fn write_zip(mdx_path: &Path, mdds: &[PathBuf], out: &Path, uuid: &str) -> Result<ResReport> {
     let mut z = ZipPacker::create(out)?;
     // Loose files win over MDD members of the same name, as in MDict readers.

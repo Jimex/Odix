@@ -77,7 +77,7 @@ object OdixNative {
      * the characters in [stripChars] (none when empty; the MDX's StripKey is not used) and keep
      * accents. [caseMode]: -1 follows the MDX's KeyCaseSensitive, 0 folds case, 1 keeps it. These are
      * the rules `odix-cli convert` applies, through the same code. [fts] adds a full-text index;
-     * [resources] packs the MDD files and the loose files next to the MDX into `<outDir>/<mdx name>.zip`.
+     * [resources] packs the MDD files and the loose files next to the MDX into `<outDir>/<mdx name>.res.zip`.
      */
     @JvmStatic external fun convert(mdxPath: String, outDir: String, stripChars: String, caseMode: Int, level: Int, fts: Boolean, resources: Boolean): String
 

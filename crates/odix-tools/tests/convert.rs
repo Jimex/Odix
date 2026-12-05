@@ -136,7 +136,7 @@ fn damaged_or_foreign_files_are_refused() {
     assert!(msg.contains("checksum") || msg.contains("major version"), "{msg}");
 }
 
-/// The resource ZIP of an MDX with an MDD: `<name>.zip`, named in META, with an `ODIX-UUID=`
+/// The resource ZIP of an MDX with an MDD: `<name>.res.zip`, named in META, with an `ODIX-UUID=`
 /// comment naming the dictionary. Needs an MDX with an MDD, so it runs only when ODIX_TEST_MDX
 /// is set:
 ///   cargo test -p odix-tools --test convert -- --ignored
@@ -151,8 +151,8 @@ fn resource_zip_names_its_dictionary() {
     o.settings.fts = false;
     let r = convert::convert(&mdx, dir.path(), &o).unwrap();
     let d = Odix::open(&r.odix_path).unwrap();
-    assert_eq!(d.meta.resources, vec![format!("{stem}.zip")]);
-    let z = zip::ZipArchive::new(std::fs::File::open(dir.path().join(format!("{stem}.zip"))).unwrap()).unwrap();
+    assert_eq!(d.meta.resources, vec![format!("{stem}.res.zip")]);
+    let z = zip::ZipArchive::new(std::fs::File::open(dir.path().join(format!("{stem}.res.zip"))).unwrap()).unwrap();
     let c = String::from_utf8_lossy(z.comment()).into_owned();
     assert!(c.starts_with("ODIX-UUID="), "{c}");
     assert_eq!(odix_core::format::resource_zip_uuid(&c), Some(d.uuid().as_str()));

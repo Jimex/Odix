@@ -42,7 +42,7 @@ import java.util.concurrent.Executors
  *
  * The native reader needs a file path, so dictionaries are copied into the app's files folder:
  * the bundled demo on first run, and files picked with Open… (pick the `.odix` file and its
- * `.zip` together to get its pictures, styles and sounds).
+ * `.res.zip` together to get its pictures, styles and sounds).
  */
 class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
@@ -177,7 +177,7 @@ class MainActivity : Activity() {
             try {
                 val copied = uris.map { copyIn(it) }
                 val odix = copied.firstOrNull { it.name.endsWith(".odix", ignoreCase = true) }
-                if (odix == null) post { toast("Pick an .odix file (and its .zip, if it has one)") }
+                if (odix == null) post { toast("Pick an .odix file (and its .res.zip, if it has one)") }
                 else open(odix)
             } catch (e: Exception) {
                 post { toast(e.message ?: e.toString()) }

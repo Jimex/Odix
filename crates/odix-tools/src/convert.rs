@@ -419,7 +419,7 @@ impl Source for MdxSource {
 
 /// Where the resource ZIP's files come from.
 pub enum ResourcePlan {
-    /// The MDD files and loose files beside an MDX, as MDict readers find them.
+    /// The MDD files (or resource ZIPs) and loose files beside an MDX, as MDict readers find them.
     BesideMdx(PathBuf),
     /// MDD, MDX, ZIP files or folders, as `odix-cli res pack` takes them; the first file of a name wins.
     Sources(Vec<PathBuf>),
@@ -427,7 +427,7 @@ pub enum ResourcePlan {
     Keep(Vec<String>),
 }
 
-/// MDX (and the MDD files beside it) → `<out_dir>/<name>.odix` and `<name>.zip`.
+/// MDX (and the MDD files beside it) → `<out_dir>/<name>.odix` and `<name>.res.zip`.
 pub fn convert(mdx_path: &Path, out_dir: &Path, opts: &Options) -> Result<Report> {
     let src = MdxSource::open(mdx_path)?;
     let stem = mdx_path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -452,7 +452,7 @@ pub fn source_casefold(h: &BTreeMap<String, String>) -> CaseFold {
     }
 }
 
-/// Any [`Source`] → `<out_dir>/<stem>.odix` (and `<stem>.zip` when there are resources).
+/// Any [`Source`] → `<out_dir>/<stem>.odix` (and `<stem>.res.zip` when there are resources).
 pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir: &Path, opts: &Options) -> Result<Report> {
     let mut rep = Report::default();
     let mut t = Instant::now();
@@ -725,10 +725,10 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
 
     // 5–7. Build the ODIX file.
     let odix_path = out_dir.join(format!("{stem}.odix"));
-    let zip_name = format!("{stem}.zip");
+    let zip_name = resources::res_zip_name(&stem);
     let with_res = opts.resources
         && match res {
-            ResourcePlan::BesideMdx(mdx_path) => !resources::find_mdds(mdx_path).is_empty() || resources::has_loose_files(mdx_path),
+            ResourcePlan::BesideMdx(mdx_path) => !resources::mdx_resources(mdx_path).is_empty() || resources::has_loose_files(mdx_path),
             ResourcePlan::Sources(v) => !v.is_empty(),
             ResourcePlan::Keep(v) => !v.is_empty(),
         };
@@ -815,7 +815,7 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
     if with_res && !matches!(res, ResourcePlan::Keep(_)) {
         let zip_path = out_dir.join(&zip_name);
         rep.resources = Some(match res {
-            ResourcePlan::BesideMdx(mdx_path) => resources::write_zip(mdx_path, &resources::find_mdds(mdx_path), &zip_path, &uuid.to_string())?,
+            ResourcePlan::BesideMdx(mdx_path) => resources::write_zip(mdx_path, &resources::mdx_resources(mdx_path), &zip_path, &uuid.to_string())?,
             ResourcePlan::Sources(v) => resources::pack(v, &zip_path, Some(&uuid.to_string()))?,
             ResourcePlan::Keep(_) => unreachable!(),
         });

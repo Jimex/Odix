@@ -11,7 +11,7 @@ of Kotlin, with no libraries beyond the Android framework:
 - the dictionary's META (`metaJson`) under About this dictionary.
 
 It opens a bundled demo dictionary (16 fruit words written for this sample) on first run. Open…
-picks your own `.odix` file; pick its `.zip` in the same go to get its resources.
+picks your own `.odix` file; pick its `.res.zip` (or `.zip`) in the same go to get its resources.
 
 ## Build
 

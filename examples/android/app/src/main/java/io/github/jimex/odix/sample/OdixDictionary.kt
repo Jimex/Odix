@@ -17,7 +17,7 @@ data class Hit(val headword: String, val id: Int)
  *
  * Entries link to other entries as `entry://<headword>` and to resources as `res://<path>`
  * (older dictionaries and their scripts may still use `sound://`, which means the same).
- * Resources live in the ZIPs META names, normally `<name>.zip` beside the `.odix` file.
+ * Resources live in the ZIPs META names, normally `<name>.res.zip` beside the `.odix` file.
  */
 class OdixDictionary(val file: File) : Closeable {
     private val handle: Long = OdixNative.open(file.path)
@@ -36,7 +36,7 @@ class OdixDictionary(val file: File) : Closeable {
         val dir = file.parentFile
         val names = meta.optJSONArray("resources")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty()
         val files = names.map { File(dir, it) }.filter { it.isFile }
-            .ifEmpty { listOf(File(dir, file.nameWithoutExtension + ".zip")).filter { it.isFile } }
+            .ifEmpty { listOf(".res.zip", ".zip").map { File(dir, file.nameWithoutExtension + it) }.filter { it.isFile }.take(1) }
         for (f in files) {
             val zip = ZipFile(f)
             zips.add(zip)

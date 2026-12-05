@@ -490,7 +490,7 @@ Images, audio, fonts and other media go in one or more standard ZIP files next t
 
 ### Pairing
 
-- `META` lists the resource files in search order, for example `["example.zip", "example.audio.zip"]`. The first file containing a path wins.
+- `META` lists the resource files in search order, for example `["example.res.zip", "example.audio.zip"]`. The first file containing a path wins.
 - Each ZIP's archive comment is `ODIX-UUID=<uuid>`, matching the header's file UUID, so a reader can't pair a dictionary with the wrong resources.
 - Resource files are optional at read time. A reader without the audio ZIP still shows text and images. This allows a smaller download with audio added later.
 

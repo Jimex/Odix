@@ -406,7 +406,7 @@ pub struct MergeOptions {
     pub convert: Options,
     /// Write here instead of replacing the file.
     pub out: Option<PathBuf>,
-    /// Keep the replaced file as `<name>.odix.bak` (and `<name>.zip.bak` when the ZIP is rewritten).
+    /// Keep the replaced file as `<name>.odix.bak` (and `<name>.res.zip.bak` when the ZIP is rewritten).
     pub backup: bool,
     /// Ignore `base_hash` mismatches.
     pub force: bool,
@@ -424,11 +424,11 @@ impl Default for MergeOptions {
     }
 }
 
-/// The resource ZIPs `odix` at `path` uses: those META lists, or `<name>.zip` beside it.
+/// The resource ZIPs `odix` at `path` uses: those META lists, or `<name>.res.zip` (or the older
+/// `<name>.zip`) beside it.
 pub fn resource_zips(path: &Path, odix: &Odix) -> Vec<PathBuf> {
     if odix.meta.resources.is_empty() {
-        let p = path.with_extension("zip");
-        return if p.is_file() { vec![p] } else { Vec::new() };
+        return crate::resources::default_res_zip(path).into_iter().collect();
     }
     odix.meta.resources.iter().map(|r| path.with_file_name(r)).filter(|p| p.is_file()).collect()
 }

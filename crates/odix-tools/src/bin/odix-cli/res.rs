@@ -27,7 +27,7 @@ enum Cmd {
         /// .mdd, .mdx, .zip files or folders.
         #[arg(required = true)]
         sources: Vec<PathBuf>,
-        /// The ZIP to write (default with --for: <name>.zip beside the ODIX file).
+        /// The ZIP to write (default with --for: <name>.res.zip beside the ODIX file).
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// The ODIX file the ZIP belongs to: its UUID goes in the ZIP comment.
@@ -88,7 +88,7 @@ fn pack(sources: &[PathBuf], out: Option<PathBuf>, for_odix: Option<PathBuf>, uu
     };
     let out = match (out, &for_odix) {
         (Some(o), _) => o,
-        (None, Some(o)) => o.with_extension("zip"),
+        (None, Some(o)) => o.with_file_name(odix_tools::resources::res_zip_name(&o.file_stem().unwrap_or_default().to_string_lossy())),
         (None, None) => bail!("give the ZIP to write with -o, or the ODIX file it belongs to with --for"),
     };
     if out.exists() && !force {
@@ -97,7 +97,7 @@ fn pack(sources: &[PathBuf], out: Option<PathBuf>, for_odix: Option<PathBuf>, uu
     if let Some(o) = &for_odix {
         let odix = Odix::open(o)?;
         let name = out.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let stem_zip = format!("{}.zip", o.file_stem().unwrap_or_default().to_string_lossy());
+        let stem_zip = odix_tools::resources::res_zip_name(&o.file_stem().unwrap_or_default().to_string_lossy());
         let listed = odix.meta.resources.iter().any(|r| r.eq_ignore_ascii_case(&name));
         if !listed && !name.eq_ignore_ascii_case(&stem_zip) && !odix.meta.resources.is_empty() {
             eprintln!("note: {} lists {:?} as its resources, not {name}", o.display(), odix.meta.resources);

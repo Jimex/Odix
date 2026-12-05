@@ -52,7 +52,7 @@ pub struct Args {
     author: Option<String>,
     #[arg(long)]
     licence: Option<String>,
-    /// Resource sources for <name>.zip: MDD, MDX, ZIP files or folders (see `odix-cli res pack`).
+    /// Resource sources for <name>.res.zip: MDD, MDX, ZIP files or folders (see `odix-cli res pack`).
     #[arg(long, num_args = 1.., value_name = "SOURCE")]
     resources: Vec<PathBuf>,
     #[command(flatten)]

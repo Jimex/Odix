@@ -194,8 +194,8 @@ pub fn queue_prefetch(d: &Dict) {
 /// empty; the MDX's StripKey is not used). `case_mode`: -1 follows the MDX's KeyCaseSensitive,
 /// 0 folds case, 1 keeps it. Accents stay. The rules are the ones `odix-cli convert` applies, through the
 /// same code. `fts` adds the full-text index;
-/// `resources` packs the MDD files and loose files next to the MDX into `<stem>.zip` (otherwise
-/// resources stay in the MDD). Writes `<out_dir>/<mdx stem>.odix` and returns a JSON report.
+/// `resources` packs the MDD files (or `<stem>.res.zip` files) and loose files next to the MDX into
+/// `<out_dir>/<stem>.res.zip` (otherwise resources stay in the MDD). Writes `<out_dir>/<mdx stem>.odix` and returns a JSON report.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_for_app(mdx: &Path, out_dir: &Path, strip_chars: &str, case_mode: i32, level: i32, fts: bool, resources: bool) -> anyhow::Result<String> {
     let t = Instant::now();

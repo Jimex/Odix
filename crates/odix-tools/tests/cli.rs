@@ -185,9 +185,9 @@ fn resource_packages() {
     std::fs::write(src.join("style.css"), "b{color:red}").unwrap();
     std::fs::write(src.join("img").join("Pic.PNG"), [137u8, 80, 78, 71]).unwrap();
 
-    // --for: <name>.zip beside the ODIX file, with its UUID.
+    // --for: <name>.res.zip beside the ODIX file, with its UUID.
     let out = ok(&["res", "pack", s(&src), "--for", s(&o)]);
-    let zip = d.join("Test_Link.zip");
+    let zip = d.join("Test_Link.res.zip");
     assert!(zip.is_file() && out.contains("2 files"), "{out}");
     let listed: serde_json::Value = serde_json::from_str(&ok(&["res", "list", s(&zip), "--json"])).unwrap();
     let mut names: Vec<&str> = listed.as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
@@ -215,6 +215,48 @@ fn resource_packages() {
     ok(&["res", "extract", s(&merged), "-o", s(&x)]);
     assert_eq!(std::fs::read_to_string(x.join("style.css")).unwrap(), "b{color:blue}");
     assert!(x.join("img").join("Pic.PNG").is_file());
+}
+
+/// An MDX whose resources are in `<name>.res.zip` (as MDict readers allow, in place of the MDD):
+/// convert packs that ZIP's files with the loose files into a new `<name>.res.zip`, and an ODIX
+/// file whose META lists no ZIP finds `<name>.res.zip`, or the older `<name>.zip`, beside it.
+#[test]
+fn res_zip_beside_the_mdx() {
+    let dir = tempdir::Dir::new("cli-reszip");
+    let d = dir.path();
+    let src = d.join("src");
+    std::fs::create_dir_all(src.join("img")).unwrap();
+    std::fs::write(src.join("img").join("pic.png"), [137u8, 80, 78, 71]).unwrap();
+    let mdx = d.join("Test_Link.mdx");
+    std::fs::copy(data().join("Test_Link.mdx"), &mdx).unwrap();
+    let res = d.join("Test_Link.res.zip");
+    ok(&["res", "pack", s(&src), "-o", s(&res)]);
+    std::fs::write(d.join("Test_Link.css"), "b{color:red}").unwrap();
+
+    ok(&["convert", s(&mdx), "--level", "3"]);
+    let o = d.join("Test_Link.odix");
+    let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(&o), "--json"])).unwrap();
+    assert_eq!(v["meta"]["resources"][0], "Test_Link.res.zip");
+    assert!(!d.join("Test_Link.zip").exists());
+    let listed: serde_json::Value = serde_json::from_str(&ok(&["res", "list", s(&res), "--json"])).unwrap();
+    let mut names: Vec<&str> = listed.as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["Test_Link.css", "img/pic.png"]);
+    ok(&["res", "verify", s(&res), "--for", s(&o)]);
+
+    // No ZIP in META: <name>.res.zip first, then <name>.zip.
+    let bare = d.join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    let (_, o) = converted(&bare);
+    let found = |o: &Path| -> String {
+        let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(o), "--json"])).unwrap();
+        v["resource_zips"][0]["path"].as_str().unwrap_or_default().to_owned()
+    };
+    assert_eq!(found(&o), "");
+    ok(&["res", "pack", s(&src), "-o", s(&bare.join("Test_Link.zip"))]);
+    assert!(found(&o).ends_with("Test_Link.zip"), "{}", found(&o));
+    ok(&["res", "pack", s(&src), "--for", s(&o)]);
+    assert!(found(&o).ends_with("Test_Link.res.zip"), "{}", found(&o));
 }
 
 #[test]
@@ -418,9 +460,9 @@ fn merge_source_text() {
     assert_eq!(merges.len(), 1);
     assert_eq!((&merges[0]["replaced"], &merges[0]["added"], &merges[0]["patches"]), (&serde_json::json!(1), &serde_json::json!(1), &serde_json::json!(["p.txt"])));
     assert!(ok(&["info", s(&o)]).contains("(1 merges noted)"));
-    assert!(d.join("base.odix.bak").is_file() && d.join("base.zip.bak").is_file());
-    ok(&["res", "verify", s(&d.join("base.zip")), "--for", s(&o)]);
-    assert!(ok(&["res", "list", s(&d.join("base.zip"))]).contains("dog.png"));
+    assert!(d.join("base.odix.bak").is_file() && d.join("base.res.zip.bak").is_file());
+    ok(&["res", "verify", s(&d.join("base.res.zip")), "--for", s(&o)]);
+    assert!(ok(&["res", "list", s(&d.join("base.res.zip"))]).contains("dog.png"));
     ok(&["verify", s(&o)]);
     // Unchanged entries keep their head link (exported back in front of them).
     let back = d.join("back.txt");
@@ -485,7 +527,7 @@ fn merge_json_lines() {
     assert_eq!(htmls(&o, "dog"), ["a dog"]);
     // In another folder the resources come along, paired with the same UUID.
     assert_eq!(uuid(&other), uuid(&o));
-    ok(&["res", "verify", s(&other.with_extension("zip")), "--for", s(&other)]);
+    ok(&["res", "verify", s(&other.with_file_name("copy.res.zip")), "--for", s(&other)]);
     ok(&["verify", s(&other)]);
 }
 

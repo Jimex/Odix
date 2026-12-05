@@ -18,14 +18,11 @@ pub struct Args {
     json: bool,
 }
 
-/// The resource ZIPs a dictionary uses: the ones META lists, or `<name>.zip` beside it.
+/// The resource ZIPs a dictionary uses: the ones META lists, or `<name>.res.zip` (or the older
+/// `<name>.zip`) beside it.
 pub fn resource_zips(path: &Path, odix: &Odix) -> Vec<PathBuf> {
     if odix.meta.resources.is_empty() {
-        let p = path.with_extension("zip");
-        if p.is_file() {
-            return vec![p];
-        }
-        return Vec::new();
+        return odix_tools::resources::default_res_zip(path).into_iter().collect();
     }
     odix.meta.resources.iter().map(|r| path.with_file_name(r)).collect()
 }
