@@ -101,9 +101,9 @@ pub fn proc() -> Proc {
 }
 
 /// Drops the file's pages from the OS page cache, so the next read comes from
-/// storage. Works without root on Linux and Android; Windows has no
+/// storage. Works without root on Linux and Android; other systems have no
 /// unprivileged equivalent, so there it returns false.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn evict(path: &std::path::Path) -> bool {
     use std::os::unix::io::AsRawFd;
     match std::fs::File::open(path) {
@@ -112,20 +112,21 @@ pub fn evict(path: &std::path::Path) -> bool {
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn evict(_path: &std::path::Path) -> bool {
     false
 }
 
-/// Major page faults (reads from storage) taken by the calling thread only.
-#[cfg(unix)]
+/// Major page faults (reads from storage) taken by the calling thread only
+/// (Linux and Android; 0 elsewhere).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn thread_major_faults() -> u64 {
     let mut r: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(1 /* RUSAGE_THREAD */, &mut r) };
     r.ru_majflt as u64
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn thread_major_faults() -> u64 {
     0
 }

@@ -1,0 +1,85 @@
+# Builds odix-cli for Linux, macOS and Windows and attaches the archives
+# to a GitHub Release whenever a tag like v0.1.0 is pushed.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write   # needed to create the release and upload files
+
+env:
+  BIN_NAME: odix-cli
+  CARGO_TERM_COLOR: always
+  # Smaller downloads: drop the debug info that [profile.release] keeps (debug = 1).
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_STRIP: "true"
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag
+
+  build:
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04        # older glibc = runs on more Linux distros
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm    # free for public repos only; delete if the repo is private
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # The optional C++ MDX sort check is skipped here: the Android sources
+      # it needs are not in this repo, so build.rs prints a warning and goes on.
+      - name: Build
+        run: cargo build --release --locked -p odix-tools --bin ${{ env.BIN_NAME }} --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          staging="${BIN_NAME}-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir "$staging"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$staging"/
+          if [[ "${{ matrix.os }}" == windows-* ]]; then
+            cp "target/${{ matrix.target }}/release/${BIN_NAME}.exe" "$staging/"
+            7z a "${staging}.zip" "$staging"
+            echo "ASSET=${staging}.zip" >> "$GITHUB_ENV"
+          else
+            cp "target/${{ matrix.target }}/release/${BIN_NAME}" "$staging/"
+            tar czf "${staging}.tar.gz" "$staging"
+            echo "ASSET=${staging}.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      - name: Upload to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
