@@ -43,7 +43,7 @@ lto = "thin"
 codegen-units = 1
 debug = 1
 
-# The app's native library: small and without debug info.
+# The apps' native libraries: small and without debug info.
 [profile.android]
 inherits = "release"
 lto = "fat"
@@ -51,3 +51,7 @@ debug = 0
 strip = true
 opt-level = 3
 panic = "unwind"
+
+# The same for the Windows app's odix_ffi.dll (bench/build-windows-ffi.sh).
+[profile.ffi]
+inherits = "android"

@@ -1,5 +1,7 @@
-//! JNI bindings of the ODIX reader for the Android app. The Kotlin side is
-//! `cn.jimex.dict.engine.odix.OdixNative` in libDictEngine.
+//! Bindings of the ODIX reader and converter for apps: JNI functions for the
+//! Android app (the Kotlin side is `cn.jimex.dict.engine.odix.OdixNative` in
+//! libDictEngine), and a C API in [`capi`] (`include/odix.h`) for everything
+//! else, such as the Windows app through P/Invoke.
 //!
 //! A dictionary handle is a pointer to a boxed [`Dict`], returned as a `long`.
 //! Results that hold many rows come back as one string, with fields separated
@@ -258,6 +260,13 @@ pub fn merge_for_app(odix: &Path, patches: &[PathBuf], resources_add: &[PathBuf]
     v["dangling_redirects"] = serde_json::json!(r.build.as_ref().map(|b| b.dangling_redirects.clone()).unwrap_or_default());
     Ok(v.to_string())
 }
+
+/// A pattern for [`Dict::scan`] and [`Dict::scan_variants`]: Rust regex syntax, dot matching newlines.
+pub fn scan_pattern(pattern: &str, ignore_case: bool) -> anyhow::Result<regex::Regex> {
+    Ok(regex::RegexBuilder::new(pattern).case_insensitive(ignore_case).dot_matches_new_line(true).size_limit(32 << 20).build()?)
+}
+
+pub mod capi;
 
 // ----- JNI -----------------------------------------------------------------------
 
@@ -544,11 +553,7 @@ pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_scan(
 ) -> jintArray {
     guard(&mut env, std::ptr::null_mut(), |env| {
         let p = jstr(env, &pattern)?;
-        let re = regex::RegexBuilder::new(&p)
-            .case_insensitive(ignore_case == JNI_TRUE)
-            .dot_matches_new_line(true)
-            .size_limit(32 << 20)
-            .build()?;
+        let re = scan_pattern(&p, ignore_case == JNI_TRUE)?;
         let ids = dict(h)?.scan(from.max(0) as u32, count.max(0) as u32, &re, in_word == JNI_TRUE, in_content == JNI_TRUE, strip_html == JNI_TRUE)?;
         int_array(env, &ids)
     })
@@ -566,11 +571,7 @@ pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_scanVariants(
 ) -> jintArray {
     guard(&mut env, std::ptr::null_mut(), |env| {
         let p = jstr(env, &pattern)?;
-        let re = regex::RegexBuilder::new(&p)
-            .case_insensitive(ignore_case == JNI_TRUE)
-            .dot_matches_new_line(true)
-            .size_limit(32 << 20)
-            .build()?;
+        let re = scan_pattern(&p, ignore_case == JNI_TRUE)?;
         let ids = dict(h)?.scan_variants(&re)?;
         int_array(env, &ids)
     })

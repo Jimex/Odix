@@ -24,9 +24,9 @@ ODIX（Open Dictionary Index & Text，开放词典索引与文本格式）是一
 
 | Crate | 说明 |
 |---|---|
-| `crates/odix-core` | Android 和 Windows 应用共用的读取器：打开文件、精确/前缀/模糊查询、全文搜索、渲染（紧凑 HTML、Markdown、纯文本）和页面组装。尚无语言绑定（计划用 UniFFI 生成 Kotlin 绑定，用 csbindgen 生成 C# 绑定）。 |
+| `crates/odix-core` | Android 和 Windows 应用共用的读取器：打开文件、精确/前缀/模糊查询、全文搜索、渲染（紧凑 HTML、Markdown、纯文本）和页面组装。应用通过 `odix-ffi` 调用它。 |
 | `crates/odix-build` | 写入器。 |
-| `crates/odix-ffi` | 供 DictTango Android 应用使用的 JNI 绑定（`cn.jimex.dict.engine.odix.OdixNative`、`libodix_ffi.so`），用 `bench/build-android-ffi.sh` 构建。 |
+| `crates/odix-ffi` | 应用使用的原生库：供 DictTango Android 应用使用的 JNI 绑定（`cn.jimex.dict.engine.odix.OdixNative`、`libodix_ffi.so`，用 `bench/build-android-ffi.sh` 构建），以及供 Windows 应用使用的 C API（`odix_ffi.dll`，声明见 [`include/odix.h`](crates/odix-ffi/include/odix.h)，用 `bench/build-windows-ffi.sh` 构建）。 |
 | `crates/mdx` | MDict MDX/MDD 读取器（1.2 和 2.0 版，支持键索引加密和 zlib/LZO），供转换器使用，也用作 MDX 基准。 |
 | `crates/odix-tools` | `odix-cli` 命令（见下文）及其背后的库（转换、资源 ZIP），`odix-ffi` 也使用该库。 |
 | `crates/odix-prefix-bench` | 多词典前缀搜索基准测试（桌面和 Android）。 |
@@ -53,6 +53,8 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 **MDX 键顺序检查（可选）。**`convert` 可以检查 MDX 的键是否按 MDict 构建工具写入的顺序排列，这需要 DictTango 应用的 C++ 排序模块。构建时会在 `../Android/libCommon/src/main/cpp` 或 `ODIX_SORT_CPP` 指定的文件夹中查找该模块，并用 C++17 编译器编译。找不到时，构建会给出警告并跳过这项检查，其他不受影响。
 
 **Android。**`bench/build-android-ffi.sh` 用 Android NDK（设置 `ANDROID_NDK_HOME`，或传入 NDK 文件夹）为 arm64-v8a、armeabi-v7a 和 x86 构建 `libodix_ffi.so`，并复制到应用的 `libDictEngine/src/main/jniLibs`。`bench/build-android.sh` 为 arm64 手机构建前缀搜索基准测试。两个脚本都使用 NDK 的 Windows 工具链。
+
+**Windows。**`bench/build-windows-ffi.sh` 以静态 C 运行时为 x86_64 构建 `odix_ffi.dll`，并复制到 Windows 应用的 `DictTangoWinUI/Native` 文件夹（或传入的文件夹）。应用通过 P/Invoke 调用 `crates/odix-ffi/include/odix.h` 中的 C API；`cargo test -p odix-ffi` 会用 Android 示例的演示词典测试这套 API。
 
 **Android 示例。**[`examples/android`](examples/android) 是一个小应用，通过 `libodix_ffi.so` 在 ODIX 文件中查词：前缀搜索和全文搜索、在 WebView 中显示词条及其资源，并附带一部演示词典。它的 `build-ffi.sh` 可在 Linux、macOS 或 Windows 上构建该库；详见其 README。
 

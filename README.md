@@ -22,9 +22,9 @@ A file starts with the 9-byte magic `ODIX\0\r\n\x1a\n` and a 64-byte header (for
 
 | Crate | What it is |
 |---|---|
-| `crates/odix-core` | The reader shared by the Android and Windows apps: open, exact/prefix/fuzzy lookup, full-text search, rendering (compact HTML, Markdown, text) and page assembly. No bindings yet (UniFFI for Kotlin and csbindgen for C# are planned). |
+| `crates/odix-core` | The reader shared by the Android and Windows apps: open, exact/prefix/fuzzy lookup, full-text search, rendering (compact HTML, Markdown, text) and page assembly. The apps reach it through `odix-ffi`. |
 | `crates/odix-build` | The writer. |
-| `crates/odix-ffi` | JNI bindings for the DictTango Android app (`cn.jimex.dict.engine.odix.OdixNative`, `libodix_ffi.so`), built with `bench/build-android-ffi.sh`. |
+| `crates/odix-ffi` | The apps' native library: JNI bindings for the DictTango Android app (`cn.jimex.dict.engine.odix.OdixNative`, `libodix_ffi.so`, built with `bench/build-android-ffi.sh`) and a C API for the Windows app (`odix_ffi.dll`, declared in [`include/odix.h`](crates/odix-ffi/include/odix.h), built with `bench/build-windows-ffi.sh`). |
 | `crates/mdx` | MDict MDX/MDD reader (1.2 and 2.0, key-index encryption, zlib/LZO), used by the converter and as the MDX baseline. |
 | `crates/odix-tools` | The `odix-cli` command (see below) and the library behind it (conversion, resource ZIPs), which `odix-ffi` uses too. |
 | `crates/odix-prefix-bench` | The multi-dictionary prefix-search benchmark (desktop and Android). |
@@ -51,6 +51,8 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 **MDX key order check (optional).** `convert` can check that an MDX's keys are in the order MDict's builders write them, using the C++ sort module of the DictTango app. The build looks for it in `../Android/libCommon/src/main/cpp`, or in the folder `ODIX_SORT_CPP` names, and compiles it with a C++17 compiler. Without it the build prints a warning and the check is skipped; nothing else changes.
 
 **Android.** `bench/build-android-ffi.sh` builds `libodix_ffi.so` for arm64-v8a, armeabi-v7a and x86 with the Android NDK (set `ANDROID_NDK_HOME`, or pass the NDK folder) and copies it into the app's `libDictEngine/src/main/jniLibs`. `bench/build-android.sh` builds the prefix-search benchmark for an arm64 phone. Both scripts use the NDK's Windows toolchain.
+
+**Windows.** `bench/build-windows-ffi.sh` builds `odix_ffi.dll` for x86_64 with the static C runtime and copies it to the Windows app's `DictTangoWinUI/Native` folder (or the folder you pass). The app calls the C API in `crates/odix-ffi/include/odix.h` through P/Invoke; `cargo test -p odix-ffi` runs that API against the Android sample's demo dictionary.
 
 **Android sample.** [`examples/android`](examples/android) is a small app that looks words up in ODIX files through `libodix_ffi.so`: prefix and full-text search, entries in a WebView with their resources, and a bundled demo dictionary. Its `build-ffi.sh` builds the library on Linux, macOS or Windows; see its README.
 
