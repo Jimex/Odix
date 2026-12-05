@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ODIX Sample</string>
+    <string name="search_hint">Look up a word</string>
+    <string name="full_text">Full text</string>
+    <string name="open">Open…</string>
+    <string name="demo">Demo dictionary</string>
+    <string name="info">About this dictionary</string>
+    <string name="no_library">libodix_ffi.so is missing. Run build-ffi.sh, then build the app again.</string>
+    <string name="no_matches">No matches</string>
+    <string name="no_fts">This dictionary has no full-text index.</string>
+</resources>

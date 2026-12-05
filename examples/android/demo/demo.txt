@@ -1,0 +1,66 @@
+apple
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>apple</h2><span class="pos">noun</span><p>A round fruit with red, green or yellow skin and crisp white flesh. Apples grow on trees in cool climates.</p><img src="img/apple.svg" alt="apple"><p class="see">See also: <a href="entry://pear">pear</a>, <a href="entry://orchard">orchard</a></p></div>
+</>
+banana
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>banana</h2><span class="pos">noun</span><p>A long curved fruit with a thick yellow skin that is peeled before eating. Bananas grow in bunches.</p><p class="see">See also: <a href="entry://plantain">plantain</a></p></div>
+</>
+cherry
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>cherry</h2><span class="pos">noun</span><p>A small round fruit, usually dark red, with a hard stone in the middle.</p><p class="see">See also: <a href="entry://plum">plum</a></p></div>
+</>
+grape
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>grape</h2><span class="pos">noun</span><p>A small green or purple fruit that grows in bunches on a vine. Grapes are eaten fresh, dried or made into juice.</p><p class="see">See also: <a href="entry://raisin">raisin</a>, <a href="entry://vine">vine</a></p></div>
+</>
+lemon
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>lemon</h2><span class="pos">noun</span><p>An oval yellow fruit with sour juice, used to flavour food and drinks.</p><p class="see">See also: <a href="entry://lime">lime</a></p></div>
+</>
+lime
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>lime</h2><span class="pos">noun</span><p>A small round green fruit like a lemon, with sour juice.</p><p class="see">See also: <a href="entry://lemon">lemon</a></p></div>
+</>
+mango
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>mango</h2><span class="pos">noun</span><p>A tropical fruit with smooth skin, sweet orange flesh and a large flat stone.</p></div>
+</>
+orchard
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>orchard</h2><span class="pos">noun</span><p>A piece of land where fruit trees are grown.</p><p class="see">See also: <a href="entry://apple">apple</a>, <a href="entry://pear">pear</a></p></div>
+</>
+pear
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>pear</h2><span class="pos">noun</span><p>A sweet fruit that is narrow near the stalk and wider at the bottom.</p><img src="img/pear.svg" alt="pear"><p class="see">See also: <a href="entry://apple">apple</a></p></div>
+</>
+plantain
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>plantain</h2><span class="pos">noun</span><p>A kind of banana that is cooked before it is eaten.</p><p class="see">See also: <a href="entry://banana">banana</a></p></div>
+</>
+plum
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>plum</h2><span class="pos">noun</span><p>A soft round fruit with smooth red, purple or yellow skin and a stone in the middle.</p><p class="see">See also: <a href="entry://cherry">cherry</a>, <a href="entry://prune">prune</a></p></div>
+</>
+prune
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>prune</h2><span class="pos">noun</span><p>A dried plum.</p><p class="see">See also: <a href="entry://plum">plum</a></p></div>
+</>
+raisin
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>raisin</h2><span class="pos">noun</span><p>A dried grape.</p><p class="see">See also: <a href="entry://grape">grape</a></p></div>
+</>
+vine
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>vine</h2><span class="pos">noun</span><p>A climbing plant, especially one that grapes grow on.</p><p class="see">See also: <a href="entry://grape">grape</a></p></div>
+</>
+crème brûlée
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>crème brûlée</h2><span class="pos">noun</span><p>A dessert of cream baked with a layer of burnt sugar on top. Written with accents, as in French.</p></div>
+</>
+fruit salad
+<link rel="stylesheet" href="demo.css"><div class="entry"><h2>fruit salad</h2><span class="pos">noun</span><p>A dish of different fruits cut into small pieces.</p><p class="see">See also: <a href="entry://apple">apple</a>, <a href="entry://banana">banana</a>, <a href="entry://grape">grape</a></p></div>
+</>
+apples
+@@@LINK=apple
+</>
+bananas
+@@@LINK=banana
+</>
+cherries
+@@@LINK=cherry
+</>
+grapes
+@@@LINK=grape
+</>
+pears
+@@@LINK=pear
+</>
+plums
+@@@LINK=plum
+</>

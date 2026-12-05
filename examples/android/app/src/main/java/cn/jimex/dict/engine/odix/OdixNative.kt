@@ -1,0 +1,97 @@
+// The JNI functions in libodix_ffi.so are named for this class and package, so a copy of it
+// (or the original) must live at cn.jimex.dict.engine.odix.OdixNative. This is the same file the
+// DictTango app uses; see crates/odix-ffi.
+package cn.jimex.dict.engine.odix
+
+/**
+ * The ODIX reader in `libodix_ffi.so` (Rust, the `odix-ffi` crate; for this sample, built with
+ * `examples/android/build-ffi.sh`). A dictionary is a `long` handle from [open], freed by [close].
+ * [open] reads ODIX files only and refuses anything else; [metaJson]'s `format` gives the
+ * format version ("ODIX 1.0").
+ *
+ * Calls that return many rows give one string: fields separated by [FIELD], rows ended by [ROW].
+ * Errors come back as a RuntimeException whose message starts with "ODIX".
+ */
+object OdixNative {
+    const val FIELD = '\u001f'
+    const val ROW = '\u001e'
+
+    /** False when the library could not be loaded (for example an ABI it was not built for). */
+    val isAvailable: Boolean = try {
+        System.loadLibrary("odix_ffi")
+        true
+    } catch (e: Throwable) {
+        false
+    }
+
+    @JvmStatic external fun open(path: String): Long
+    @JvmStatic external fun close(handle: Long)
+    @JvmStatic external fun entryCount(handle: Long): Int
+    @JvmStatic external fun metaJson(handle: Long): String
+
+    /** Entry ids whose key equals the normalized query; entries whose headword is the query as typed first. */
+    @JvmStatic external fun lookup(handle: Long, query: String): IntArray
+
+    /** Rows of (display headword, entry id) for keys starting with the query (or equal to it when [exact]). [limit] counts keys. */
+    @JvmStatic external fun matchKeyword(handle: Long, query: String, limit: Int, exact: Boolean): String
+
+    /** Rows of (index in [handles], display headword, entry id): [matchKeyword] over several dictionaries in one call. */
+    @JvmStatic external fun groupMatchKeyword(handles: LongArray, query: String, limit: Int, exact: Boolean): String
+
+    @JvmStatic external fun headword(handle: Long, id: Int): String
+
+    /** The entries' HTML: the dictionary's shared page head, then each entry with its header and footer. */
+    @JvmStatic external fun entriesHtml(handle: Long, ids: IntArray): String
+
+    /** Queues a background read of the sections a lookup touches, so the first keystroke does not wait for storage. */
+    @JvmStatic external fun prefetch(handle: Long)
+
+    /** [query] folded by the dictionary's key normalization, as its keys are. */
+    @JvmStatic external fun normalize(handle: Long, query: String): String
+
+    /** One entry's body as HTML, without the page head, header or footer. */
+    @JvmStatic external fun entryHtml(handle: Long, id: Int): String
+
+    /** Full-text search through the file's own index: entry ids, best first. Empty when the file has none (`meta.fts` is null). */
+    @JvmStatic external fun search(handle: Long, query: String, limit: Int): IntArray
+
+    /**
+     * Entry ids in `from until from + count` matching [pattern] (Rust regex syntax, dot matches
+     * newlines) in the headword ([inWord]) or the content ([inContent]; its text when [stripHtml]).
+     * Call it chunk by chunk to show progress and stop early.
+     */
+    @JvmStatic external fun scan(handle: Long, from: Int, count: Int, pattern: String, ignoreCase: Boolean, inWord: Boolean, inContent: Boolean, stripHtml: Boolean): IntArray
+
+    /** Sorted entry ids reached through a variant or redirect key matching [pattern] (as in [scan]); headwords are not included. */
+    @JvmStatic external fun scanVariants(handle: Long, pattern: String, ignoreCase: Boolean): IntArray
+
+    /** Null if [pattern] is a valid Rust regex, else the compiler's message. */
+    @JvmStatic external fun checkPattern(pattern: String): String?
+
+    /** Headwords of entries `from until from + count`, each ended by [ROW]. */
+    @JvmStatic external fun headwords(handle: Long, from: Int, count: Int): String
+
+    /**
+     * Converts an MDX file to `<outDir>/<mdx name>.odix` and returns a JSON report (`odix_path`,
+     * `zip_path`, `entries`, `key_count`, `empty_key_fallbacks`, `seconds`, ...). Keys ignore exactly
+     * the characters in [stripChars] (none when empty; the MDX's StripKey is not used) and keep
+     * accents. [caseMode]: -1 follows the MDX's KeyCaseSensitive, 0 folds case, 1 keeps it. These are
+     * the rules `odix-cli convert` applies, through the same code. [fts] adds a full-text index;
+     * [resources] packs the MDD files and the loose files next to the MDX into `<outDir>/<mdx name>.zip`.
+     */
+    @JvmStatic external fun convert(mdxPath: String, outDir: String, stripChars: String, caseMode: Int, level: Int, fts: Boolean, resources: Boolean): String
+
+    /**
+     * Applies JSON Lines or MDict source text patches ([patches]: one path per line) to [odixPath] and
+     * rebuilds it in place, keeping the old file as `<name>.odix.bak` when [backup] is set. The UUID,
+     * settings, `created` date and resource ZIPs stay; META gets a `modified` date. [resourcesAdd] (one
+     * path per line, may be empty) adds files to the resource ZIP. With [strict] nothing is written when
+     * a change is not found or conflicts; [force] applies changes whose `base_hash` no longer matches.
+     * Returns a JSON report (`replaced`, `added`, `deleted`, `noted`, `not_found`, `conflicts`, `entries_after`,
+     * `warnings`, ...). Close every handle of the file afterwards and open it again.
+     */
+    @JvmStatic external fun merge(odixPath: String, patches: String, resourcesAdd: String, level: Int, backup: Boolean, force: Boolean, strict: Boolean): String
+
+    /** The `base_hash` of an entry: XXH3-64 of [entryHtml], as 16 lowercase hex digits. */
+    @JvmStatic external fun entryHash(handle: Long, id: Int): String
+}

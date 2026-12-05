@@ -1,0 +1,8 @@
+.gradle/
+.idea/
+.kotlin/
+build/
+local.properties
+*.iml
+# Built by build-ffi.sh
+app/src/main/jniLibs/

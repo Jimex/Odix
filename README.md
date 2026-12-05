@@ -50,6 +50,8 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 
 **Android.** `bench/build-android-ffi.sh` builds `libodix_ffi.so` for arm64-v8a, armeabi-v7a and x86 with the Android NDK (set `ANDROID_NDK_HOME`, or pass the NDK folder) and copies it into the app's `libDictEngine/src/main/jniLibs`. `bench/build-android.sh` builds the prefix-search benchmark for an arm64 phone. Both scripts use the NDK's Windows toolchain.
 
+**Android sample.** [`examples/android`](examples/android) is a small app that looks words up in ODIX files through `libodix_ffi.so`: prefix and full-text search, entries in a WebView with their resources, and a bundled demo dictionary. Its `build-ffi.sh` builds the library on Linux, macOS or Windows; see its README.
+
 ## The `odix-cli` command
 
 `odix-cli --help` lists the commands and `odix-cli <command> --help` their options. Anything wrong makes the command exit with an error, so scripts can rely on it.
