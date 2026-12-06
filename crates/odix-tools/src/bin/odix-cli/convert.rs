@@ -141,9 +141,13 @@ pub fn print_report(title: &str, source: &Path, r: &Report, total: f64, a: &Flag
     println!("  keys in KEYS        {} ({} MULT lists, {} empty)", r.build.key_count, r.build.mult_lists, r.build.empty_keys);
     println!("  empty-key fallbacks {} (keys that ignoring the characters would empty, indexed whole)", r.build.empty_key_fallbacks);
     println!("  content             {:?}, {} compact styles", r.content, r.styles);
-    println!("  page head           {}", if r.page_head.is_empty() { "(none)".to_string() } else { r.page_head.clone() });
-    println!("  head tags moved     from {} of {} entries", r.head_moved, r.entries);
-    println!("  entry header/footer {} / {} bytes moved out of every entry", r.entry_header_len, r.entry_footer_len);
+    if let Some(t) = &r.templates_given {
+        println!("  templates           given: {}", odix_tools::templates::describe(t));
+    } else {
+        println!("  page head           {}", if r.page_head.is_empty() { "(none)".to_string() } else { r.page_head.clone() });
+        println!("  head tags moved     from {} of {} entries", r.head_moved, r.entries);
+        println!("  entry header/footer {} / {} bytes moved out of every entry", r.entry_header_len, r.entry_footer_len);
+    }
     println!("  body text           {} in MDX, {} stored", mb(r.mdx_body_bytes), mb(r.stored_body_bytes));
     println!("  blocks              {} (ZDIC {} KB)", r.build.block_count, r.build.dict_bytes / 1024);
     println!("  full-text terms     {}", r.build.fts_terms);

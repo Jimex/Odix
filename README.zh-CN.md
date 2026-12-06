@@ -58,6 +58,8 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 
 **Android 示例。**[`examples/android`](examples/android) 是一个小应用，通过 `libodix_ffi.so` 在 ODIX 文件中查词：前缀搜索和全文搜索、在 WebView 中显示词条及其资源，并附带一部演示词典。它的 `build-ffi.sh` 可在 Linux、macOS 或 Windows 上构建该库；详见其 README。
 
+**命令行示例。**[`examples/cli`](examples/cli) 中的脚本（`build.sh` 和 `build.bat`）用 `odix-cli` 构建小型词典：基本用法见 [`Basic`](examples/cli/Basic)，页面和词条模板见 [`WithTemplates`](examples/cli/WithTemplates)。
+
 ## `odix-cli` 命令
 
 `odix-cli --help` 列出所有命令，`odix-cli <命令> --help` 列出其选项。出现任何错误时，命令都会以错误状态退出，脚本可以据此判断。
@@ -65,15 +67,15 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | 命令 | 作用 |
 |---|---|
 | `odix-cli convert <x.mdx> [-o folder]` | MDX（及其 MDD 文件，或其 `x.res.zip` 文件）→ `x.odix` + `x.res.zip`，未给出 `-o` 时放在 MDX 旁边，然后对照 MDX 做完整检查。选项：块大小、zstd 训练字典大小和压缩级别、`--no-fts`、`--expand-compact`、`--casefold`（默认跟随 MDX 的 KeyCaseSensitive）、`--strip-chars`（键中要忽略的字符；默认不忽略任何字符，见[键](#键)）、`--no-redirect-hints`、`--no-templates`、`--no-resources`、`--no-verify`、`--json report.json`，以及覆盖 `.odix` 的 `--force`。 |
-| `odix-cli build <source.txt…> [-o x.odix]` | MDict 源文本（MdxBuilder 读取的格式）→ `.odix`，然后像 `convert` 一样对照源文本检查。设置依次来自 `--like x.odix`、`--meta x.meta.json`，或存在时的 `<source>.meta.json`，再由以下选项覆盖：`--title`、`--description` 或 `--description-file`、`--stylesheet`（MDict 紧凑 HTML 样式表）、`--format html, text or markdown`、`--languages`、`--author`、`--licence`、`convert` 的键选项，以及生成 `<名称>.res.zip` 的 `--resources <sources…>`（来源写法同 `odix-cli res pack`）。 |
-| `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict 源文本：先是所有词条，然后把每个变体键或重定向键写成 `@@@LINK=` 词条，UTF-8 编码，CRLF 换行。`res://` 链接还原为 MDict 使用的相对链接和 `sound://` 链接，共用的样式表和脚本链接也放回每个词条开头（用 `--keep-links`、`--no-page-head` 可保持原样）。同时在旁边写出 `x.meta.json`（`build` 读取的设置），紧凑 HTML 词典还会写出 `x.stylesheet.txt`，并打印可重新生成该词典的 `build` 命令。 |
-| `odix-cli merge <x.odix> <patch…> [-o out.odix]` | 应用修改并原地重建文件，旧文件保留为 `x.odix.bak`（`--no-backup` 则不保留）。UUID、设置、`created` 日期、`source` 说明和资源 ZIP 保持不变；META 会加上 `modified` 日期，并在 `source.merges` 中记录这次合并。补丁按顺序应用（见下文）。`--dry-run` 只报告不写入，`--strict` 在有修改找不到目标或冲突时什么也不写，`--force` 会应用 `base_hash` 已不匹配的修改，`--resources-add <sources…>` 向资源 ZIP 添加文件。结果检查不通过时，不替换任何文件。 |
-| `odix-cli lookup <x.odix> <word> [--html] [--json] [--prefix n]` | 按查询顺序列出一个词查到的词条，并附上 JSON Lines 修改可携带的 `base_hash`。`--prefix n` 则改为列出单词列表的前 n 行，与应用中显示的一样。 |
+| `odix-cli build <source.txt…> [-o x.odix]` | MDict 源文本（MdxBuilder 读取的格式）→ `.odix`，然后像 `convert` 一样对照源文本检查。设置依次来自 `--like x.odix`、`--meta x.meta.json`，或存在时的 `<source>.meta.json`，再由以下选项覆盖：`--title`、`--description` 或 `--description-file`、`--stylesheet`（MDict 紧凑 HTML 样式表）、`--format html, text or markdown`、`--languages`、`--author`、`--licence`、`convert` 的键选项、`--templates <文件夹>`（页面和词条模板，见[模板](#模板)），以及生成 `<名称>.res.zip` 的 `--resources <sources…>`（来源写法同 `odix-cli res pack`）。 |
+| `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict 源文本：先是所有词条，然后把每个变体键或重定向键写成 `@@@LINK=` 词条，UTF-8 编码，CRLF 换行。`res://` 链接还原为 MDict 使用的相对链接和 `sound://` 链接，共用的样式表和脚本链接也放回每个词条开头（用 `--keep-links`、`--no-page-head` 可保持原样）。同时在旁边写出 `x.meta.json`（`build` 读取的设置），紧凑 HTML 词典还会写出 `x.stylesheet.txt`，并打印可重新生成该词典的 `build` 命令。用给出的模板构建的词典会写成不含模板的词条，外加 `x.templates` 文件夹。 |
+| `odix-cli merge <x.odix> <patch…> [-o out.odix]` | 应用修改并原地重建文件，旧文件保留为 `x.odix.bak`（`--no-backup` 则不保留）。UUID、设置、给出的模板、`created` 日期、`source` 说明和资源 ZIP 保持不变；META 会加上 `modified` 日期，并在 `source.merges` 中记录这次合并。补丁按顺序应用（见下文）。`--dry-run` 只报告不写入，`--strict` 在有修改找不到目标或冲突时什么也不写，`--force` 会应用 `base_hash` 已不匹配的修改，`--resources-add <sources…>` 向资源 ZIP 添加文件。结果检查不通过时，不替换任何文件。 |
+| `odix-cli lookup <x.odix> <word> [--brief] [--html] [--json] [--prefix n] [--page]` | 按词典的键规则查词，并按查询顺序以文本形式打印查到的每个词条：保留段落、换行和列表项，去掉标签。每个词条的标题行给出词条编号和 JSON Lines 修改可携带的 `base_hash`。查不到时会列出单词列表中最接近的词。`--brief` 只列出词条而不打印内容，`--html` 打印存储的 HTML，`--json` 输出编号、词头、`base_hash` 和文本。`--prefix n` 则改为列出单词列表的前 n 行，与应用中显示的一样；`--page` 则改为打印整个页面，即套上模板的词条。 |
 | `odix-cli res pack <sources…> (-o x.zip or --for x.odix)` | 把 MDD 文件（含其 `.1.mdd`、`.2.mdd` 分卷）、MDX 的资源（其 MDD 文件及旁边零散的 css、js、字体和图片文件）、ZIP 和文件夹打包成一个资源 ZIP。多个来源中有同名文件时，以先出现的为准。`--for` 在 ODIX 文件旁边写出带 `ODIX-UUID=` 注释的 `<名称>.res.zip`；`--uuid` 可手动设置该注释。没有 `--force` 时不覆盖已有文件。 |
 | `odix-cli res list <x.mdd, x.zip or folder> [--json]` | 列出文件及其大小。 |
 | `odix-cli res extract <x.mdd or x.zip…> -o folder [--force]` | 解压到文件夹。名称中含 `..`、盘符或以斜杠开头的文件会被略过；已存在的文件也会跳过，除非指定 `--force`。 |
 | `odix-cli res verify <x.mdd or x.zip…> [--for x.odix]` | 读取每个文件（检查 ZIP 的 CRC），并检查 ZIP 的 UUID 注释。 |
-| `odix-cli info <x.odix> [--json]` | 文件头、META、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 |
+| `odix-cli info <x.odix> [--json]` | 文件头、META、模板、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 |
 | `odix-cli verify <x.odix> [--quick] [--no-resource-read] [--against x.mdx]` | 检查各节的校验和，解码每个词条，确认每个词头和变体键都能查到，读取资源 ZIP 并检查其 UUID。`--against` 还会查询 MDX 的每个键。 |
 | `odix-cli bench --mdx x.mdx --odix x.odix --out folder` | 把 ODIX 与优化过的 MDX 读取器对比：打开、查询、前缀、模糊和全文搜索。 |
 
@@ -106,6 +108,26 @@ Apples
 ```
 
 每个词条依次是词头行、词条内容的各行，以及只有 `</>` 的一行。内容为 `@@@LINK=word` 的词条是重定向，它会成为所指向词条的变体键。一个词头可以有多个词条。词条之间的空行会被跳过。文件须为 UTF-8（有无 BOM 均可）或带 BOM 的 UTF-16；其他编码会被拒绝，并指出文本从哪一行起不再是 UTF-8。先 `export` 再 `build` 得到的是同一部词典：这一往返在每部测试词典和一部大型真实词典上都测试过。
+
+### 模板
+
+各页面共用的标记只在文件的 `TMPL` 节中存一次，而不是存在每个词条里：页面头部（CSS、脚本）、页面的页眉和页脚，以及每个词条的页眉和页脚（见[规范](docs/spec.zh-CN.md)中的“模板”）。`build` 通过以下两种方式之一得到模板。
+
+**从词条中提取**（默认方式，`convert` 总是这样做）。每个词条开头的 `<link>`、`<script src>` 和 `<style>` 标签移到页面头部，所有 HTML 词条共同的开头和结尾文本成为词条页眉和页脚。`--no-templates` 关闭此功能。Markdown 和纯文本词条不做处理。
+
+**由文件夹给出**：`build --templates <文件夹>`。文件夹中可放以下五个文件中的任意几个，每个文件对应一个部分：
+
+| 文件 | 部分 | 插入位置 |
+|---|---|---|
+| `page_head.html` | `page_head` | `<head>` 之内 |
+| `body_header.html` | `body_header` | `<body>` 开头，一次 |
+| `body_footer.html` | `body_footer` | `<body>` 末尾，一次 |
+| `entry_header.html` | `entry_header` | 每个词条之前 |
+| `entry_footer.html` | `entry_footer` | 每个词条之后 |
+
+缺少的文件即为空部分，但文件夹中至少要有其中一个；其他文件会被忽略。文件须为 UTF-8；BOM 和文件末尾的换行会被去掉。链接与词条中的一样会被改写（`style.css` 变为 `res://style.css`）。词条部分可以使用 `{{headword}}`、`{{entry_id}}`、`{{anchor}}` 和 `{{dict_title}}`，页面部分只能使用 `{{dict_title}}`，由阅读器填入。给出的模板适用于所有内容类型，因此 Markdown 和纯文本词典也可以有 CSS。词条按原样存储，META 的 `source.templates` 为 `"given"`。
+
+未给出 `--templates` 时，`build` 会使用第一个源文件旁的 `<源文件名>.templates` 文件夹（如果存在），其次是 `--like` 文件中给出的模板。对于用给出的模板构建的词典，`export` 会写出不含模板的词条和 `<名称>.templates` 文件夹，因此先 `export` 再 `build` 不需要任何选项；`merge` 会原样保留模板。`odix-cli lookup <x.odix> <word> --page` 打印阅读器组装出的页面。参见 [`examples/cli/WithTemplates`](examples/cli/WithTemplates)。
 
 ### `odix-cli merge` 的补丁
 

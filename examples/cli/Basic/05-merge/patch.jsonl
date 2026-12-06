@@ -1,0 +1,5 @@
+{"op": "replace", "headword": "apple", "html": "A round fruit with red, green or yellow skin.", "base_hash": "e44745de026c0934"}
+{"op": "delete", "headword": "bank", "index": 1}
+{"op": "note-after", "headword": "lemon", "html": "<p><i>Note:</i> a lime is its small green relative.</p>"}
+{"op": "add", "headword": "lime", "html": "Small and green, with sour juice."}
+{"op": "redirect", "key": "apples", "target": "apple"}

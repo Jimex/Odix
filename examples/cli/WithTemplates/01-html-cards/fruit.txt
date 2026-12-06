@@ -1,0 +1,23 @@
+apple
+<p class="pos">noun</p>
+<p class="def">The round fruit of a tree of the rose family, with red, green or yellow skin.</p>
+<p class="ex">She had an <b>apple</b> for lunch.</p>
+<p class="see">See also <a href="entry://pear">pear</a>.</p>
+</>
+banana
+<p class="pos">noun</p>
+<p class="def">A long curved fruit with a yellow skin and soft sweet flesh.</p>
+<p class="ex">a bunch of <b>bananas</b></p>
+</>
+pear
+<p class="pos">noun</p>
+<p class="def">A sweet fruit, narrow at the top and wide at the bottom.</p>
+<img src="img/pear.svg" alt="">
+<p class="see">See also <a href="entry://apple">apple</a>.</p>
+</>
+apples
+@@@LINK=apple
+</>
+bananas
+@@@LINK=banana
+</>

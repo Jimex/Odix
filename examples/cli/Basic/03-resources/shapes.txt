@@ -1,0 +1,9 @@
+circle
+<link rel="stylesheet" href="shapes.css"><img class="shape" src="img/circle.svg" alt=""><span class="hw">circle</span> A round shape: every point is the same distance from the centre. <a href="sound://audio/ding.wav">▶</a>
+</>
+square
+<link rel="stylesheet" href="shapes.css"><img class="shape" src="img/square.svg" alt=""><span class="hw">square</span> A shape with four equal sides and four right angles.
+</>
+triangle
+<link rel="stylesheet" href="shapes.css"><img class="shape" src="img/triangle.svg" alt=""><span class="hw">triangle</span> A shape with three straight sides.
+</>

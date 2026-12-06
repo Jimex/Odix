@@ -1,0 +1,9 @@
+tide
+The rise and fall of the sea, usually twice a day.
+High tide: the sea is at its highest.
+Low tide: the sea is at its lowest.
+</>
+current
+A steady flow of water in one direction.
+Tip: < and & are shown as written, because the entries are plain text.
+</>

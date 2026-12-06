@@ -1,0 +1,9 @@
+red
+<link rel="stylesheet" href="colours.css"><div class="entry"><span class="swatch" style="background:#e53935"></span><p>The colour of blood or a ripe tomato.</p></div>
+</>
+green
+<link rel="stylesheet" href="colours.css"><div class="entry"><span class="swatch" style="background:#43a047"></span><p>The colour of grass and leaves.</p></div>
+</>
+blue
+<link rel="stylesheet" href="colours.css"><div class="entry"><span class="swatch" style="background:#1e88e5"></span><p>The colour of a clear sky.</p></div>
+</>

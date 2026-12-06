@@ -356,6 +356,76 @@ fn build_from_source_text() {
     assert_eq!((&meta["title"], &meta["strip_chars"]), (&serde_json::json!("Mini"), &serde_json::json!(["-"])));
 }
 
+/// `odix-cli build --templates`: the parts are stored as given (links rewritten), entries stay
+/// as written, placeholders are filled on the page, and export, build and merge keep them apart.
+#[test]
+fn build_with_given_templates() {
+    let dir = tempdir::Dir::new("cli-templates");
+    let d = dir.path();
+    let txt = d.join("pets.txt");
+    std::fs::write(&txt, "cat\nA small **pet**.\n</>\ndog\nA loyal *pet*.\n</>\nkitty\n@@@LINK=cat\n</>\n").unwrap();
+    let tpl = d.join("tpl");
+    std::fs::create_dir_all(&tpl).unwrap();
+    std::fs::write(tpl.join("page_head.html"), "\u{feff}<link rel=\"stylesheet\" href=\"pets.css\">\r\n").unwrap();
+    std::fs::write(tpl.join("body_header.html"), "<h1>{{dict_title}}</h1>\n").unwrap();
+    std::fs::write(tpl.join("entry_header.html"), "<article id=\"{{anchor}}\"><h2>{{headword}}</h2>\n").unwrap();
+    std::fs::write(tpl.join("entry_footer.html"), "</article>\n").unwrap();
+    let res = d.join("res");
+    std::fs::create_dir_all(&res).unwrap();
+    std::fs::write(res.join("pets.css"), "h2{}").unwrap();
+
+    // The folder must have a part, and templates can't be both given and switched off.
+    let empty = d.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(fails(&["build", s(&txt), "--templates", s(&empty)]).contains("none of the template files"));
+    assert!(fails(&["build", s(&txt), "--templates", s(&tpl), "--no-templates"]).contains("--no-templates"));
+
+    let out = ok(&["build", s(&txt), "--format", "markdown", "--title", "Pets & Co", "--templates", s(&tpl), "--resources", s(&res)]);
+    assert!(out.contains("templates           given") && out.contains("0 body mismatches"), "{out}");
+    let o = d.join("pets.odix");
+    let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(&o), "--json"])).unwrap();
+    assert_eq!(v["templates"]["page_head"], "<link rel=\"stylesheet\" href=\"res://pets.css\">");
+    assert_eq!(v["templates"]["entry_header"], "<article id=\"{{anchor}}\"><h2>{{headword}}</h2>");
+    assert_eq!(v["templates"]["body_footer"], "");
+    assert_eq!(v["meta"]["source"]["templates"], "given");
+    let page = ok(&["lookup", s(&o), "kitty", "--page"]);
+    assert!(page.contains("<link rel=\"stylesheet\" href=\"res://pets.css\"></head>"), "{page}");
+    assert!(page.contains("<h1>Pets &amp; Co</h1>"), "{page}");
+    assert!(page.contains("<article id=\"e0\"><h2>cat</h2><p>A small <strong>pet</strong>.</p>\n</article>"), "{page}");
+    // The default output is the entry as text, in its entry header and footer.
+    let text = ok(&["lookup", s(&o), "kitty"]);
+    assert!(text.contains("cat  (by a variant key)  base_hash ") && text.contains("          cat\n\n          A small pet.\n"), "{text}");
+    let v: serde_json::Value = serde_json::from_str(&ok(&["lookup", s(&o), "dog", "--json"])).unwrap();
+    assert_eq!(v[0]["text"], "dog\n\nA loyal pet.");
+    let brief = ok(&["lookup", s(&o), "dog", "--brief"]);
+    assert!(brief.contains("dog  base_hash ") && !brief.contains("loyal"), "{brief}");
+    let missing = ok(&["lookup", s(&o), "do"]);
+    assert!(missing.contains("\"do\" not found") && missing.contains("nearby: dog"), "{missing}");
+
+    // Export writes the entries bare and the parts to back.templates, which build finds.
+    let back = d.join("back.txt");
+    ok(&["export", s(&o), "-o", s(&back)]);
+    let t = std::fs::read_to_string(&back).unwrap();
+    assert!(t.contains("cat\r\nA small **pet**.\r\n</>\r\n"), "{t}");
+    let bt = d.join("back.templates");
+    assert_eq!(std::fs::read_to_string(bt.join("page_head.html")).unwrap(), "<link rel=\"stylesheet\" href=\"pets.css\">\n");
+    assert!(!bt.join("body_footer.html").exists());
+    let again = d.join("again.odix");
+    let out = ok(&["build", s(&back), "-o", s(&again), "--resources", s(&res)]);
+    assert!(out.contains("Templates from") && out.contains("0 body mismatches"), "{out}");
+    assert_eq!(ok(&["lookup", s(&again), "cat", "--page"]), ok(&["lookup", s(&o), "cat", "--page"]));
+
+    // A merge keeps them as they are.
+    let patch = d.join("patch.txt");
+    std::fs::write(&patch, "dog\nA *very* loyal pet.\n</>\n").unwrap();
+    ok(&["merge", s(&o), s(&patch), "--no-backup"]);
+    let page = ok(&["lookup", s(&o), "dog", "--page"]);
+    assert!(page.contains("<h2>dog</h2><p>A <em>very</em> loyal pet.</p>\n</article>"), "{page}");
+    let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(&o), "--json"])).unwrap();
+    assert_eq!(v["meta"]["source"]["templates"], "given");
+    assert_eq!(v["templates"]["entry_footer"], "</article>");
+}
+
 #[test]
 fn build_compact_and_text() {
     let dir = tempdir::Dir::new("cli-compact");

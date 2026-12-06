@@ -1,0 +1,12 @@
+e-mail
+<b>e-mail</b> A message sent from one computer to another.
+</>
+Rome
+<b>Rome</b> The capital of Italy.
+</>
+São Paulo
+<b>São Paulo</b> The largest city in Brazil.
+</>
+New York
+<b>New York</b> A city in the north-east of the United States.
+</>

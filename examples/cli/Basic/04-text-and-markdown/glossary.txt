@@ -1,0 +1,15 @@
+tide
+**tide** *noun*
+
+The rise and fall of the sea, usually twice a day.
+
+- *High tide:* the sea is at its highest.
+- *Low tide:* the sea is at its lowest.
+
+See also [current](entry://current).
+</>
+current
+**current** *noun*
+
+A steady flow of water in one direction, such as the `Gulf Stream`.
+</>

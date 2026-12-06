@@ -1,0 +1,12 @@
+go
+<span class="hw">go</span> to move from one place to another. Past: <a href="entry://went">went</a>.
+</>
+went
+@@@LINK=go
+</>
+look up
+<span class="hw">look up</span> to find a word or fact in a dictionary or list.
+</>
+set-up
+<span class="hw">set-up</span> the way something is arranged.
+</>

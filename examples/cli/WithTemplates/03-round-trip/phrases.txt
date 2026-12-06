@@ -1,0 +1,13 @@
+good morning
+<p class="tr">早上好 <span class="py">zǎoshang hǎo</span></p>
+<p class="note">Said until about noon.</p>
+</>
+thank you
+<p class="tr">谢谢 <span class="py">xièxie</span></p>
+</>
+goodbye
+<p class="tr">再见 <span class="py">zàijiàn</span></p>
+</>
+thanks
+@@@LINK=thank you
+</>

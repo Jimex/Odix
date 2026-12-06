@@ -38,6 +38,9 @@ pub struct Options {
     pub redirect_hints: bool,
     /// Move shared CSS/script links and the common entry prefix and suffix into TMPL.
     pub templates: bool,
+    /// Use these templates instead of finding them in the entries (`odix-cli build --templates`).
+    /// The entries are stored as they are, and META `source.templates` says so.
+    pub given_templates: Option<Templates>,
     pub resources: bool,
     pub verify: bool,
     /// META fields an MDX header doesn't have (`odix-cli build` takes them from its settings).
@@ -64,6 +67,7 @@ impl Default for Options {
             strip_chars: String::new(),
             redirect_hints: true,
             templates: true,
+            given_templates: None,
             resources: true,
             verify: true,
             languages: Vec::new(),
@@ -111,6 +115,8 @@ pub struct Report {
     pub content: Option<ContentType>,
     pub styles: usize,
     pub page_head: String,
+    /// The templates were given (`Options::given_templates`), not found in the entries.
+    pub templates_given: Option<Templates>,
     pub entry_header_len: usize,
     /// Entries whose leading head tags moved to the page head.
     pub head_moved: usize,
@@ -692,7 +698,13 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
     // prefix and suffix every entry still shares become the entry header and footer.
     let mut templates = Templates::default();
     let (mut pre, mut suf) = (0usize, 0usize);
-    let moved = opts.templates && entry_idx.len() > 1 && is_html;
+    let given = opts.given_templates.as_ref();
+    let moved = given.is_none() && opts.templates && entry_idx.len() > 1 && is_html;
+    if let Some(g) = given {
+        // Given templates get the same link rewriting as the entries: style.css → res://style.css.
+        templates = crate::templates::map(g, |x| links::rewrite(x).into_owned());
+        rep.templates_given = Some(templates.clone());
+    }
     if moved {
         let mut tags: Vec<(usize, usize, String)> = heads.into_values().collect();
         tags.sort_unstable_by_key(|x| (x.0, x.1));
@@ -715,8 +727,10 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
     }
     drop(shared);
     rep.page_head = templates.page_head.clone();
-    rep.entry_header_len = templates.entry_header.len();
-    rep.entry_footer_len = templates.entry_footer.len();
+    if given.is_none() {
+        rep.entry_header_len = templates.entry_header.len();
+        rep.entry_footer_len = templates.entry_footer.len();
+    }
     rep.content = Some(content);
     rep.styles = styles.len();
     if content == ContentType::HtmlCompact && styles.is_empty() {
@@ -762,6 +776,22 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
     let title = src.header().get("Title").filter(|t| !t.trim().is_empty()).cloned().unwrap_or_else(|| stem.clone());
     let mut src_header: BTreeMap<String, String> = src.header().clone();
     src_header.remove("Description");
+    let mut source_note = opts.source_note.clone().unwrap_or_else(|| {
+        serde_json::json!({
+            "converter": format!("odix {}", env!("CARGO_PKG_VERSION")),
+            "file": src.file_name(),
+            "mdx_header": src_header,
+            "mdx_keys": src.len(),
+            "redirects": rep.redirects,
+        })
+    });
+    if let serde_json::Value::Object(m) = &mut source_note {
+        if given.is_some() {
+            m.insert(crate::templates::SOURCE_KEY.into(), crate::templates::SOURCE_GIVEN.into());
+        } else {
+            m.remove(crate::templates::SOURCE_KEY);
+        }
+    }
     let meta = Meta {
         title,
         description: src.header().get("Description").cloned().unwrap_or_default(),
@@ -781,15 +811,7 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
         created: opts.created.clone().unwrap_or_else(crate::now_iso8601),
         modified: opts.modified.clone().unwrap_or_default(),
         fts: None,
-        source: Some(opts.source_note.clone().unwrap_or_else(|| {
-            serde_json::json!({
-                "converter": format!("odix {}", env!("CARGO_PKG_VERSION")),
-                "file": src.file_name(),
-                "mdx_header": src_header,
-                "mdx_keys": src.len(),
-                "redirects": rep.redirects,
-            })
-        })),
+        source: Some(source_note),
     };
     lap(&mut rep, &mut t, "prepare entries");
     let build = odix_build::build(
@@ -827,7 +849,9 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
     if opts.verify {
         let odix = Odix::open(&odix_path)?;
         odix.verify()?;
-        let tm = odix.templates()?.clone();
+        // Found templates were taken out of the entries, so they go back around each one;
+        // given templates were never in them.
+        let tm = if given.is_some() { Templates::default() } else { odix.templates()?.clone() };
         let mut v = Verify::default();
         let mut by_id: Vec<(u32, usize)> =
             entry_idx.iter().enumerate().map(|(j, &i)| (build.entry_id_of[j], i)).collect();

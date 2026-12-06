@@ -125,16 +125,32 @@ pub struct ExportReport {
     pub text_path: PathBuf,
     pub meta_path: PathBuf,
     pub stylesheet_path: Option<PathBuf>,
+    /// For a dictionary built from given templates: the `<name>.templates` folder written, and its files.
+    pub templates_dir: Option<(PathBuf, Vec<String>)>,
     pub bytes: u64,
 }
 
 /// `<out>` (UTF-8, CRLF between lines) with every entry and every variant or redirect key
 /// as an `@@@LINK=` entry, `<out stem>.meta.json`, and for compact HTML `<out stem>.stylesheet.txt`.
+/// A dictionary built from given templates keeps them apart: its entries are written as stored
+/// and the templates go to `<out stem>.templates/`, where `odix-cli build` finds them.
 pub fn export_text(odix: &Odix, out: &Path, opts: &ExportOptions) -> Result<ExportReport> {
     let mut rep = ExportReport { text_path: out.to_path_buf(), ..Default::default() };
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
     let is_html = matches!(odix.meta.content, ContentType::Html | ContentType::HtmlCompact);
     let links = opts.source_links && is_html;
-    let tm = odix.templates()?.clone();
+    let given = crate::templates::is_given(odix);
+    if given {
+        let tm = odix.templates()?;
+        let tm = if opts.source_links { crate::templates::map(tm, |x| links::unrewrite(x).into_owned()) } else { tm.clone() };
+        let dir = sidecar(out, "templates");
+        let files = crate::templates::write_dir(&dir, &tm)?;
+        rep.templates_dir = Some((dir, files));
+    }
+    // Found templates go back into every entry, as MDict sources have them.
+    let tm = if given { odix_core::render::Templates::default() } else { odix.templates()?.clone() };
     let head = if opts.page_head && is_html { tm.page_head.clone() } else { String::new() };
     let fix = |s: String| if links { links::unrewrite(&s).into_owned() } else { s };
     let head = fix(head);

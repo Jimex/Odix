@@ -56,6 +56,8 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 
 **Android sample.** [`examples/android`](examples/android) is a small app that looks words up in ODIX files through `libodix_ffi.so`: prefix and full-text search, entries in a WebView with their resources, and a bundled demo dictionary. Its `build-ffi.sh` builds the library on Linux, macOS or Windows; see its README.
 
+**CLI examples.** [`examples/cli`](examples/cli) has scripts (`build.sh` and `build.bat`) that build small dictionaries with `odix-cli`: the basics in [`Basic`](examples/cli/Basic), and page and entry templates in [`WithTemplates`](examples/cli/WithTemplates).
+
 ## The `odix-cli` command
 
 `odix-cli --help` lists the commands and `odix-cli <command> --help` their options. Anything wrong makes the command exit with an error, so scripts can rely on it.
@@ -63,15 +65,15 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | Command | What it does |
 |---|---|
 | `odix-cli convert <x.mdx> [-o folder]` | MDX (and its MDD files, or its `x.res.zip` files) → `x.odix` + `x.res.zip`, beside the MDX unless `-o` is given, then a full check against the MDX. Options: block size, zstd dictionary size and level, `--no-fts`, `--expand-compact`, `--casefold` (default: the MDX's KeyCaseSensitive), `--strip-chars` (characters to ignore in keys; default none, see [Keys](#keys)), `--no-redirect-hints`, `--no-templates`, `--no-resources`, `--no-verify`, `--json report.json`, `--force` to overwrite the `.odix`. |
-| `odix-cli build <source.txt…> [-o x.odix]` | MDict source text (what MdxBuilder reads) → `.odix`, then the same check against the source as `convert`. Settings come from `--like x.odix`, `--meta x.meta.json`, or `<source>.meta.json` when it is there, and then the options: `--title`, `--description` or `--description-file`, `--stylesheet` (MDict compact HTML style sheet), `--format html, text or markdown`, `--languages`, `--author`, `--licence`, the key options of `convert`, and `--resources <sources…>` (as `odix-cli res pack` takes them) for `<name>.res.zip`. |
-| `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict source text: every entry, then every variant or redirect key as an `@@@LINK=` entry, UTF-8 with CRLF. `res://` links go back to the relative and `sound://` links MDict uses, and the shared style sheet and script links back to the start of every entry (`--keep-links`, `--no-page-head` to leave them). Writes `x.meta.json` (the settings `build` reads) and, for compact HTML, `x.stylesheet.txt` beside it, and prints the `build` command that makes the dictionary again. |
-| `odix-cli merge <x.odix> <patch…> [-o out.odix]` | Applies changes and rebuilds the file in place, keeping the old one as `x.odix.bak` (`--no-backup`). The UUID, settings, `created` date, `source` note and resource ZIPs stay; META gets a `modified` date and the merge is noted in `source.merges`. Patches are applied in order (see below). `--dry-run` only reports, `--strict` writes nothing when a change is not found or conflicts, `--force` applies changes whose `base_hash` no longer matches, `--resources-add <sources…>` adds files to the resource ZIP. Nothing is replaced when the check of the result fails. |
-| `odix-cli lookup <x.odix> <word> [--html] [--json] [--prefix n]` | The entries a word finds, in lookup order, with the `base_hash` a JSON Lines change can carry. `--prefix n` lists the first n rows of the word list instead, as the app shows them. |
+| `odix-cli build <source.txt…> [-o x.odix]` | MDict source text (what MdxBuilder reads) → `.odix`, then the same check against the source as `convert`. Settings come from `--like x.odix`, `--meta x.meta.json`, or `<source>.meta.json` when it is there, and then the options: `--title`, `--description` or `--description-file`, `--stylesheet` (MDict compact HTML style sheet), `--format html, text or markdown`, `--languages`, `--author`, `--licence`, the key options of `convert`, `--templates <folder>` (page and entry templates, see [Templates](#templates)), and `--resources <sources…>` (as `odix-cli res pack` takes them) for `<name>.res.zip`. |
+| `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict source text: every entry, then every variant or redirect key as an `@@@LINK=` entry, UTF-8 with CRLF. `res://` links go back to the relative and `sound://` links MDict uses, and the shared style sheet and script links back to the start of every entry (`--keep-links`, `--no-page-head` to leave them). Writes `x.meta.json` (the settings `build` reads) and, for compact HTML, `x.stylesheet.txt` beside it, and prints the `build` command that makes the dictionary again. A dictionary built from given templates is written as bare entries plus its `x.templates` folder. |
+| `odix-cli merge <x.odix> <patch…> [-o out.odix]` | Applies changes and rebuilds the file in place, keeping the old one as `x.odix.bak` (`--no-backup`). The UUID, settings, given templates, `created` date, `source` note and resource ZIPs stay; META gets a `modified` date and the merge is noted in `source.merges`. Patches are applied in order (see below). `--dry-run` only reports, `--strict` writes nothing when a change is not found or conflicts, `--force` applies changes whose `base_hash` no longer matches, `--resources-add <sources…>` adds files to the resource ZIP. Nothing is replaced when the check of the result fails. |
+| `odix-cli lookup <x.odix> <word> [--brief] [--html] [--json] [--prefix n] [--page]` | Looks a word up with the dictionary's key rules and prints each entry it finds, in lookup order, as text: paragraphs, line breaks and list items kept, tags removed. Each entry's line gives its id and the `base_hash` a JSON Lines change can carry. When nothing is found, the nearest words of the word list are suggested. `--brief` lists the entries without their text, `--html` prints their HTML as stored, `--json` gives id, headword, `base_hash` and text. `--prefix n` lists the first n rows of the word list instead, as the app shows them, and `--page` prints the whole page: the entries in their templates. |
 | `odix-cli res pack <sources…> (-o x.zip or --for x.odix)` | Packs MDD files (with their `.1.mdd`, `.2.mdd` parts), an MDX's resources (its MDD files and the loose css, js, font and image files beside it), ZIPs and folders into one resource ZIP. When two sources have a file of the same name, the first wins. `--for` writes `<name>.res.zip` beside the ODIX file with its `ODIX-UUID=` comment; `--uuid` sets the comment by hand. Won't overwrite without `--force`. |
 | `odix-cli res list <x.mdd, x.zip or folder> [--json]` | The files and their sizes. |
 | `odix-cli res extract <x.mdd or x.zip…> -o folder [--force]` | Extracts into a folder. Names with `..`, a drive or a leading slash are left out; files already there are skipped unless `--force`. |
 | `odix-cli res verify <x.mdd or x.zip…> [--for x.odix]` | Reads every file (ZIP CRCs are checked) and checks the ZIP's UUID comment. |
-| `odix-cli info <x.odix> [--json]` | Header, META, sections and the resource ZIPs (present, UUID matching). |
+| `odix-cli info <x.odix> [--json]` | Header, META, templates, sections and the resource ZIPs (present, UUID matching). |
 | `odix-cli verify <x.odix> [--quick] [--no-resource-read] [--against x.mdx]` | Section checksums, every entry decoded, every headword and variant key found by lookup, the resource ZIPs read and their UUIDs checked. `--against` also looks up every key of the MDX. |
 | `odix-cli bench --mdx x.mdx --odix x.odix --out folder` | ODIX against an optimized MDX reader: open, lookups, prefixes, fuzzy and full-text search. |
 
@@ -104,6 +106,26 @@ Apples
 ```
 
 Each entry is the headword line, the entry's lines, then a line holding only `</>`. An entry whose text is `@@@LINK=word` is a redirect, which becomes a variant key of the entries it leads to. A headword can have several entries. Blank lines between entries are skipped. The files are UTF-8, with or without a BOM, or UTF-16 with a BOM; other encodings are refused with the line where the text stops being UTF-8. `export` followed by `build` gives the same dictionary: the round trip is tested on every test dictionary and on a large real dictionary.
+
+### Templates
+
+Shared page markup goes in the file's `TMPL` section once instead of in every entry: the page head (CSS, scripts), a header and footer for the page, and a header and footer for each entry (see Templates in the [specification](docs/spec.md)). `build` gets them in one of two ways.
+
+**Found in the entries** (the default, and what `convert` always does). Each entry's leading `<link>`, `<script src>` and `<style>` tags move to the page head, and the text every HTML entry starts and ends with becomes the entry header and footer. `--no-templates` turns this off. Markdown and text entries are left alone.
+
+**Given in a folder** with `build --templates <folder>`. The folder holds any of five files, one per part:
+
+| File | Part | Inserted |
+|---|---|---|
+| `page_head.html` | `page_head` | Inside `<head>` |
+| `body_header.html` | `body_header` | Once, at the start of `<body>` |
+| `body_footer.html` | `body_footer` | Once, at the end of `<body>` |
+| `entry_header.html` | `entry_header` | Before each entry |
+| `entry_footer.html` | `entry_footer` | After each entry |
+
+A file left out is an empty part, but the folder needs at least one of them; other files are ignored. Files are UTF-8; a BOM and the line breaks at the end of a file are dropped. Links are rewritten as in the entries (`style.css` becomes `res://style.css`). The entry parts may use `{{headword}}`, `{{entry_id}}`, `{{anchor}}` and `{{dict_title}}`, the page parts only `{{dict_title}}`; the reader fills them in. Given templates work with every content type, so Markdown and text dictionaries can have CSS too. The entries are stored as written, and META `source.templates` is `"given"`.
+
+Without `--templates`, `build` uses the `<first source name>.templates` folder when there is one, then the given templates of the `--like` file. `export` writes a dictionary built from given templates as bare entries plus `<name>.templates`, so `export` then `build` needs no option; `merge` keeps the templates as they are. `odix-cli lookup <x.odix> <word> --page` prints the page a reader assembles. See [`examples/cli/WithTemplates`](examples/cli/WithTemplates).
 
 ### Patches for `odix-cli merge`
 

@@ -1,0 +1,4 @@
+goodbye
+<p class="tr">再见 <span class="py">zàijiàn</span></p>
+<p class="note">Also: 拜拜 (bàibai), more casual.</p>
+</>

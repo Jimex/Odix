@@ -1,0 +1,21 @@
+apple
+A round fruit with red or green skin.
+</>
+bank
+<i>(river)</i> The land along the side of a river.
+</>
+bank
+<i>(money)</i> A place where people keep their money.
+</>
+cherry
+Small, round and red, with a stone inside.
+</>
+lemon
+Yellow, with sour juice.
+</>
+plum
+Soft and purple, with a stone inside.
+</>
+damson
+@@@LINK=plum
+</>

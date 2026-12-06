@@ -349,7 +349,9 @@ impl<'a> Model<'a> {
     /// The records as a converter source, with the file's settings as its header.
     pub fn into_source(self) -> Result<(MergeSource<'a>, MergeReport)> {
         let meta = SourceMeta::from_odix(self.odix, false);
-        let tm = self.odix.templates()?.clone();
+        // Found templates go back around the entries so the converter finds them again;
+        // given templates stay as they are (see the merge options).
+        let tm = if crate::templates::is_given(self.odix) { Templates::default() } else { self.odix.templates()?.clone() };
         let mut report = self.report;
         let recs: Vec<Rec> = self.recs.into_iter().filter(|r| r.live).collect();
         report.entries_after = recs.iter().filter(|r| !matches!(r.body, Body::Link(_))).count();
@@ -487,6 +489,9 @@ pub fn merge(base: &Path, patches: &[PathBuf], opts: &MergeOptions, warn: &mut d
 
         let meta = SourceMeta::from_odix(&odix, false);
         let mut o = opts.convert.clone();
+        if crate::templates::is_given(&odix) {
+            o.given_templates = Some(odix.templates()?.clone());
+        }
         o.casefold = meta.casefold;
         o.strip_marks = meta.strip_marks;
         o.strip_chars = meta.strip_chars.clone();

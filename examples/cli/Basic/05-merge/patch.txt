@@ -1,0 +1,9 @@
+cherry
+Small and round, red or black, with a stone inside.
+</>
+mango
+A tropical fruit with sweet orange flesh.
+</>
+plum
+@@@DELETE
+</>

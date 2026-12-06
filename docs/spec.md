@@ -351,6 +351,8 @@ The entry header and footer may use all four placeholders; page parts may use on
 
 Template text is not included in full-text search.
 
+Converters either find the templates in the entries (shared head tags and the text every entry starts and ends with) or take them as given by the author. Given templates are stored as written, with links rewritten as in the entries, and the converter sets `"templates": "given"` in META `"source"`. Tools that rebuild the file, such as a merge or an export to source text, then keep the templates apart from the entries instead of finding them again.
+
 ### Display models
 
 Readers may display entries in either of two ways. Entry scripts run in both, so a dictionary works the same either way.

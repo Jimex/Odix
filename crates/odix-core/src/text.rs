@@ -92,7 +92,9 @@ fn find_ascii_ci(hay: &str, needle: &str) -> Option<usize> {
     (0..=h.len() - n.len()).find(|&p| h[p..p + n.len()].eq_ignore_ascii_case(n))
 }
 
-fn decode_entity(name: &str) -> Option<char> {
+/// The character of an HTML entity name without `&` and `;` (`amp`, `#233`, `#xE9`), for the
+/// common named entities and every numeric one.
+pub fn decode_entity(name: &str) -> Option<char> {
     if let Some(num) = name.strip_prefix('#') {
         let v = if let Some(hex) = num.strip_prefix(['x', 'X']) {
             u32::from_str_radix(hex, 16).ok()?

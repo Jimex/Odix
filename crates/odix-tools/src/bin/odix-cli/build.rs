@@ -52,6 +52,14 @@ pub struct Args {
     author: Option<String>,
     #[arg(long)]
     licence: Option<String>,
+    /// Page and entry templates (TMPL): a folder with any of page_head.html, body_header.html,
+    /// body_footer.html, entry_header.html and entry_footer.html. The entry parts may use
+    /// {{headword}}, {{entry_id}}, {{anchor}} and {{dict_title}}, the page parts {{dict_title}}.
+    /// Default: the <first source name>.templates folder when it exists, then the templates of
+    /// --like when that file was built from given templates. Without any, the shared style sheet
+    /// and script links and the text every entry starts and ends with are moved into TMPL.
+    #[arg(long, value_name = "FOLDER")]
+    templates: Option<PathBuf>,
     /// Resource sources for <name>.res.zip: MDD, MDX, ZIP files or folders (see `odix-cli res pack`).
     #[arg(long, num_args = 1.., value_name = "SOURCE")]
     resources: Vec<PathBuf>,
@@ -71,8 +79,12 @@ pub fn run(a: Args) -> Result<()> {
 
     // Settings: --like, --meta, <source>.meta.json, then the options on the command line.
     let auto = sidecar(first, "meta.json");
+    let mut like_templates = None;
     let base: Option<SourceMeta> = if let Some(o) = &a.like {
         let odix = Odix::open(o).with_context(|| format!("opening {}", o.display()))?;
+        if odix_tools::templates::is_given(&odix) {
+            like_templates = Some(odix_tools::templates::map(odix.templates()?, |x| odix_tools::links::unrewrite(x).into_owned()));
+        }
         Some(SourceMeta::from_odix(&odix, true))
     } else if let Some(m) = &a.meta {
         Some(SourceMeta::read(m)?)
@@ -142,6 +154,20 @@ pub fn run(a: Args) -> Result<()> {
     o.languages = meta.languages.clone();
     o.author = meta.author.clone();
     o.licence = meta.licence.clone();
+
+    // Templates: --templates, <source>.templates, --like's given templates, or found in the entries.
+    let auto_templates = sidecar(first, "templates");
+    o.given_templates = if let Some(d) = &a.templates {
+        Some(odix_tools::templates::read_dir(d)?)
+    } else if auto_templates.is_dir() {
+        println!("Templates from {}", auto_templates.display());
+        Some(odix_tools::templates::read_dir(&auto_templates)?)
+    } else {
+        like_templates
+    };
+    if o.given_templates.is_some() && a.flags.no_templates {
+        anyhow::bail!("--no-templates can't be used with given templates (--templates, a .templates folder or --like)");
+    }
 
     let src = TextSource::open(&a.sources, meta.to_header())?;
     for w in &src.warnings {

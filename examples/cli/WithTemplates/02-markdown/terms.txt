@@ -1,0 +1,19 @@
+cache
+*noun* · A small, fast store that keeps copies of data so they can be read again quickly.
+
+- **Hit:** the data was in the cache.
+- **Miss:** it had to be fetched.
+
+See also [index](entry://index).
+</>
+index
+*noun* · A sorted list of keys that points to where each record is stored.
+
+> An index trades a little space for much faster lookups.
+</>
+latency
+*noun* · The time between asking for something and getting it, often measured in `ms`.
+</>
+indexes
+@@@LINK=index
+</>

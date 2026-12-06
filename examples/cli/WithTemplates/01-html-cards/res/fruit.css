@@ -1,0 +1,9 @@
+body { font: 16px/1.5 system-ui, sans-serif; margin: 0; background: #f6f7f9; }
+.dict { padding: 12px; }
+.card { background: #fff; border-radius: 10px; padding: 12px 16px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0, 0, 0, .12); }
+.hw { margin: 0 0 4px; color: #1565c0; }
+.pos { margin: 0; font-style: italic; color: #666; }
+.ex { color: #444; }
+.ex::before { content: "› "; color: #999; }
+.src { font-size: 12px; color: #999; text-align: right; }
+img { max-width: 96px; }

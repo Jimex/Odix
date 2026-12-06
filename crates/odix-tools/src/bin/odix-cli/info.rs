@@ -48,6 +48,7 @@ pub fn run(a: Args) -> Result<()> {
     let uuid = odix.uuid();
 
     if a.json {
+        let tmpl = odix.templates()?;
         let v = serde_json::json!({
             "file": a.odix, "bytes": file_bytes, "format": h.format_name(), "flags": h.flags,
             "uuid": uuid, "entries": h.entry_count, "keys": h.key_count,
@@ -56,6 +57,9 @@ pub fn run(a: Args) -> Result<()> {
                 "name": s.name(), "offset": s.offset, "length": s.length, "flags": s.flags,
             })).collect::<Vec<_>>(),
             "meta": m,
+            "templates": odix_tools::templates::PARTS.iter()
+                .map(|n| (n.to_string(), serde_json::Value::from(odix_tools::templates::part(tmpl, n).as_str())))
+                .collect::<serde_json::Map<_, _>>(),
             "resource_zips": zips.iter().map(|(p, e, b, u)| serde_json::json!({
                 "path": p, "exists": e, "bytes": b, "uuid": u,
                 "uuid_matches": u.as_deref().map(|u| u.eq_ignore_ascii_case(&uuid)),
@@ -110,6 +114,9 @@ pub fn run(a: Args) -> Result<()> {
         }
         println!("  source        {}", serde_json::to_string(&s)?);
     }
+    let tm = odix.templates()?;
+    let how = if tm.is_empty() { "" } else if odix_tools::templates::is_given(&odix) { "given: " } else { "found in the entries: " };
+    println!("  templates     {how}{}", odix_tools::templates::describe(tm));
     println!("  sections");
     for s in &odix.sections {
         println!("    {}  {:>12} bytes  {:>10}  at {}", s.name(), s.length, mb(s.length), s.offset);

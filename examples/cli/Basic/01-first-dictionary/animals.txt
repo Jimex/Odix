@@ -1,0 +1,21 @@
+cat
+<b>cat</b> <i>noun</i><br>A small furry animal with whiskers, often kept as a pet.
+</>
+bat
+<b>bat</b> <i>noun</i> (animal)<br>A small flying animal that is active at night.
+</>
+bat
+<b>bat</b> <i>noun</i> (sport)<br>A piece of wood for hitting the ball in cricket or baseball.
+</>
+dog
+<b>dog</b> <i>noun</i><br>An animal kept as a pet or for guarding, which barks. See also <a href="entry://cat">cat</a>.
+</>
+horse
+<b>horse</b> <i>noun</i><br>A large animal that people ride or use for pulling carts.
+</>
+kitten
+@@@LINK=cat
+</>
+puppy
+@@@LINK=dog
+</>
