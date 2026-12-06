@@ -93,7 +93,7 @@ Rules for the whole file:
 
 | Type | Required | Contents |
 | --- | --- | --- |
-| `META` | Yes | UTF-8 JSON: title, languages, author, licence, content type, compact HTML style table, normalization and tokenizer profiles, resource ZIP names, page count |
+| `META` | Yes | UTF-8 JSON: title, languages, author, licence, content type, compact HTML style table, normalization and tokenizer profiles, resource ZIP names, page count, the author's own properties (`custom`) |
 | `KEYS` | Yes | Finite state transducer (FST) mapping normalized headwords to entry ids |
 | `MULT` | When needed | Entry-id lists for keys that match more than one entry |
 | `HWRD` | Yes | Display headwords, front-coded, in entry-id order |
@@ -551,6 +551,8 @@ Header flag bit 1 and section type `ENCR` are reserved for content protection. v
 Builds must be reproducible: the same input and settings produce the same bytes, except for the file UUID and creation time in `META`. This makes diffs and checksums meaningful.
 
 `META` dates its file in ISO 8601 UTC. `"created"` is when the dictionary was first built and `"modified"` (optional, absent until the first change) is when its entries were last changed by a merge. A merge rebuilds the file from the old one with the changes applied, but it keeps the UUID, `"created"` and `"source"`, so the resource packages still pair and the file still says where it came from. Each merge is noted in `"source"` as an item of `"merges"` (the last 50 are kept): when it happened, the tool, the patch file names and the counts of replaced, added and deleted entries, notes and redirects. Readers may show `"modified"`, but they must not depend on it.
+
+`"custom"` (optional) is a JSON object for the dictionary author's own properties, such as an edition, a publisher's id or settings for their own app. The format gives its keys no meaning: readers may use them or ignore them, and they never change how the file is read. Tools that rebuild the file (a merge, an export to source text and a build from it) keep the object as it is. New fields of the format are always added at the top level of `META`, never inside `"custom"`, so the author's keys can't clash with them. Every reader parses `META` when it opens the file, so keep `"custom"` small: a few kilobytes, not data the dictionary could hold as entries or resources.
 
 ## Performance model and targets
 

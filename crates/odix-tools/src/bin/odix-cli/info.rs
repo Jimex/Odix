@@ -114,6 +114,11 @@ pub fn run(a: Args) -> Result<()> {
         }
         println!("  source        {}", serde_json::to_string(&s)?);
     }
+    if !m.custom.is_empty() {
+        let c = serde_json::to_string(&m.custom)?;
+        let short: String = c.chars().take(200).collect();
+        println!("  custom        {short}{}", if c.chars().count() > 200 { "…" } else { "" });
+    }
     let tm = odix.templates()?;
     let how = if tm.is_empty() { "" } else if odix_tools::templates::is_given(&odix) { "given: " } else { "found in the entries: " };
     println!("  templates     {how}{}", odix_tools::templates::describe(tm));

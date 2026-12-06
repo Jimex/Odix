@@ -106,6 +106,7 @@ pub fn run(a: Args) -> Result<()> {
         strip_marks: false,
         strip_chars: String::new(),
         fts: true,
+        custom: Default::default(),
     });
     if let Some(t) = &a.title {
         meta.title = t.clone();
@@ -154,6 +155,7 @@ pub fn run(a: Args) -> Result<()> {
     o.languages = meta.languages.clone();
     o.author = meta.author.clone();
     o.licence = meta.licence.clone();
+    o.custom = meta.custom.clone();
 
     // Templates: --templates, <source>.templates, --like's given templates, or found in the entries.
     let auto_templates = sidecar(first, "templates");

@@ -266,4 +266,8 @@ pub struct Meta {
     /// Free-form information about where the file came from (converter, source header).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<serde_json::Value>,
+    /// The dictionary author's own properties. Readers may ignore them; tools that rebuild the
+    /// file (merge, export and build) keep them as they are.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub custom: serde_json::Map<String, serde_json::Value>,
 }

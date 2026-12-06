@@ -40,6 +40,9 @@ pub struct SourceMeta {
     /// Whether the dictionary has a full-text index.
     #[serde(default = "yes")]
     pub fts: bool,
+    /// META `custom`: the author's own properties (any JSON object), kept as they are.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub custom: serde_json::Map<String, serde_json::Value>,
 }
 
 fn yes() -> bool {
@@ -64,6 +67,7 @@ impl SourceMeta {
             strip_marks: m.normalization.strip_marks,
             strip_chars: m.normalization.strip_chars.clone(),
             fts: m.fts.is_some(),
+            custom: m.custom.clone(),
         }
     }
 

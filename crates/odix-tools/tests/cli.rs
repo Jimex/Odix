@@ -427,6 +427,59 @@ fn build_with_given_templates() {
 }
 
 #[test]
+fn custom_meta_is_kept() {
+    let dir = tempdir::Dir::new("cli-custom");
+    let d = dir.path();
+    let txt = d.join("words.txt");
+    std::fs::write(&txt, "alpha\nThe first letter.\n</>\nbeta\nThe second letter.\n</>\n").unwrap();
+    // <source>.meta.json carries the author's own properties into META.
+    std::fs::write(
+        d.join("words.meta.json"),
+        r#"{"title": "Words", "content": "text", "casefold": "full",
+            "custom": {"edition": 3, "publisher": {"id": "x-42", "tags": ["a", "b"]}}}"#,
+    )
+    .unwrap();
+    ok(&["build", s(&txt)]);
+    let o = d.join("words.odix");
+    let custom = |f: &Path| -> serde_json::Value {
+        let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(f), "--json"])).unwrap();
+        v["meta"]["custom"].clone()
+    };
+    let want = serde_json::json!({"edition": 3, "publisher": {"id": "x-42", "tags": ["a", "b"]}});
+    assert_eq!(custom(&o), want);
+    assert!(ok(&["info", s(&o)]).contains(r#"  custom        {"edition":3,"#));
+
+    // Export writes it to the settings file, and build from it, --like and a merge keep it.
+    let back = d.join("back.txt");
+    ok(&["export", s(&o), "-o", s(&back)]);
+    let m: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.join("back.meta.json")).unwrap()).unwrap();
+    assert_eq!(m["custom"], want);
+    let again = d.join("again.odix");
+    ok(&["build", s(&back), "-o", s(&again)]);
+    assert_eq!(custom(&again), want);
+    let like = d.join("like.odix");
+    let plain = d.join("plain.txt");
+    std::fs::write(&plain, "gamma\nThe third letter.\n</>\n").unwrap();
+    ok(&["build", s(&plain), "-o", s(&like), "--like", s(&o)]);
+    assert_eq!(custom(&like), want);
+    let patch = d.join("patch.txt");
+    std::fs::write(&patch, "gamma\nThe third letter.\n</>\n").unwrap();
+    ok(&["merge", s(&o), s(&patch), "--no-backup"]);
+    assert_eq!(custom(&o), want);
+
+    // Without it, META has no custom key, and a settings file can't make it anything but an object.
+    let none = d.join("none.txt");
+    std::fs::write(&none, "delta\nThe fourth letter.\n</>\n").unwrap();
+    ok(&["build", s(&none)]);
+    let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(&d.join("none.odix")), "--json"])).unwrap();
+    assert!(v["meta"].get("custom").is_none(), "{v}");
+    std::fs::write(d.join("bad.meta.json"), r#"{"title": "Bad", "content": "text", "casefold": "full", "custom": [1]}"#).unwrap();
+    let bad = d.join("bad.txt");
+    std::fs::write(&bad, "x\ny\n</>\n").unwrap();
+    assert!(fails(&["build", s(&bad)]).contains("bad.meta.json"));
+}
+
+#[test]
 fn build_compact_and_text() {
     let dir = tempdir::Dir::new("cli-compact");
     let d = dir.path();

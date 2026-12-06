@@ -499,6 +499,7 @@ pub fn merge(base: &Path, patches: &[PathBuf], opts: &MergeOptions, warn: &mut d
         o.languages = meta.languages.clone();
         o.author = meta.author.clone();
         o.licence = meta.licence.clone();
+        o.custom = meta.custom;
         o.uuid = Some(odix.header.uuid);
         // Where the dictionary came from and when it was made stay; the merge is dated and
         // noted in source.merges (the last MAX_MERGES).

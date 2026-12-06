@@ -54,6 +54,8 @@ pub struct Options {
     pub created: Option<String>,
     pub modified: Option<String>,
     pub source_note: Option<serde_json::Value>,
+    /// META `custom`: the author's own properties, written as they are.
+    pub custom: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Options {
@@ -77,6 +79,7 @@ impl Default for Options {
             created: None,
             modified: None,
             source_note: None,
+            custom: serde_json::Map::new(),
         }
     }
 }
@@ -812,6 +815,7 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
         modified: opts.modified.clone().unwrap_or_default(),
         fts: None,
         source: Some(source_note),
+        custom: opts.custom.clone(),
     };
     lap(&mut rep, &mut t, "prepare entries");
     let build = odix_build::build(
