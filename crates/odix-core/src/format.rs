@@ -61,9 +61,11 @@ pub mod sec {
     /// offset of a varint count and ids in the list area after the FST.
     /// Optional; without it a variant shows its normalized key.
     pub const VARS: SectionType = *b"VARS";
+    /// The dictionary author's own data: named items the format gives no meaning (see `user`).
+    pub const USER: SectionType = *b"USER";
 
-    pub const KNOWN: [SectionType; 14] =
-        [META, KEYS, MULT, HWRD, BIDX, ZDIC, BLKS, TMPL, FTSI, FTSP, FTSN, RANK, TOCS, VARS];
+    pub const KNOWN: [SectionType; 15] =
+        [META, KEYS, MULT, HWRD, BIDX, ZDIC, BLKS, TMPL, FTSI, FTSP, FTSN, RANK, TOCS, VARS, USER];
 }
 
 pub fn align_up(v: u64) -> u64 {

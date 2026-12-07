@@ -80,8 +80,10 @@ pub fn run(a: Args) -> Result<()> {
     // Settings: --like, --meta, <source>.meta.json, then the options on the command line.
     let auto = sidecar(first, "meta.json");
     let mut like_templates = None;
+    let mut like_user = None;
     let base: Option<SourceMeta> = if let Some(o) = &a.like {
         let odix = Odix::open(o).with_context(|| format!("opening {}", o.display()))?;
+        like_user = odix.user_section().map(|s| s.to_vec());
         if odix_tools::templates::is_given(&odix) {
             like_templates = Some(odix_tools::templates::map(odix.templates()?, |x| odix_tools::links::unrewrite(x).into_owned()));
         }
@@ -170,6 +172,17 @@ pub fn run(a: Args) -> Result<()> {
     if o.given_templates.is_some() && a.flags.no_templates {
         anyhow::bail!("--no-templates can't be used with given templates (--templates, a .templates folder or --like)");
     }
+
+    // User data: --user-data, <source>.user, then --like's.
+    let auto_user = sidecar(first, "user");
+    o.user_data = if let Some(d) = &a.flags.user_data {
+        Some(odix_tools::user_data::encode_dir(d)?)
+    } else if auto_user.is_dir() {
+        println!("User data from {}", auto_user.display());
+        Some(odix_tools::user_data::encode_dir(&auto_user)?)
+    } else {
+        like_user
+    };
 
     let src = TextSource::open(&a.sources, meta.to_header())?;
     for w in &src.warnings {

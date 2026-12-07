@@ -85,6 +85,15 @@ char *odix_merge(const char *odix, const char *patches, const char *resources_ad
 /* The base_hash of an entry: XXH3-64 of its HTML, as 16 lowercase hex digits. */
 char *odix_entry_hash(const OdixDict *d, uint32_t id);
 
+/* The dictionary author's own data (the USER section): named items the format gives no
+   meaning. Nothing is read on open. */
+/* The items as a JSON array of {"name", "size", "stored"}, in name order; "[]" when none. */
+char *odix_user_items(const OdixDict *d);
+/* One item: 0 with its bytes in data/len (free them with odix_free_bytes), 1 when there is
+   no item of that name, -1 on failure. */
+int32_t odix_user_item(const OdixDict *d, const char *name, uint8_t **data, size_t *len);
+void odix_free_bytes(uint8_t *data, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

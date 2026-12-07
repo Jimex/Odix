@@ -12,6 +12,7 @@ use crate::error::{corrupt, Error, Result};
 use crate::format::{self, sec, Header, Meta, SectionEntry, SectionType};
 use crate::lev;
 use crate::render::{self, Styles, Templates};
+use crate::user::{self, UserItem};
 use crate::varint;
 
 /// A range of the mapped file, usable as FST storage.
@@ -66,11 +67,13 @@ pub struct Odix {
     blks: Range,
     zdic: Option<Range>,
     tmpl: Option<Range>,
+    user: Option<Range>,
     pub(crate) ftsi: Option<Map<Bytes>>,
     pub(crate) ftsp: Range,
     pub(crate) ftsn: Range,
     ddict: OnceLock<zstd_safe::DDict<'static>>,
     templates: OnceLock<Templates>,
+    user_items: OnceLock<Vec<UserItem>>,
     styles: Styles,
     state: Mutex<Option<DecodeState>>,
     cache_capacity: usize,
@@ -171,6 +174,7 @@ impl Odix {
             blks: need(sec::BLKS)?,
             zdic: find(sec::ZDIC),
             tmpl: find(sec::TMPL),
+            user: find(sec::USER),
             ftsp: find(sec::FTSP).unwrap_or((0, 0)),
             ftsn: find(sec::FTSN).unwrap_or((0, 0)),
             ftsi,
@@ -181,6 +185,7 @@ impl Odix {
             map,
             ddict: OnceLock::new(),
             templates: OnceLock::new(),
+            user_items: OnceLock::new(),
             styles,
             state: Mutex::new(None),
             cache_capacity: 32,
@@ -662,6 +667,48 @@ impl Odix {
     }
 
     // ----- templates and pages ---------------------------------------------
+
+    // ----- the author's own data (USER) ------------------------------------
+
+    /// The items of the USER section, in name order; empty when the file has none. The
+    /// directory is read the first time this is called, not on open.
+    pub fn user_items(&self) -> Result<&[UserItem]> {
+        if let Some(v) = self.user_items.get() {
+            return Ok(v);
+        }
+        let v = match self.user {
+            None => Vec::new(),
+            Some(r) => user::parse(self.slice(r))?,
+        };
+        Ok(self.user_items.get_or_init(|| v))
+    }
+
+    /// One USER item's bytes, or `None` when there is no item of that name. A stored item is
+    /// borrowed from the mapped file; a compressed one is decompressed.
+    pub fn user_item(&self, name: &str) -> Result<Option<std::borrow::Cow<'_, [u8]>>> {
+        let items = self.user_items()?;
+        let Ok(i) = items.binary_search_by(|x| x.name.as_bytes().cmp(name.as_bytes())) else {
+            return Ok(None);
+        };
+        Ok(Some(user::read(self.slice(self.user.unwrap()), &items[i])?))
+    }
+
+    /// Reads every USER item and checks it against its XXH3-64, for a verify command.
+    pub fn verify_user_items(&self) -> Result<usize> {
+        let items = self.user_items()?;
+        for it in items {
+            let b = user::read(self.slice(self.user.unwrap()), it)?;
+            if xxhash_rust::xxh3::xxh3_64(&b) != it.hash {
+                return corrupt(format!("USER item {:?} checksum mismatch", it.name));
+            }
+        }
+        Ok(items.len())
+    }
+
+    /// The USER section as stored, for tools that rebuild the file and keep it unchanged.
+    pub fn user_section(&self) -> Option<&[u8]> {
+        self.user.map(|r| self.slice(r))
+    }
 
     pub fn templates(&self) -> Result<&Templates> {
         if let Some(t) = self.templates.get() {

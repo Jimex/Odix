@@ -15,6 +15,7 @@ pub mod normalize;
 pub mod reader;
 pub mod render;
 pub mod text;
+pub mod user;
 pub mod varint;
 
 pub use error::{Error, Result};
@@ -22,3 +23,4 @@ pub use format::{ContentType, Meta};
 pub use normalize::{CaseFold, NormProfile};
 pub use reader::{Hit, KeyMatch, Odix};
 pub use render::Templates;
+pub use user::UserItem;

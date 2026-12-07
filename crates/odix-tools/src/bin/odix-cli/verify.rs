@@ -51,6 +51,12 @@ pub fn run(a: Args) -> Result<()> {
         Ok(()) => println!("  {} section checksums OK", odix.sections.len()),
         Err(e) => p.add(format!("section checksums: {e}")),
     }
+    if odix.user_section().is_some() {
+        match odix.verify_user_items() {
+            Ok(n) => println!("  {n} user data items OK"),
+            Err(e) => p.add(format!("user data: {e}")),
+        }
+    }
 
     if !a.quick {
         let n = odix.entry_count();

@@ -7,7 +7,8 @@
 //!   [`odix_close`]. A handle may be used from several threads at once.
 //! - Strings returned are the caller's: free them with [`odix_free_string`].
 //!   Entry id arrays come back through `ids`/`len` out parameters: free them
-//!   with [`odix_free_ids`].
+//!   with [`odix_free_ids`]. Byte arrays ([`odix_user_item`]) likewise, freed
+//!   with [`odix_free_bytes`].
 //! - On failure, calls that return a pointer return NULL and calls that return
 //!   an `int32_t` return -1; [`odix_last_error`] then gives the message.
 //! - Rows are as in the JNI functions: fields separated by U+001F, rows ended
@@ -359,4 +360,40 @@ pub extern "C" fn odix_merge(
 #[no_mangle]
 pub extern "C" fn odix_entry_hash(d: *const Dict, id: u32) -> *mut c_char {
     guard(std::ptr::null_mut(), || Ok(out(odix_tools::merge::entry_hash(&dict(d)?.odix, id)?)))
+}
+
+#[no_mangle]
+pub extern "C" fn odix_free_bytes(data: *mut u8, len: usize) {
+    if !data.is_null() {
+        // SAFETY: arrays come from `odix_user_item` with this length.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(data, len)) });
+    }
+}
+
+/// The items of the author's own data (USER) as a JSON array of `{"name", "size", "stored"}`,
+/// in name order; `[]` when the file has none.
+#[no_mangle]
+pub extern "C" fn odix_user_items(d: *const Dict) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(crate::user_items_json(&dict(d)?.odix)?)))
+}
+
+/// One item of the author's own data: 0 with its bytes in `data`/`len` (free them with
+/// `odix_free_bytes`), 1 when there is no item of that name, -1 on failure.
+#[no_mangle]
+pub extern "C" fn odix_user_item(d: *const Dict, name: *const c_char, data: *mut *mut u8, len: *mut usize) -> i32 {
+    guard(-1, || {
+        if data.is_null() || len.is_null() {
+            anyhow::bail!("data or len is null");
+        }
+        let Some(bytes) = dict(d)?.odix.user_item(arg(name, "name")?)? else {
+            return Ok(1);
+        };
+        let b = bytes.into_owned().into_boxed_slice();
+        // SAFETY: both out pointers were checked above.
+        unsafe {
+            *len = b.len();
+            *data = Box::into_raw(b) as *mut u8;
+        }
+        Ok(0)
+    })
 }

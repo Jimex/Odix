@@ -57,6 +57,9 @@ pub fn run(a: Args) -> Result<()> {
                 "name": s.name(), "offset": s.offset, "length": s.length, "flags": s.flags,
             })).collect::<Vec<_>>(),
             "meta": m,
+            "user_data": odix.user_items()?.iter().map(|i| serde_json::json!({
+                "name": i.name, "size": i.size, "stored": i.stored_len,
+            })).collect::<Vec<_>>(),
             "templates": odix_tools::templates::PARTS.iter()
                 .map(|n| (n.to_string(), serde_json::Value::from(odix_tools::templates::part(tmpl, n).as_str())))
                 .collect::<serde_json::Map<_, _>>(),
@@ -118,6 +121,13 @@ pub fn run(a: Args) -> Result<()> {
         let c = serde_json::to_string(&m.custom)?;
         let short: String = c.chars().take(200).collect();
         println!("  custom        {short}{}", if c.chars().count() > 200 { "…" } else { "" });
+    }
+    let items = odix.user_items()?;
+    if !items.is_empty() {
+        let size: u64 = items.iter().map(|i| i.size).sum();
+        let names: Vec<&str> = items.iter().take(5).map(|i| i.name.as_str()).collect();
+        let more = if items.len() > 5 { ", …" } else { "" };
+        println!("  user data     {} items, {} ({}{more})", items.len(), mb(size), names.join(", "));
     }
     let tm = odix.templates()?;
     let how = if tm.is_empty() { "" } else if odix_tools::templates::is_given(&odix) { "given: " } else { "found in the entries: " };

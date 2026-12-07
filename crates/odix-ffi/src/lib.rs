@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use jni::objects::{JClass, JIntArray, JLongArray, JString};
-use jni::sys::{jboolean, jint, jintArray, jlong, jstring, JNI_TRUE};
+use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 
 use odix_core::format::sec;
@@ -485,6 +485,33 @@ pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_merge(
         let res = paths(&jstr(env, &resources_add)?);
         let rep = merge_for_app(Path::new(&odix), &patches, &res, level, backup == JNI_TRUE, force == JNI_TRUE, strict == JNI_TRUE)?;
         out_str(env, &rep)
+    })
+}
+
+/// The items of the author's own data (USER) as a JSON array of `{"name", "size", "stored"}`.
+pub fn user_items_json(o: &Odix) -> anyhow::Result<String> {
+    let v: Vec<_> = o.user_items()?.iter().map(|i| serde_json::json!({"name": i.name, "size": i.size, "stored": i.stored_len})).collect();
+    Ok(serde_json::to_string(&v)?)
+}
+
+/// The author's own data (USER): its items as JSON, see [`user_items_json`].
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_userItemsJson(mut env: JNIEnv, _c: JClass, h: jlong) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let s = user_items_json(&dict(h)?.odix)?;
+        out_str(env, &s)
+    })
+}
+
+/// One item of the author's own data, or null when there is no item of that name.
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_userItem(mut env: JNIEnv, _c: JClass, h: jlong, name: JString) -> jbyteArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let n = jstr(env, &name)?;
+        match dict(h)?.odix.user_item(&n)? {
+            None => Ok(std::ptr::null_mut()),
+            Some(b) => Ok(env.byte_array_from_slice(&b)?.into_raw()),
+        }
     })
 }
 

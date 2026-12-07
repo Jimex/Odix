@@ -54,6 +54,14 @@ fn convert_info_verify() {
     let out = ok(&["verify", s(&o), "--against", s(&mdx)]);
     assert!(out.contains("variant keys checked") && out.trim_end().ends_with("OK"), "{out}");
     ok(&["verify", s(&o), "--quick"]);
+
+    // An x.user folder beside the MDX becomes the USER section.
+    let ud = dir.path().join("Test_Link.user");
+    std::fs::create_dir_all(&ud).unwrap();
+    std::fs::write(ud.join("note.txt"), "mine").unwrap();
+    let out = ok(&["convert", s(&mdx), "--level", "3", "--no-resources", "--force"]);
+    assert!(out.contains("User data from") && out.contains("user data           1 items"), "{out}");
+    assert_eq!(odix(&["user", "get", s(&o), "note.txt"]).stdout, b"mine");
 }
 
 /// `odix-cli convert`: keys lose only the characters given with --strip-chars; the MDX's
@@ -477,6 +485,82 @@ fn custom_meta_is_kept() {
     let bad = d.join("bad.txt");
     std::fs::write(&bad, "x\ny\n</>\n").unwrap();
     assert!(fails(&["build", s(&bad)]).contains("bad.meta.json"));
+}
+
+#[test]
+fn user_data() {
+    let dir = tempdir::Dir::new("cli-user");
+    let d = dir.path();
+    let txt = d.join("words.txt");
+    std::fs::write(&txt, "alpha\nThe first letter.\n</>\nbeta\nThe second letter.\n</>\n").unwrap();
+    let ud = d.join("mine");
+    std::fs::create_dir_all(ud.join("idx/deep")).unwrap();
+    let big = "row,value\n".repeat(20_000).into_bytes();
+    let mut x = 0x9e3779b97f4a7c15u64;
+    let noise: Vec<u8> = (0..4096).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+    std::fs::write(ud.join("big.csv"), &big).unwrap();
+    std::fs::write(ud.join("idx/deep/noise.bin"), &noise).unwrap();
+    std::fs::write(ud.join("empty"), b"").unwrap();
+
+    let out = ok(&["build", s(&txt), "--user-data", s(&ud)]);
+    assert!(out.contains("user data           3 items"), "{out}");
+    let o = d.join("words.odix");
+    assert!(ok(&["info", s(&o)]).contains("user data     3 items"));
+    let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(&o), "--json"])).unwrap();
+    assert_eq!(v["format"], "ODIX 1.0");
+    assert!(v["sections"].as_array().unwrap().iter().any(|x| x["name"] == "USER"));
+    let l: serde_json::Value = serde_json::from_str(&ok(&["user", "list", s(&o), "--json"])).unwrap();
+    let names: Vec<&str> = l.as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["big.csv", "empty", "idx/deep/noise.bin"]);
+    assert_eq!(l[0]["compressed"], true);
+    assert_eq!(l[2]["compressed"], false);
+    assert!(l[0]["stored"].as_u64().unwrap() < 10_000);
+    let got = d.join("got.csv");
+    ok(&["user", "get", s(&o), "big.csv", "-o", s(&got)]);
+    assert_eq!(std::fs::read(&got).unwrap(), big);
+    let o2 = odix(&["user", "get", s(&o), "idx/deep/noise.bin"]);
+    assert!(o2.status.success());
+    assert_eq!(o2.stdout, noise);
+    assert!(fails(&["user", "get", s(&o), "nope"]).contains("no user data item"));
+    assert!(ok(&["verify", s(&o)]).contains("3 user data items OK"));
+    // The entries are as without it.
+    assert!(ok(&["lookup", s(&o), "beta"]).contains("The second letter."));
+
+    // Export writes the items to words-back.user, which build finds again.
+    let back = d.join("back.txt");
+    ok(&["export", s(&o), "-o", s(&back)]);
+    assert_eq!(std::fs::read(d.join("back.user/big.csv")).unwrap(), big);
+    assert_eq!(std::fs::read(d.join("back.user/idx/deep/noise.bin")).unwrap(), noise);
+    let again = d.join("again.odix");
+    let out = ok(&["build", s(&back), "-o", s(&again)]);
+    assert!(out.contains("User data from"), "{out}");
+    let section = |p: &Path| -> Vec<u8> {
+        let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(p), "--json"])).unwrap();
+        let sec = v["sections"].as_array().unwrap().iter().find(|x| x["name"] == "USER").unwrap().clone();
+        let (off, len) = (sec["offset"].as_u64().unwrap() as usize, sec["length"].as_u64().unwrap() as usize);
+        std::fs::read(p).unwrap()[off..off + len].to_vec()
+    };
+    let first = section(&o);
+    assert_eq!(section(&again), first);
+
+    // --like and a merge keep the section as it is.
+    let like = d.join("like.odix");
+    let plain = d.join("plain.txt");
+    std::fs::write(&plain, "gamma\nThe third letter.\n</>\n").unwrap();
+    ok(&["build", s(&plain), "-o", s(&like), "--like", s(&o)]);
+    assert_eq!(section(&like), first);
+    let patch = d.join("patch.txt");
+    std::fs::write(&patch, "gamma\nThe third letter.\n</>\n").unwrap();
+    ok(&["merge", s(&o), s(&patch), "--no-backup"]);
+    assert_eq!(section(&o), first);
+    assert!(ok(&["lookup", s(&o), "gamma"]).contains("third"));
+
+    // Without it there is no USER section; a missing folder is an error.
+    let none = d.join("none.txt");
+    std::fs::write(&none, "delta\nThe fourth letter.\n</>\n").unwrap();
+    ok(&["build", s(&none)]);
+    assert!(ok(&["user", "list", s(&d.join("none.odix"))]).contains("no user data"));
+    assert!(fails(&["build", s(&none), "-o", s(&d.join("x.odix")), "--user-data", s(&d.join("missing"))]).contains("not found"));
 }
 
 #[test]

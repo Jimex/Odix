@@ -56,6 +56,8 @@ pub struct Options {
     pub source_note: Option<serde_json::Value>,
     /// META `custom`: the author's own properties, written as they are.
     pub custom: serde_json::Map<String, serde_json::Value>,
+    /// The USER section to write (the author's own data), as `odix_core::user::encode` makes it.
+    pub user_data: Option<Vec<u8>>,
 }
 
 impl Default for Options {
@@ -80,6 +82,7 @@ impl Default for Options {
             modified: None,
             source_note: None,
             custom: serde_json::Map::new(),
+            user_data: None,
         }
     }
 }
@@ -120,6 +123,8 @@ pub struct Report {
     pub page_head: String,
     /// The templates were given (`Options::given_templates`), not found in the entries.
     pub templates_given: Option<Templates>,
+    /// The USER items written: how many, and their total size.
+    pub user_data: Option<(usize, u64)>,
     pub entry_header_len: usize,
     /// Entries whose leading head tags moved to the page head.
     pub head_moved: usize,
@@ -827,11 +832,15 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
             templates: templates.clone(),
             uuid: *uuid.as_bytes(),
             resources: with_res,
+            user_data: opts.user_data.clone(),
         },
         &opts.settings,
         &odix_path,
     )
     .context("building the ODIX file")?;
+    if let Some(u) = &opts.user_data {
+        rep.user_data = Some(crate::user_data::summary(u)?);
+    }
     for (name, secs) in &build.timings {
         rep.timings.push((format!("build: {name}"), *secs));
     }

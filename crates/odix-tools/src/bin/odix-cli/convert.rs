@@ -66,6 +66,11 @@ pub struct Flags {
     /// Overwrite the .odix file if it exists.
     #[arg(long)]
     pub force: bool,
+    /// The author's own data (the USER section): every file in this folder is stored as an
+    /// item named by its path in it. Default: the <source name>.user folder when it exists
+    /// (`build`: then the user data of --like). Readers ignore it; tools that rebuild the file keep it.
+    #[arg(long, value_name = "FOLDER")]
+    pub user_data: Option<PathBuf>,
 }
 
 pub fn casefold(s: &str) -> CaseFold {
@@ -111,7 +116,16 @@ pub fn run(a: Args) -> Result<()> {
     };
     let stem = a.mdx.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     a.flags.check_overwrite(&out.join(format!("{stem}.odix")))?;
-    let o = a.flags.options();
+    let mut o = a.flags.options();
+    let auto_user = a.mdx.with_extension("user");
+    o.user_data = if let Some(d) = &a.flags.user_data {
+        Some(odix_tools::user_data::encode_dir(d)?)
+    } else if auto_user.is_dir() {
+        println!("User data from {}", auto_user.display());
+        Some(odix_tools::user_data::encode_dir(&auto_user)?)
+    } else {
+        None
+    };
 
     let start = std::time::Instant::now();
     let r = convert::convert(&a.mdx, &out, &o)?;
@@ -141,6 +155,9 @@ pub fn print_report(title: &str, source: &Path, r: &Report, total: f64, a: &Flag
     println!("  keys in KEYS        {} ({} MULT lists, {} empty)", r.build.key_count, r.build.mult_lists, r.build.empty_keys);
     println!("  empty-key fallbacks {} (keys that ignoring the characters would empty, indexed whole)", r.build.empty_key_fallbacks);
     println!("  content             {:?}, {} compact styles", r.content, r.styles);
+    if let Some((n, size)) = r.user_data {
+        println!("  user data           {n} items, {}", mb(size));
+    }
     if let Some(t) = &r.templates_given {
         println!("  templates           given: {}", odix_tools::templates::describe(t));
     } else {

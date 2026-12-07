@@ -44,6 +44,9 @@ pub fn run(a: Args) -> Result<()> {
     if let Some((d, files)) = &r.templates_dir {
         println!("  {}  ({})", d.display(), if files.is_empty() { "empty".to_string() } else { files.join(", ") });
     }
+    if let Some((d, n, size)) = &r.user_dir {
+        println!("  {}  ({n} user data items, {})", d.display(), mb(*size));
+    }
     if !r.unsafe_bodies.is_empty() {
         println!("  {} entries had a line holding only </>, written as &lt;/&gt;: {:?}", r.unsafe_bodies.len(), &r.unsafe_bodies[..r.unsafe_bodies.len().min(5)]);
     }

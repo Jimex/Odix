@@ -10,6 +10,7 @@ mod info;
 mod lookup;
 mod merge;
 mod res;
+mod user;
 mod verify;
 
 use anyhow::Result;
@@ -36,6 +37,8 @@ enum Command {
     Lookup(lookup::Args),
     /// Resource packages: pack MDD files, ZIPs or folders into a resource ZIP, list, extract or check them.
     Res(res::Args),
+    /// The dictionary author's own data (the USER section): list the items or write one out.
+    User(user::Args),
     /// Show an ODIX file's header, META, sections and resource packages.
     Info(info::Args),
     /// Check an ODIX file: checksums, every entry, every key and its resource packages.
@@ -52,6 +55,7 @@ fn main() -> Result<()> {
         Command::Merge(a) => merge::run(a),
         Command::Lookup(a) => lookup::run(a),
         Command::Res(a) => res::run(a),
+        Command::User(a) => user::run(a),
         Command::Info(a) => info::run(a),
         Command::Verify(a) => verify::run(a),
         Command::Bench(a) => bench::run(a),

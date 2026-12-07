@@ -131,13 +131,17 @@ pub struct ExportReport {
     pub stylesheet_path: Option<PathBuf>,
     /// For a dictionary built from given templates: the `<name>.templates` folder written, and its files.
     pub templates_dir: Option<(PathBuf, Vec<String>)>,
+    /// For a dictionary with user data (USER): the `<name>.user` folder written, its item
+    /// count and their total size.
+    pub user_dir: Option<(PathBuf, usize, u64)>,
     pub bytes: u64,
 }
 
 /// `<out>` (UTF-8, CRLF between lines) with every entry and every variant or redirect key
 /// as an `@@@LINK=` entry, `<out stem>.meta.json`, and for compact HTML `<out stem>.stylesheet.txt`.
 /// A dictionary built from given templates keeps them apart: its entries are written as stored
-/// and the templates go to `<out stem>.templates/`, where `odix-cli build` finds them.
+/// and the templates go to `<out stem>.templates/`, where `odix-cli build` finds them. The
+/// author's own data (USER) goes to `<out stem>.user/`, one file for each item.
 pub fn export_text(odix: &Odix, out: &Path, opts: &ExportOptions) -> Result<ExportReport> {
     let mut rep = ExportReport { text_path: out.to_path_buf(), ..Default::default() };
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -209,6 +213,11 @@ pub fn export_text(odix: &Odix, out: &Path, opts: &ExportOptions) -> Result<Expo
         let p = sidecar(out, "stylesheet.txt");
         std::fs::write(&p, stylesheet_text(&meta.compact_styles).replace('\n', "\r\n"))?;
         rep.stylesheet_path = Some(p);
+    }
+    if odix.user_section().is_some() {
+        let dir = sidecar(out, "user");
+        let (n, size) = crate::user_data::write_dir(odix, &dir)?;
+        rep.user_dir = Some((dir, n, size));
     }
     Ok(rep)
 }

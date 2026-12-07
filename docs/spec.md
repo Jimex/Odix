@@ -106,6 +106,7 @@ Rules for the whole file:
 | `FTSN` | No | One-byte quantized length per entry, for ranking |
 | `RANK` | No | `u16` popularity per entry, for ordering completions |
 | `TOCS` | No | Table-of-contents trees, with slug and entry-link indexes |
+| `USER` | No | The dictionary author's own data: named items the format gives no meaning. See [Author's data](#authors-data-user). |
 
 ## Headword index
 
@@ -521,6 +522,40 @@ Zstd inside ZIP (method 93) is not allowed in v1, because many ZIP libraries can
 - Parse the central directory once on first use and keep a hash map from path to local header offset. For a ZIP with 100,000 members this is a one-off cost, and it can be skipped entirely when an entry has no resources.
 - Serve stored members as slices of the memory-mapped ZIP.
 
+## Author's data (`USER`)
+
+`USER` holds data the dictionary's author wants to ship inside the file: anything from a few bytes to hundreds of megabytes, such as data for their own app, an index the format doesn't define or the sources of the dictionary. The format gives it no meaning. Readers may use it or ignore it, and it never changes how the file is read. Small properties belong in `META` `"custom"`; `USER` is for data too large to parse on every open.
+
+The section is not critical, so a reader that doesn't know it ignores it. Nothing in it is read when the file is opened: the directory is parsed the first time an item is asked for, and an item's bytes only when it is read. A file with a large `USER` section opens as fast as one without it.
+
+### Section layout
+
+Integers are little-endian.
+
+| Field | Size | Contents |
+| --- | --- | --- |
+| Item count | 4 | `u32` |
+| Directory length | 4 | `u32`, in bytes |
+| Directory | as given | One record per item, in byte order of the names (see below) |
+| Data area | the rest | The stored bytes of each item, in directory order |
+
+Each directory record is:
+
+| Field | Contents |
+| --- | --- |
+| Name length | varint |
+| Name | UTF-8 |
+| Method | `u8`: `0` stored, `1` one zstd frame |
+| Offset | varint, from the start of the data area |
+| Stored length | varint |
+| Size | varint, the item's own length (equal to the stored length when stored) |
+| Checksum | `u64`, XXH3-64 of the item's own bytes |
+
+- Names are relative paths with `/` between folders, so that a tool can write each item to a file: they are unique, not empty, at most 1024 bytes, and have no empty, `.` or `..` folder, no folder or file name ending in a space or a dot, no control character and none of `\ : * ? " < > |`.
+- Builders compress an item with zstd when that saves at least a tenth of its size, and store it otherwise. A stored item can be served as a slice of the mapped file. Compressed frames carry their own checksum.
+- Readers find an item by binary search over the names. They check an item's XXH3-64 in a verify command, not on every read.
+- Tools that rebuild the file (a merge, an export to source text and a build from it) keep the section. A merge copies its bytes unchanged.
+
 ## Integrity, versioning and extensibility
 
 Readers always check the header, check sections only on demand, and ignore optional sections they don't recognize. This keeps opening fast and lets the format grow without breaking old readers.
@@ -552,7 +587,7 @@ Builds must be reproducible: the same input and settings produce the same bytes,
 
 `META` dates its file in ISO 8601 UTC. `"created"` is when the dictionary was first built and `"modified"` (optional, absent until the first change) is when its entries were last changed by a merge. A merge rebuilds the file from the old one with the changes applied, but it keeps the UUID, `"created"` and `"source"`, so the resource packages still pair and the file still says where it came from. Each merge is noted in `"source"` as an item of `"merges"` (the last 50 are kept): when it happened, the tool, the patch file names and the counts of replaced, added and deleted entries, notes and redirects. Readers may show `"modified"`, but they must not depend on it.
 
-`"custom"` (optional) is a JSON object for the dictionary author's own properties, such as an edition, a publisher's id or settings for their own app. The format gives its keys no meaning: readers may use them or ignore them, and they never change how the file is read. Tools that rebuild the file (a merge, an export to source text and a build from it) keep the object as it is. New fields of the format are always added at the top level of `META`, never inside `"custom"`, so the author's keys can't clash with them. Every reader parses `META` when it opens the file, so keep `"custom"` small: a few kilobytes, not data the dictionary could hold as entries or resources.
+`"custom"` (optional) is a JSON object for the dictionary author's own properties, such as an edition, a publisher's id or settings for their own app. The format gives its keys no meaning: readers may use them or ignore them, and they never change how the file is read. Tools that rebuild the file (a merge, an export to source text and a build from it) keep the object as it is. New fields of the format are always added at the top level of `META`, never inside `"custom"`, so the author's keys can't clash with them. Every reader parses `META` when it opens the file, so keep `"custom"` small: a few kilobytes. Larger data belongs in the [`USER` section](#authors-data-user).
 
 ## Performance model and targets
 
