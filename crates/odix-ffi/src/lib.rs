@@ -20,11 +20,38 @@ use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 
 use odix_core::format::sec;
-use odix_core::{CaseFold, Odix};
+use odix_core::resource::{self, CaseMatch};
+use odix_core::{render, CaseFold, HostPage, Odix, Part};
 
 pub struct Dict {
     pub odix: Odix,
     pub path: PathBuf,
+}
+
+fn host_page(json: Option<&str>) -> anyhow::Result<HostPage> {
+    match json {
+        None => Ok(HostPage::default()),
+        Some(j) => HostPage::from_json(j).map_err(|e| anyhow::anyhow!("host page: {e}")),
+    }
+}
+
+/// `odix:entries` for these ids: a `<script>` for the page that waits for the document, or
+/// JavaScript that dispatches it at once.
+pub fn entries_event(ids: &[u32], script: bool) -> String {
+    if script {
+        render::entries_event_script(ids)
+    } else {
+        render::entries_event_js(ids)
+    }
+}
+
+/// [`resource::find_ignoring_case`] over names separated by [`ROW`]; several matches are an error.
+pub fn find_resource_ignoring_case<'a>(path: &str, names: &'a str) -> anyhow::Result<Option<&'a str>> {
+    match resource::find_ignoring_case(path, names.split(ROW).filter(|n| !n.is_empty())) {
+        CaseMatch::None => Ok(None),
+        CaseMatch::One(n) => Ok(Some(n)),
+        CaseMatch::Ambiguous(v) => anyhow::bail!("resource {path:?} is ambiguous without regard to case: {}", v.join(", ")),
+    }
 }
 
 pub const FIELD: char = '\u{1f}';
@@ -76,6 +103,28 @@ impl Dict {
         }
         out.push_str(&self.odix.entries_fragment(ids)?);
         Ok(out)
+    }
+
+    /// A whole page with the application's additions, `host` (a [`HostPage`] as JSON). With
+    /// `entries_html`, a finished entries fragment, the entries are not read: it goes in as it is,
+    /// and `ids` are only what `odix:entries` reports.
+    pub fn page(&self, ids: &[u32], entries_html: Option<&str>, host: Option<&str>) -> anyhow::Result<String> {
+        let host = host_page(host)?;
+        Ok(match entries_html {
+            Some(f) => self.odix.page_content(&[])?.assemble_around(f, Some(ids), &host),
+            None => self.odix.page_content(ids)?.assemble(&host),
+        })
+    }
+
+    /// The entries in their headers and footers with links mapped, without the page head.
+    pub fn entries_fragment(&self, ids: &[u32], host: Option<&str>) -> anyhow::Result<String> {
+        Ok(self.odix.page_content(ids)?.entries_fragment(&host_page(host)?))
+    }
+
+    /// One of the dictionary's page parts, by its name in TMPL.
+    pub fn page_part(&self, part: &str, host: Option<&str>) -> anyhow::Result<String> {
+        let p = Part::from_name(part).ok_or_else(|| anyhow::anyhow!("no page part {part:?}: page_head, body_header or body_footer"))?;
+        Ok(self.odix.page_content(&[])?.part(p, &host_page(host)?))
     }
 
     /// Entry ids in `from..from + count` whose headword or content matches
@@ -303,6 +352,20 @@ fn jstr(env: &mut JNIEnv, s: &JString) -> anyhow::Result<String> {
     Ok(env.get_string(s)?.into())
 }
 
+/// A string that may be null.
+fn jstr_opt(env: &mut JNIEnv, s: &JString) -> anyhow::Result<Option<String>> {
+    if s.is_null() {
+        return Ok(None);
+    }
+    jstr(env, s).map(Some)
+}
+
+fn ids_arg(env: &mut JNIEnv, ids: &JIntArray) -> anyhow::Result<Vec<u32>> {
+    let mut v = vec![0i32; env.get_array_length(ids)? as usize];
+    env.get_int_array_region(ids, 0, &mut v)?;
+    Ok(v.into_iter().map(|x| x as u32).collect())
+}
+
 fn out_str(env: &mut JNIEnv, s: &str) -> anyhow::Result<jstring> {
     Ok(env.new_string(s)?.into_raw())
 }
@@ -415,12 +478,70 @@ pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_headword(mut en
 #[no_mangle]
 pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_entriesHtml(mut env: JNIEnv, _c: JClass, h: jlong, ids: JIntArray) -> jstring {
     guard(&mut env, std::ptr::null_mut(), |env| {
-        let n = env.get_array_length(&ids)? as usize;
-        let mut v = vec![0i32; n];
-        env.get_int_array_region(&ids, 0, &mut v)?;
-        let ids: Vec<u32> = v.into_iter().map(|x| x as u32).collect();
+        let ids = ids_arg(env, &ids)?;
         let s = dict(h)?.entries_html(&ids)?;
         out_str(env, &s)
+    })
+}
+
+// Pages with the application's additions (docs/page-assembly.md). In Kotlin:
+//   external fun page(handle: Long, ids: IntArray, entriesHtml: String?, hostJson: String?): String
+//   external fun entriesFragment(handle: Long, ids: IntArray, hostJson: String?): String
+//   external fun pagePart(handle: Long, part: String, hostJson: String?): String
+//   external fun entriesEvent(ids: IntArray, script: Boolean): String
+//   external fun resourcePath(link: String): String?
+//   external fun findResourceIgnoringCase(path: String, names: String): String?
+
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_page(mut env: JNIEnv, _c: JClass, h: jlong, ids: JIntArray, entries_html: JString, host_json: JString) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let (ids, entries, host) = (ids_arg(env, &ids)?, jstr_opt(env, &entries_html)?, jstr_opt(env, &host_json)?);
+        let s = dict(h)?.page(&ids, entries.as_deref(), host.as_deref())?;
+        out_str(env, &s)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_entriesFragment(mut env: JNIEnv, _c: JClass, h: jlong, ids: JIntArray, host_json: JString) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let (ids, host) = (ids_arg(env, &ids)?, jstr_opt(env, &host_json)?);
+        let s = dict(h)?.entries_fragment(&ids, host.as_deref())?;
+        out_str(env, &s)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_pagePart(mut env: JNIEnv, _c: JClass, h: jlong, part: JString, host_json: JString) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let (part, host) = (jstr(env, &part)?, jstr_opt(env, &host_json)?);
+        let s = dict(h)?.page_part(&part, host.as_deref())?;
+        out_str(env, &s)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_entriesEvent(mut env: JNIEnv, _c: JClass, ids: JIntArray, script: jboolean) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let ids = ids_arg(env, &ids)?;
+        out_str(env, &entries_event(&ids, script == JNI_TRUE))
+    })
+}
+
+/// Null when the link is not to a resource.
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_resourcePath(mut env: JNIEnv, _c: JClass, link: JString) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let link = jstr(env, &link)?;
+        resource::resource_path(&link).map_or(Ok(std::ptr::null_mut()), |p| out_str(env, &p))
+    })
+}
+
+/// Null when no name matches; throws when several do.
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_findResourceIgnoringCase(mut env: JNIEnv, _c: JClass, path: JString, names: JString) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let (path, names) = (jstr(env, &path)?, jstr(env, &names)?);
+        find_resource_ignoring_case(&path, &names)?.map_or(Ok(std::ptr::null_mut()), |n| out_str(env, n))
     })
 }
 

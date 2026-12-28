@@ -56,6 +56,32 @@ char *odix_headwords(const OdixDict *d, uint32_t from, uint32_t count);
 char *odix_entries_html(const OdixDict *d, const uint32_t *ids, size_t len);
 /* One entry's body as HTML, without the page head, header or footer. */
 char *odix_entry_html(const OdixDict *d, uint32_t id);
+
+/* Pages with the application's own HTML, CSS and scripts; docs/page-assembly.md has the slots and
+   their order. host_json holds the additions as JSON: {"html_attrs", "body_attrs", "links",
+   "extensions"}, all optional; NULL adds nothing. An unknown field in it is an error. */
+/* A whole page, which dispatches odix:entries once it has loaded. entries_html is NULL for the
+   file's own entries. Otherwise it is a finished entries fragment, that is, the result of
+   odix_entries_fragment with the same host_json, edited or not: it goes in as it is (no links
+   mapped, no templates, no entry_start or entry_end) and ids are only what odix:entries reports. */
+char *odix_page(const OdixDict *d, const uint32_t *ids, size_t len, const char *entries_html, const char *host_json);
+/* The entries for a page of the application's own: each in its entry header and footer, with links
+   mapped and the host's entry_start and entry_end around it. No page head. */
+char *odix_entries_fragment(const OdixDict *d, const uint32_t *ids, size_t len, const char *host_json);
+/* The dictionary's "page_head", "body_header" or "body_footer", filled in and with links mapped;
+   "" when it has none. */
+char *odix_page_part(const OdixDict *d, const char *part, const char *host_json);
+/* The odix:entries event for a page of the application's own. script: a <script> element that
+   dispatches it once the document has loaded; else JavaScript that dispatches it when it is run. */
+char *odix_entries_event(const uint32_t *ids, size_t len, int32_t script);
+/* The path in the resource ZIP that a link names (res://, sound:// or relative), decoded; NULL when
+   it is not to a resource. Paths are case-sensitive: look for exactly this name. */
+char *odix_resource_path(const char *link);
+/* For applications that choose to accept links whose case doesn't match, after an exact lookup has
+   failed: names are the ZIP's member names separated by U+001E. 0 with the name in found (free it),
+   1 when none matches, -1 on failure, also when several names differ only in case. */
+int32_t odix_find_resource_ignoring_case(const char *path, const char *names, char **found);
+
 /* Reads the sections a lookup touches into the OS cache on a background thread. */
 void odix_prefetch(const OdixDict *d);
 /* text folded by the dictionary's key normalization, as its keys are. */

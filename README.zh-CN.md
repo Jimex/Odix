@@ -56,6 +56,8 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 
 **Windows。**`bench/build-windows-ffi.sh` 以静态 C 运行时为 x86_64 构建 `odix_ffi.dll`，并复制到 Windows 应用的 `DictTangoWinUI/Native` 文件夹（或传入的文件夹）。应用通过 P/Invoke 调用 `crates/odix-ffi/include/odix.h` 中的 C API；`cargo test -p odix-ffi` 会用 Android 示例的演示词典测试这套 API。
 
+**页面。**应用可以把词条放进自己的页面，也可以让核心生成整个页面，并在固定位置加入自己的 HTML、CSS 和脚本：见[面向应用的页面组装](docs/page-assembly.md)（英文）。
+
 **Android 示例。**[`examples/android`](examples/android) 是一个小应用，通过 `libodix_ffi.so` 在 ODIX 文件中查词：前缀搜索和全文搜索、在 WebView 中显示词条及其资源，并附带一部演示词典。它的 `build-ffi.sh` 可在 Linux、macOS 或 Windows 上构建该库；详见其 README。
 
 **命令行示例。**[`examples/cli`](examples/cli) 中的脚本（`build.sh` 和 `build.bat`）用 `odix-cli` 构建小型词典：基本用法见 [`Basic`](examples/cli/Basic)，页面和词条模板见 [`WithTemplates`](examples/cli/WithTemplates)。

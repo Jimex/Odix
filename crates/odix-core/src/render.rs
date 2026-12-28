@@ -212,13 +212,16 @@ pub fn fill(t: &str, entry: Option<(&str, u32)>, title: &str, out: &mut String) 
     out.push_str(rest);
 }
 
-/// The script a full-page reader adds so `odix:entries` fires once after load.
-pub fn entries_event_script(ids: &[u32]) -> String {
+/// JavaScript that dispatches `odix:entries` when it runs, for an application that knows when
+/// the entries are in place.
+pub fn entries_event_js(ids: &[u32]) -> String {
     let list: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
-    format!(
-        "<script>document.addEventListener(\"DOMContentLoaded\",function(){{document.dispatchEvent(new CustomEvent(\"odix:entries\",{{detail:{{ids:[{}]}}}}));}});</script>",
-        list.join(",")
-    )
+    format!("document.dispatchEvent(new CustomEvent(\"odix:entries\",{{detail:{{ids:[{}]}}}}));", list.join(","))
+}
+
+/// The `<script>` a full-page reader adds so `odix:entries` fires once after load.
+pub fn entries_event_script(ids: &[u32]) -> String {
+    format!("<script>document.addEventListener(\"DOMContentLoaded\",function(){{{}}});</script>", entries_event_js(ids))
 }
 
 #[cfg(test)]

@@ -72,6 +72,14 @@ fn arg<'a>(s: *const c_char, name: &str) -> anyhow::Result<&'a str> {
     unsafe { CStr::from_ptr(s) }.to_str().map_err(|_| anyhow::anyhow!("{name} is not UTF-8"))
 }
 
+/// An argument that may be NULL.
+fn opt_arg<'a>(s: *const c_char, name: &str) -> anyhow::Result<Option<&'a str>> {
+    if s.is_null() {
+        return Ok(None);
+    }
+    arg(s, name).map(Some)
+}
+
 fn out(s: String) -> *mut c_char {
     let s = if s.contains('\0') { s.replace('\0', " ") } else { s };
     CString::new(s).unwrap_or_default().into_raw()
@@ -232,6 +240,58 @@ pub extern "C" fn odix_entries_html(d: *const Dict, ids: *const u32, len: usize)
 #[no_mangle]
 pub extern "C" fn odix_entry_html(d: *const Dict, id: u32) -> *mut c_char {
     guard(std::ptr::null_mut(), || Ok(out(dict(d)?.odix.entry_html(id)?)))
+}
+
+/// A whole page with the application's additions (`host_json`, a [`odix_core::HostPage`]; NULL for
+/// none). `entries_html` is NULL for the file's own entries, or a finished entries fragment, which
+/// goes in as it is.
+#[no_mangle]
+pub extern "C" fn odix_page(d: *const Dict, ids: *const u32, len: usize, entries_html: *const c_char, host_json: *const c_char) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(dict(d)?.page(ids_arg(ids, len)?, opt_arg(entries_html, "entries_html")?, opt_arg(host_json, "host_json")?)?)))
+}
+
+/// The entries, each in its header and footer, with links mapped and the host's `entry_start` and
+/// `entry_end` around it; without the page head.
+#[no_mangle]
+pub extern "C" fn odix_entries_fragment(d: *const Dict, ids: *const u32, len: usize, host_json: *const c_char) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(dict(d)?.entries_fragment(ids_arg(ids, len)?, opt_arg(host_json, "host_json")?)?)))
+}
+
+/// The dictionary's `page_head`, `body_header` or `body_footer`, filled in and with links mapped.
+#[no_mangle]
+pub extern "C" fn odix_page_part(d: *const Dict, part: *const c_char, host_json: *const c_char) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(dict(d)?.page_part(arg(part, "part")?, opt_arg(host_json, "host_json")?)?)))
+}
+
+/// The standard `odix:entries` event: a `<script>` that dispatches it once the document has
+/// loaded, or JavaScript that dispatches it when run.
+#[no_mangle]
+pub extern "C" fn odix_entries_event(ids: *const u32, len: usize, script: i32) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(crate::entries_event(ids_arg(ids, len)?, script != 0))))
+}
+
+/// The path in the resource ZIP that a link names; NULL when it is not to a resource.
+#[no_mangle]
+pub extern "C" fn odix_resource_path(link: *const c_char) -> *mut c_char {
+    guard(std::ptr::null_mut(), || {
+        let link = arg(link, "link")?;
+        Ok(out(odix_core::resource::resource_path(link).ok_or_else(|| anyhow::anyhow!("not a resource link: {link:?}"))?))
+    })
+}
+
+/// Looks for a path without regard to case among names separated by U+001E: 0 with the name in
+/// `found`, 1 when there is none, -1 on failure, also when several names match.
+#[no_mangle]
+pub extern "C" fn odix_find_resource_ignoring_case(path: *const c_char, names: *const c_char, found: *mut *mut c_char) -> i32 {
+    guard(-1, || {
+        if found.is_null() {
+            anyhow::bail!("found is null");
+        }
+        let name = crate::find_resource_ignoring_case(arg(path, "path")?, arg(names, "names")?)?;
+        // SAFETY: checked above.
+        unsafe { *found = name.map_or(std::ptr::null_mut(), |n| out(n.to_owned())) };
+        Ok(if name.is_some() { 0 } else { 1 })
+    })
 }
 
 /// Queues a background read of the sections a lookup touches, so the first keystroke does not wait for storage.

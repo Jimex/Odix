@@ -58,16 +58,12 @@ pub fn rewrite(html: &str) -> Cow<'_, str> {
     })
 }
 
-/// Sound files, which MDict links as `sound://`.
-const SOUND: &[&str] = &["mp3", "wav", "ogg", "oga", "opus", "spx", "m4a", "aac", "flac", "amr"];
-
 /// The other way, for MDict source text: `res://a/b.png` becomes `a/b.png`, and a sound
 /// file `sound://a/b.mp3`. Other links are left alone.
 pub fn unrewrite_url(u: &str) -> Option<String> {
     let t = u.trim();
     let rest = t.get(..6).filter(|p| p.eq_ignore_ascii_case("res://")).map(|_| &t[6..])?;
-    let ext = rest.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    Some(if SOUND.contains(&ext.as_str()) { format!("sound://{rest}") } else { rest.to_owned() })
+    Some(if odix_core::resource::is_sound(rest) { format!("sound://{rest}") } else { rest.to_owned() })
 }
 
 /// [`rewrite`] undone for MDict source text (see [`unrewrite_url`]).

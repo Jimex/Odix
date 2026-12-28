@@ -367,6 +367,8 @@ Readers may display entries in either of two ways. Entry scripts run in both, so
 
 The Rust core supports both. One call returns a complete page; another returns the shell page; a third returns a lookup's entries wrapped in the entry header and footer, as one HTML string.
 
+An application may add its own HTML, CSS and scripts around the dictionary's parts, or put the parts in a page of its own, as long as the parts keep their order. Its default CSS goes before the page head, so that the dictionary's rules win. See [Page assembly for applications](page-assembly.md) for how the Rust core does this.
+
 Rules for shell-page readers:
 
 - Insert entries with `Range.createContextualFragment`, not `innerHTML`. Browsers skip scripts inserted through `innerHTML`; scripts in a contextual fragment run when it is inserted.
@@ -507,6 +509,7 @@ Images, audio, fonts and other media go in one or more standard ZIP files next t
 
 - Entries refer to resources as `res://<path>`, for example `<img src="res://img/apple.webp">` or `<a href="res://audio/apple_uk.opus">`.
 - The reader resolves the scheme itself, typically by serving it to its web view through a custom URL handler.
+- The reader drops the link's query and fragment, decodes `%XX` and looks for exactly the resulting path. As an option for older dictionaries it may ignore case when there is no exact match; when several names then match, it reports that and chooses none.
 
 ### Compression of members
 

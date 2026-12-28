@@ -54,6 +54,8 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 
 **Windows.** `bench/build-windows-ffi.sh` builds `odix_ffi.dll` for x86_64 with the static C runtime and copies it to the Windows app's `DictTangoWinUI/Native` folder (or the folder you pass). The app calls the C API in `crates/odix-ffi/include/odix.h` through P/Invoke; `cargo test -p odix-ffi` runs that API against the Android sample's demo dictionary.
 
+**Pages.** An application can show entries in a page of its own or have the whole page made, with its own HTML, CSS and scripts in fixed places: see [Page assembly for applications](docs/page-assembly.md).
+
 **Android sample.** [`examples/android`](examples/android) is a small app that looks words up in ODIX files through `libodix_ffi.so`: prefix and full-text search, entries in a WebView with their resources, and a bundled demo dictionary. Its `build-ffi.sh` builds the library on Linux, macOS or Windows; see its README.
 
 **CLI examples.** [`examples/cli`](examples/cli) has scripts (`build.sh` and `build.bat`) that build small dictionaries with `odix-cli`: the basics in [`Basic`](examples/cli/Basic), and page and entry templates in [`WithTemplates`](examples/cli/WithTemplates).

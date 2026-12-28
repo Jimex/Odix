@@ -81,6 +81,15 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 
 `META.source` belongs to the tools (origin, merge history, given templates); author data goes in `custom` (small) or `USER` (large).
 
+### Pages
+
+[page.rs](crates/odix-core/src/page.rs) is the only place pages are put together: a dictionary's `PageContent` plus an application's `HostPage` (slots, link mapping), as pieces or as a whole page. [docs/page-assembly.md](docs/page-assembly.md) is the contract.
+
+- `PageContent` must not depend on the reader: editors fill it from unsaved entries.
+- Dictionary and host text stay apart: links are mapped and placeholders filled only in the dictionary's HTML (and in `entry_start`/`entry_end`), and a finished entries fragment is never processed again.
+- CSS order is application base, user, dictionary, application override. The first three are the order DictTango users rely on.
+- The output of `odix_entries_html` and `odix_entry_html` may not change by a byte: apps store hashes of it with the user's edits.
+
 ### Keys
 
 There is exactly **one** key index. Normalized key = NFKC → case fold (unless case-sensitive) → remove the listed `strip_chars` → trim and collapse spaces. The rules are stored in META and implemented only in [normalize.rs](crates/odix-core/src/normalize.rs); the CLI and both apps all use it, so never normalize keys anywhere else.
@@ -93,7 +102,7 @@ Settled decisions, not oversights: punctuation is removed only when the user lis
 
 ### FFI
 
-[odix-ffi](crates/odix-ffi/src/lib.rs) returns rows as one string, fields separated by U+001F and rows by U+001E, so a keystroke costs one native call. The C API ([capi.rs](crates/odix-ffi/src/capi.rs)) is declared by hand in [odix.h](crates/odix-ffi/include/odix.h); keep the two in step. JNI function names are tied to the Kotlin class `cn.jimex.dict.engine.odix.OdixNative`, so the sample app's copy must stay in that package. `cargo test -p odix-ffi` reads the sample's committed `demo.odix`.
+[odix-ffi](crates/odix-ffi/src/lib.rs) returns rows as one string, fields separated by U+001F and rows by U+001E, so a keystroke costs one native call. The C API ([capi.rs](crates/odix-ffi/src/capi.rs)) is declared by hand in [odix.h](crates/odix-ffi/include/odix.h); keep the two in step. JNI function names are tied to the Kotlin class `cn.jimex.dict.engine.odix.OdixNative`, so the sample app's copy must stay in that package. `cargo test -p odix-ffi` reads the sample's committed `demo.odix` and pins the output of the older page calls on it.
 
 ## Repository rules
 

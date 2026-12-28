@@ -1,6 +1,7 @@
 //! The ODIX reader. Opening reads the header and section table and maps the
 //! file; nothing is decompressed until an entry is shown.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,6 +12,7 @@ use memmap2::Mmap;
 use crate::error::{corrupt, Error, Result};
 use crate::format::{self, sec, Header, Meta, SectionEntry, SectionType};
 use crate::lev;
+use crate::page::{HostPage, PageContent, PageEntry};
 use crate::render::{self, Styles, Templates};
 use crate::user::{self, UserItem};
 use crate::varint;
@@ -685,7 +687,7 @@ impl Odix {
 
     /// One USER item's bytes, or `None` when there is no item of that name. A stored item is
     /// borrowed from the mapped file; a compressed one is decompressed.
-    pub fn user_item(&self, name: &str) -> Result<Option<std::borrow::Cow<'_, [u8]>>> {
+    pub fn user_item(&self, name: &str) -> Result<Option<Cow<'_, [u8]>>> {
         let items = self.user_items()?;
         let Ok(i) = items.binary_search_by(|x| x.name.as_bytes().cmp(name.as_bytes())) else {
             return Ok(None);
@@ -731,53 +733,31 @@ impl Odix {
         Ok(self.templates.get_or_init(|| t))
     }
 
+    /// What a page of these entries shows, for [`PageContent`]'s calls; no ids give the title and
+    /// templates alone.
+    pub fn page_content(&self, ids: &[u32]) -> Result<PageContent<'_>> {
+        let entries = ids
+            .iter()
+            .map(|&id| Ok(PageEntry { id, headword: self.headword(id)?.into(), html: self.entry_html(id)?.into() }))
+            .collect::<Result<_>>()?;
+        Ok(PageContent { title: self.meta.title.as_str().into(), templates: Cow::Borrowed(self.templates()?), entries })
+    }
+
     /// A lookup's entries, each wrapped in the entry header and footer, as
     /// one HTML string (for shell-page readers).
     pub fn entries_fragment(&self, ids: &[u32]) -> Result<String> {
-        let t = self.templates()?;
-        let title = &self.meta.title;
-        let mut out = String::new();
-        for (n, &id) in ids.iter().enumerate() {
-            if n > 0 {
-                out.push('\n');
-            }
-            let hw = self.headword(id)?;
-            render::fill(&t.entry_header, Some((&hw, id)), title, &mut out);
-            out.push_str(&self.entry_html(id)?);
-            render::fill(&t.entry_footer, Some((&hw, id)), title, &mut out);
-        }
-        Ok(out)
-    }
-
-    fn page_with(&self, body: &str, ids: Option<&[u32]>) -> Result<String> {
-        let t = self.templates()?;
-        let title = &self.meta.title;
-        let mut out = String::with_capacity(body.len() + t.page_head.len() + 256);
-        out.push_str("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">");
-        render::fill(&t.page_head, None, title, &mut out);
-        out.push_str("</head><body>\n");
-        render::fill(&t.body_header, None, title, &mut out);
-        out.push('\n');
-        out.push_str(body);
-        out.push('\n');
-        render::fill(&t.body_footer, None, title, &mut out);
-        if let Some(ids) = ids {
-            out.push_str(&render::entries_event_script(ids));
-        }
-        out.push_str("\n</body></html>");
-        Ok(out)
+        Ok(self.page_content(ids)?.entries_fragment(&HostPage::default()))
     }
 
     /// A complete page for one lookup (the full-page display model). It
     /// dispatches `odix:entries` once the document has loaded.
     pub fn page(&self, ids: &[u32]) -> Result<String> {
-        let body = self.entries_fragment(ids)?;
-        self.page_with(&body, Some(ids))
+        Ok(self.page_content(ids)?.assemble(&HostPage::default()))
     }
 
     /// The shell page: page head, body header and footer, with an empty
     /// container `<div id="odix-entries">` for inserted entries.
     pub fn shell_page(&self) -> Result<String> {
-        self.page_with("<div id=\"odix-entries\"></div>", None)
+        Ok(self.page_content(&[])?.assemble_around("<div id=\"odix-entries\"></div>", None, &HostPage::default()))
     }
 }
