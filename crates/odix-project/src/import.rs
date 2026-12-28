@@ -1,0 +1,205 @@
+//! Making a project from an MDX file or MDict source text.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use odix_core::{CaseFold, ContentType};
+use odix_tools::convert::{prepare, source_casefold, source_note, Link, MdxSource, Options, Report, Source};
+use odix_tools::export::{sidecar, SourceMeta};
+use odix_tools::job::{self, Job, Meter, Phase};
+use odix_tools::resources::{self, ResReport};
+use odix_tools::source_text::TextSource;
+use odix_tools::{templates, user_data};
+use sha2::{Digest, Sha256};
+
+use crate::db::{Database, ImportFile, NewEntry};
+use crate::error::{At, Error, Result};
+use crate::manifest::{as_file_name, Manifest, Resource, ResourceKind};
+use crate::project::{in_new_folder, lock, Project};
+use crate::text::BodyRules;
+
+/// Texts read back and stored at a time.
+const BATCH_BYTES: usize = 8 << 20;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImportOptions {
+    /// Expand compact HTML instead of keeping its markers and style table.
+    pub expand_compact: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct ImportReport {
+    pub entries: usize,
+    pub redirects: usize,
+    /// The template files written.
+    pub templates: Vec<String>,
+    /// What was packed into `packages/`; `None` when the source has no media.
+    pub media: Option<ResReport>,
+    pub user_items: usize,
+    /// Settings, templates and user data found beside a source text.
+    pub found: Vec<PathBuf>,
+    /// Things worth telling the author that didn't stop the import.
+    pub warnings: Vec<String>,
+}
+
+/// Imports one MDX file, or one or more source texts read in order, into a new project in
+/// `folder`, which must be empty or not exist yet. The project is returned open for writing. A
+/// failed or cancelled import leaves no project behind.
+///
+/// Media are taken from beside the first file as `convert` does. So is a `<name>.user` folder and,
+/// for source text, what `export` writes: `<name>.meta.json` and `<name>.templates`.
+pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn Job) -> Result<(Project, ImportReport)> {
+    let is_mdx = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mdx"));
+    let first = match files {
+        [] => return Err(Error::Invalid("there is nothing to import".into())),
+        [f] => f,
+        [f, ..] if !files.iter().any(is_mdx) => f,
+        _ => return Err(Error::Invalid("an MDX file is imported alone".into())),
+    };
+    let mdx = is_mdx(first);
+    let mut rep = ImportReport::default();
+    let origins = files.iter().map(|f| hash_file(f, job)).collect::<Result<Vec<_>>>()?;
+    let stem = first.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+
+    let mut o = Options { expand_compact: opts.expand_compact, ..Default::default() };
+    let mut settings = None;
+    let src: Box<dyn Source> = if mdx {
+        Box::new(MdxSource::open(first)?)
+    } else {
+        let mut take = |ext, exists: fn(&Path) -> bool| Some(sidecar(first, ext)).filter(|p| exists(p)).inspect(|p| rep.found.push(p.clone()));
+        let meta = match take("meta.json", Path::is_file) {
+            Some(p) => SourceMeta::read(&p)?,
+            None => SourceMeta { title: stem.clone(), ..plain_settings() },
+        };
+        o.given_templates = take("templates", Path::is_dir).map(|d| templates::read_dir(&d)).transpose()?;
+        let src = TextSource::open(files, meta.to_header())?;
+        rep.warnings.extend(src.warnings.iter().cloned());
+        settings = Some(meta);
+        Box::new(src)
+    };
+    let user = Some(first.with_extension("user")).filter(|p| p.is_dir()).inspect(|p| rep.found.push(p.clone()));
+
+    let project = in_new_folder(folder, |folder| {
+        let lock = lock(folder)?;
+        let src = &*src;
+        let mut prepared = prepare(src, &o, &folder.join(".work").join("import.tmp"), &mut Report::default(), job)?;
+
+        let mut m = Manifest::new(&as_file_name(&stem), &stem);
+        let d = &mut m.dictionary;
+        let header = |k: &str| src.header().get(k).filter(|v| !v.trim().is_empty()).cloned();
+        d.title = header("Title").unwrap_or(stem);
+        d.description = src.header().get("Description").cloned().unwrap_or_default();
+        d.content = prepared.content;
+        d.compact_styles = std::mem::take(&mut prepared.styles);
+        d.casefold = source_casefold(src.header());
+        if let Some(s) = settings {
+            (d.languages, d.author, d.licence, d.custom) = (s.languages, s.author, s.licence, s.custom);
+            (d.casefold, d.strip_marks, d.strip_chars) = (s.casefold, s.strip_marks, s.strip_chars);
+            if let Some(r) = m.profiles.get_mut("release") {
+                r.fts = s.fts;
+            }
+        }
+        let body = BodyRules::new(m.dictionary.content);
+
+        let data = folder.join("data");
+        std::fs::create_dir_all(&data).at(&data)?;
+        let db = Database::create_filled(&data.join("project.db"), m.project_id, m.dictionary.key_rules(), body.clone(), |bulk| {
+            rep.redirects = prepared.links.iter().flatten().count();
+            let options = serde_json::json!({ "expand_compact": opts.expand_compact });
+            let id = bulk.import(if mdx { "mdx" } else { "text" }, &options, &source_note(src, rep.redirects), &origins)?;
+            let mut meter = Meter::new(job, Phase::Write, Some(src.len() as u64))?;
+            let mut last: HashMap<&str, i64> = HashMap::new();
+            let (mut batch, mut bytes) = (Vec::new(), 0);
+            for (i, link) in prepared.links.iter().enumerate() {
+                meter.add(1)?;
+                match link {
+                    Some(Link::Headword(target)) => bulk.redirect(src.key(i), target)?,
+                    // Only a source made in memory has these.
+                    Some(Link::Record(_)) => return Err(Error::Invalid(format!("{:?} is an alias, which can't be imported", src.key(i)))),
+                    None => {
+                        let mut text = Vec::new();
+                        prepared.read_body(i, &mut text)?;
+                        let text = String::from_utf8(text).map_err(|_| Error::Invalid(format!("the text of {:?} is not UTF-8", src.key(i))))?;
+                        if body.built_text(&text) != text {
+                            rep.warnings.push(format!("{:?}: the shared page markup ends inside a link, which will be written differently than `convert` does", src.key(i)));
+                        }
+                        let seq = last.entry(src.key(i)).and_modify(|n| *n += 1).or_insert(0);
+                        bytes += text.len();
+                        batch.push(NewEntry { headword: src.key(i), seq: *seq, record: i, text });
+                        rep.entries += 1;
+                    }
+                }
+                if bytes >= BATCH_BYTES || batch.len() >= 10_000 {
+                    bulk.entries(id, &batch)?;
+                    batch.clear();
+                    bytes = 0;
+                }
+            }
+            bulk.entries(id, &batch)?;
+            meter.finish();
+            Ok(())
+        })?;
+
+        if !prepared.templates.is_empty() {
+            rep.templates = templates::write_dir(&folder.join("templates"), &prepared.templates)?;
+        }
+        drop(prepared);
+        if let Some(u) = &user {
+            for (name, data) in user_data::read_dir(u)? {
+                job::check(job)?;
+                let p = folder.join("user").join(name);
+                let parent = p.parent().unwrap_or(folder);
+                std::fs::create_dir_all(parent).at(parent)?;
+                std::fs::write(&p, data).at(&p)?;
+                rep.user_items += 1;
+            }
+        }
+        let loose = folder.join("resources");
+        std::fs::create_dir_all(&loose).at(&loose)?;
+        let packed = resources::mdx_resources(first);
+        if !packed.is_empty() || resources::has_loose_files(first) {
+            let path = format!("packages/{}", resources::res_zip_name(&m.file_name));
+            let packages = folder.join("packages");
+            std::fs::create_dir_all(&packages).at(&packages)?;
+            rep.media = Some(resources::write_zip(first, &packed, &folder.join(&path), &m.dictionary.uuid.to_string(), job)?);
+            m.resources.push(Resource { kind: ResourceKind::Zip, path, unknown: Default::default() });
+        }
+        job::check(job)?;
+        Project::finish(folder, m, db, lock)
+    })?;
+    Ok((project, rep))
+}
+
+/// The settings of a source text that comes without any, as in `odix-cli build`.
+fn plain_settings() -> SourceMeta {
+    SourceMeta {
+        title: String::new(),
+        description: String::new(),
+        languages: Vec::new(),
+        author: None,
+        licence: None,
+        content: ContentType::Html,
+        compact_styles: BTreeMap::new(),
+        casefold: CaseFold::Full,
+        strip_marks: false,
+        strip_chars: String::new(),
+        fts: true,
+        custom: Default::default(),
+    }
+}
+
+fn hash_file(path: &Path, job: &dyn Job) -> Result<ImportFile> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).at(path)?;
+    let (mut h, mut size, mut buf) = (Sha256::new(), 0, vec![0; 1 << 20]);
+    loop {
+        job::check(job)?;
+        let n = f.read(&mut buf).at(path)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok(ImportFile { name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(), size, sha256: h.finalize().into() })
+}

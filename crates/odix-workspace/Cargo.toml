@@ -1,0 +1,16 @@
+[package]
+name = "odix-workspace"
+description = "Solutions (.odixsln): lists of dictionary projects"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+odix-project.workspace = true
+odix-tools.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# For the helpers shared with the tests of odix-project.
+rusqlite.workspace = true

@@ -4,14 +4,20 @@
 //! This crate holds what an editor and `odix-cli` share. It knows nothing of Solutions, and the
 //! apps' native libraries don't use it.
 
+pub mod build;
+pub mod check;
 mod db;
 mod error;
+pub mod file;
+pub mod import;
 pub mod manifest;
 mod project;
+mod source;
 pub mod text;
 
-pub use db::{Database, Edit, Entry, EntryStatus, Redirect, Target};
+pub use db::{Database, Edit, Entry, EntryStatus, Import, Redirect, Target};
 pub use error::{Error, Result};
+pub use file::Document;
 pub use manifest::Manifest;
 pub use project::{Mode, Project};
 pub use uuid::Uuid;

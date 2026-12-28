@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/odix-core", "crates/odix-build", "crates/mdx", "crates/odix-tools", "crates/odix-project", "crates/odix-cli", "crates/odix-prefix-bench", "crates/odix-ffi"]
+members = ["crates/odix-core", "crates/odix-build", "crates/mdx", "crates/odix-tools", "crates/odix-project", "crates/odix-workspace", "crates/odix-cli", "crates/odix-prefix-bench", "crates/odix-ffi"]
 
 [workspace.package]
 edition = "2021"
@@ -11,6 +11,7 @@ license = "MIT OR Apache-2.0"
 odix-core = { path = "crates/odix-core" }
 odix-build = { path = "crates/odix-build" }
 odix-tools = { path = "crates/odix-tools" }
+odix-project = { path = "crates/odix-project" }
 mdx = { path = "crates/mdx" }
 anyhow = "1"
 thiserror = "2"
@@ -37,6 +38,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 rand = "0.8"
 strsim = "0.11"
 rusqlite = { version = "0.44", features = ["bundled"] }
+sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
 

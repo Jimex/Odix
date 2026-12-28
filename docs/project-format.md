@@ -1,6 +1,6 @@
 # Dictionary projects
 
-**Status: agreed design, being implemented.** Done: `odix-cli` in its own crate, the changes to the pipeline ([Crates](#crates)), and in `odix-project` the manifest, the database with undo, and opening. Not yet: importing, building, the commands and Solutions. Names may still change until then. What is still undecided is under [Open questions](#open-questions).
+**Status: implemented,** except what is under [Left for later](#left-for-later). Nothing is released yet, so names and formats may still change. What is still undecided is under [Open questions](#open-questions).
 
 A project is the editable form of one dictionary: a folder that an editor (ODIX Studio) or `odix-cli` builds into a `.odix` file and its `.res.zip`. This page defines the folder, the manifest (`.odixproj`), the database (`project.db`), and how projects are imported and built. It also covers what a Solution (`.odixsln`) needs from a project.
 
@@ -27,7 +27,7 @@ example-english/
 └── .work/                      locks and caches; safe to delete while the project is closed
 ```
 
-The names are fixed. Only the resource list is in the manifest, because its order matters. Only the manifest and `data/project.db` must exist; a missing or empty `templates/` means no templates. For Git or a backup, leave out `build/` and `.work/`.
+The names are fixed. Only the resource list is in the manifest, because its order matters. Only the manifest and `data/project.db` must exist; a missing or empty `templates/` means no templates. A missing media folder counts as empty, because Git doesn't keep empty folders, but a missing ZIP stops a build. For Git or a backup, leave out `build/` and `.work/`.
 
 A folder is a project once it has an `.odixproj`, so creating or importing a project writes that file last.
 
@@ -77,7 +77,7 @@ UTF-8 JSON. The field names are those of `META` and of the `.meta.json` files th
 | `file_name` | Name of the built files, without an extension. |
 | `dictionary` | Goes into `META` and the header. `uuid` and `created` are set once and stay, so resource ZIPs still pair with every build. |
 | `resources` | Media sources in search order; the first one that has a path wins. Loose files therefore override imported packages. |
-| `profiles` | Named build settings. The names are the author's own. |
+| `profiles` | Named build settings. The names are the author's own, but each is also the name of a folder in `build/`: no `/`, no leading `.`, and no two that differ only in case. |
 
 - **Paths** are relative to the manifest, use `/`, and stay inside the folder; `..` and absolute paths are refused.
 - **Unknown fields** at any level are kept when the file is saved. They have no effect; a field that must have one also needs an entry in `requires`.
@@ -270,6 +270,8 @@ Lists of links between entries, search indexes and check results can all be comp
 
 `import` makes a new project from an MDX file or MDict source text.
 
+The source is one MDX file, or one or more text files read in order. Beside the first text file, the files `odix-cli export` writes are used too: `<name>.meta.json` for the settings, and the folders `<name>.templates` and `<name>.user`.
+
 1. Records are read and prepared by the same code as `convert`. The shared page markup it finds goes to `templates/`, and entries are stored without it.
 2. Entries, redirects and their origins go into a new database. Indexes are made at the end.
 3. The MDD files and loose files beside the source go into one ZIP in `packages/`.
@@ -307,11 +309,13 @@ The pipeline gets a `Source` with the entries in list order, as built text, then
 |---|---|
 | Title, languages, key rules, `custom`, `uuid`, `created` | The manifest |
 | `modified` | `info.modified` |
-| `source` | The import's note, as `convert` writes it |
+| `source` | The import's note, as `convert` writes it. Without an import, only that the templates were given. |
 | Templates | `templates/`, always as given templates, also when there are none |
 | Resources | The ZIP packed in the snapshot |
 | USER section | `user/` |
 | Level, full-text index, check | The profile |
+
+A build whose check finds a mistake isn't published. An entry or redirect with a blank headword or key, which only an import can bring, isn't such a mistake: no lookup can find it, and `project check` reports it.
 
 A profile that doesn't exist is an error, never replaced by another.
 
@@ -346,7 +350,14 @@ odix-cli project check <x.odixproj>
 odix-cli project info <x.odixproj> [--json]
 ```
 
-`build` prints the paths of the new files, and `info` those of each profile's current generation. `check` reports redirects that lead nowhere or in circles, media that are linked but missing, empty headwords and stale keys.
+`build` prints the paths of the new files, and `info` those of each profile's current generation. `check` changes nothing, and fails when it finds a problem:
+
+- redirects that lead nowhere or in circles
+- media that are linked but missing, in entries, templates and compact styles (HTML only; names are compared with case)
+- media sources of the manifest that are missing
+- blank headwords and keys, and ones with control characters
+
+Stale keys are only mentioned, because they don't change what is built. There are no commands for Solutions yet.
 
 ## Solutions
 
@@ -378,15 +389,17 @@ All it needs from a project is `project_id` and the manifest's path, and both ex
 - Adding, moving or removing a project changes only the `.odixsln`. The code that handles Solutions has no function that deletes project files.
 - A project can be in several Solutions, and opening one alone gives an unsaved Solution around it.
 - A missing project, or an unknown `kind`, stays in the list and is shown as unavailable.
+- "Build All" builds the projects marked for it one after another, in the list's order, each as it is built alone. One that is missing or has no such profile fails. `on_error` says whether the rest is still built (`continue`) or not (`stop`).
+- Removing a group moves what was in it to the group around it.
 - Later features between projects, such as shared media or composite dictionaries, are declared in the project that uses them, with an entry in `requires`.
 
 ## Crates
 
 ```text
 odix-tools      convert, export, merge, pipeline
-odix-project    this page, except Solutions         new; uses core, tools, SQLite, SHA-256
-odix-workspace  Solutions, open projects            new; uses odix-project
-odix-cli        the command line                    uses tools, project, workspace
+odix-project    this page, except Solutions         uses core, tools, SQLite, SHA-256
+odix-workspace  Solutions                           uses project, tools
+odix-cli        the command line                    uses tools, project
 ```
 
 - **`odix-cli` has its own crate,** because it uses `odix-project`, which needs the pipeline in `odix-tools`. Inside `odix-tools` the two crates would need each other.
@@ -442,7 +455,7 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 
 1. **A fixed path for the built file.** With numbered folders the path changes with each build. That is the price of publishing two files together. A copy at a fixed place would bring back the moment when only one of the two is new.
 2. **A mixed pair outside the project.** If someone copies the `.odix` of one build and the ZIP of another, nothing notices, because the ZIP's comment holds only the dictionary's UUID, which stays the same. Marking each build would need a change to the `.odix` specification.
-3. **`source` for a project that wasn't imported.** `META` `source` comes from an import. What a project started from nothing writes there isn't decided; nothing in version 1 creates one.
+3. **`source` for a project that wasn't imported.** `META` `source` comes from an import. A project started from nothing writes only `"templates": "given"` there. Whether it should also name the program that made it isn't decided; no command creates one yet.
 4. **Making a copy a separate dictionary** changes `project_id` in both the manifest and the database. A crash between the two leaves a project that is refused. How an editor recovers must be decided with that feature.
 5. **Origins across versions of the body rules.** Hashes from different rules can't be compared. How a later import into an existing project treats such entries must be decided with that feature.
 

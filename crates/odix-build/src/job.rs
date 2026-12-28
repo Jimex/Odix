@@ -20,7 +20,7 @@ pub enum Phase {
     Train,
     /// Compressing entries, in blocks.
     Compress,
-    /// Writing the `.odix` file, in sections.
+    /// Writing the `.odix` file, in sections, or a project's database, in entries.
     Write,
     /// Packing the resource ZIP, in files; how many there are isn't known.
     Resources,

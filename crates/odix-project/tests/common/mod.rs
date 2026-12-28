@@ -1,7 +1,10 @@
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use odix_tools::job::Job;
 
 use odix_project::{Edit, EntryStatus, Manifest, Mode, Project, Target, Uuid};
 
@@ -66,4 +69,49 @@ pub fn dump(c: &rusqlite::Connection, tables: &[&str]) -> Vec<String> {
         out.extend(rows.map(|r| format!("{t} {:?}", r.unwrap())));
     }
     out
+}
+
+/// Every file and folder under `dir`, by its path in it, without the locks and caches in `.work`.
+pub fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/");
+            if p.is_dir() {
+                if !name.ends_with(".work") {
+                    out.insert(name, Vec::new());
+                    dirs.push(p);
+                }
+            } else {
+                out.insert(name, std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// Writes files, making the folders they need.
+pub fn write(dir: &Path, files: &[(&str, &str)]) {
+    for (name, text) in files {
+        let p = dir.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+}
+
+/// A job that is cancelled at its check number `n`, counted from 0.
+pub struct CancelAt(AtomicU64);
+
+impl CancelAt {
+    pub fn new(n: u64) -> CancelAt {
+        CancelAt(AtomicU64::new(n))
+    }
+}
+
+impl Job for CancelAt {
+    fn is_cancelled(&self) -> bool {
+        self.0.fetch_sub(1, Ordering::Relaxed) == 0
+    }
 }

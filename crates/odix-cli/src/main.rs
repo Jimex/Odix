@@ -1,5 +1,5 @@
 //! `odix-cli`: the ODIX command-line tool. Each command is a module here; the work itself is
-//! in the `odix_tools` library, which the apps' native libraries use too.
+//! in the `odix_tools` library, which the apps' native libraries use too, and in `odix_project`.
 #![recursion_limit = "256"]
 
 mod bench;
@@ -9,6 +9,7 @@ mod export;
 mod info;
 mod lookup;
 mod merge;
+mod project;
 mod res;
 mod user;
 mod verify;
@@ -33,6 +34,8 @@ enum Command {
     Export(export::Args),
     /// Apply changes (MDict source text or JSON Lines) to an ODIX file and rebuild it.
     Merge(merge::Args),
+    /// Dictionary projects, the editable form of a dictionary: import, build and check them.
+    Project(project::Args),
     /// Look up a word: the entries found, their base_hash for patches, and optionally their HTML.
     Lookup(lookup::Args),
     /// Resource packages: pack MDD files, ZIPs or folders into a resource ZIP, list, extract or check them.
@@ -53,6 +56,7 @@ fn main() -> Result<()> {
         Command::Build(a) => build::run(a),
         Command::Export(a) => export::run(a),
         Command::Merge(a) => merge::run(a),
+        Command::Project(a) => project::run(a),
         Command::Lookup(a) => lookup::run(a),
         Command::Res(a) => res::run(a),
         Command::User(a) => user::run(a),

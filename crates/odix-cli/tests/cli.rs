@@ -738,6 +738,43 @@ fn merge_json_lines() {
     ok(&["verify", s(&other)]);
 }
 
+/// A dictionary goes from source text to a project, is checked, built twice and shown.
+#[test]
+fn project_import_check_build_info() {
+    let dir = tempdir::Dir::new("cli-project");
+    let (txt, p) = (dir.path().join("x.txt"), dir.path().join("p"));
+    std::fs::write(&txt, "bank\n<img src=\"a.png\"> river\n</>\nbanks\n@@@LINK=bank\n</>\nlost\n@@@LINK=nowhere\n</>\n").unwrap();
+    std::fs::write(dir.path().join("x.css"), "p{}").unwrap();
+    let out = ok(&["project", "import", s(&txt), s(&p)]);
+    assert!(out.contains("1 entries, 2 redirects") && out.contains("media") && out.contains("x.odixproj"), "{out}");
+    assert!(fails(&["project", "import", s(&txt), s(&p)]).contains("not empty"));
+    let m = p.join("x.odixproj");
+
+    let out = fails(&["project", "check", s(&m)]);
+    assert!(out.contains("lost → nowhere") && out.contains("a.png") && out.contains("2 problem(s)"), "{out}");
+    std::fs::write(p.join("resources/a.png"), "png").unwrap();
+    assert!(fails(&["project", "check", s(&m)]).contains("1 problem(s)"));
+
+    let info = || -> serde_json::Value { serde_json::from_str(&ok(&["project", "info", s(&m), "--json"])).unwrap() };
+    assert_eq!(info()["profiles"]["draft"]["current"], serde_json::Value::Null);
+    ok(&["project", "build", s(&m)]);
+    let out = ok(&["project", "build", s(&m)]);
+    let odix = p.join("build/draft/2/x.odix");
+    assert!(out.contains(s(&odix.components().collect::<PathBuf>())) && out.contains("lost → nowhere"), "{out}");
+    let v = info();
+    assert_eq!((&v["entries"], &v["redirects"], &v["imports"][0]["files"][0]), (&1.into(), &2.into(), &"x.txt".into()), "{v}");
+    assert_eq!((&v["profiles"]["draft"]["current"]["number"], &v["profiles"]["release"]["current"]), (&2.into(), &serde_json::Value::Null));
+    assert!(ok(&["project", "info", s(&m)]).contains("draft"));
+    assert!(ok(&["verify", s(&odix)]).trim_end().ends_with("OK"));
+    assert!(ok(&["lookup", s(&odix), "banks"]).contains("bank"));
+
+    let to = dir.path().join("out");
+    ok(&["project", "build", s(&m), "--profile", "release", "-o", s(&to)]);
+    assert!(to.join("x.odix").is_file() && to.join("x.res.zip").is_file());
+    assert!(fails(&["project", "build", s(&m), "-o", s(&to)]).contains("already exists"));
+    assert!(fails(&["project", "build", s(&m), "--profile", "beta"]).contains("draft, release"));
+}
+
 mod tempdir {
     use std::path::{Path, PathBuf};
 

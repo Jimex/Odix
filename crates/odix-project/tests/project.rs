@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use odix_core::{CaseFold, ContentType};
 use odix_project::text::{BodyRules, BODY_RULES};
-use odix_project::{Database, Edit, EntryStatus, Error, Manifest, Mode, Project, Target, Uuid};
+use odix_project::{Database, Document, Edit, EntryStatus, Error, Manifest, Mode, Project, Target, Uuid};
 use odix_tools::job::{Job, NoJob};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};

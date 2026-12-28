@@ -6,11 +6,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use odix_core::NormProfile;
 use odix_tools::job::{Job, Meter, Phase};
+use rayon::prelude::*;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::error::{Error, Result};
+use crate::error::{At, Error, Result};
 use crate::text::BodyRules;
 
 const SCHEMA: &str = include_str!("schema.sql");
@@ -68,6 +69,19 @@ pub struct Redirect {
     pub updated_at: i64,
 }
 
+/// Where entries came from.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Import {
+    /// `mdx` or `text`.
+    pub kind: String,
+    /// The names of the files the records were read from.
+    pub files: Vec<String>,
+    /// The program that imported them.
+    pub tool: String,
+    /// Unix time, ms.
+    pub at: i64,
+}
+
 /// One change to a project. The caller makes the `uid` of what it adds, with [`Uuid::now_v7`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {
@@ -97,22 +111,43 @@ pub struct Database {
 impl Database {
     /// Makes a new, empty database.
     pub(crate) fn create(path: &Path, project_id: Uuid, keys: NormProfile, body: BodyRules) -> Result<Database> {
+        Database::create_filled(path, project_id, keys, body, |_| Ok(()))
+    }
+
+    /// Makes a new database holding what `fill` puts into it. When that fails, the file is of no use.
+    pub(crate) fn create_filled(path: &Path, project_id: Uuid, keys: NormProfile, body: BodyRules, fill: impl FnOnce(&Bulk) -> Result<()>) -> Result<Database> {
         let mut conn = Connection::open(path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Nobody needs an unfinished file, so nothing is written twice; it is flushed at the end.
+        conn.pragma_update(None, "journal_mode", "OFF")?;
+        conn.pragma_update(None, "synchronous", "OFF")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
         tx.execute_batch(SCHEMA)?;
+        // Making an index at the end is much faster than keeping it up to date.
+        let indexes: Vec<(String, String)> = tx.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (name, _) in &indexes {
+            tx.execute_batch(&format!("DROP INDEX {name}"))?;
+        }
+        fill(&Bulk { tx: &tx, keys: &keys, body: &body, now: now_ms() })?;
+        for (_, sql) in &indexes {
+            tx.execute_batch(sql)?;
+        }
         for (k, v) in [("project_id", project_id.to_string()), ("revision", "0".into()), ("modified", String::new()), ("key_rules", json(&keys)), ("body_rules", json(&body))] {
             tx.execute("INSERT INTO info (key, value) VALUES (?1, ?2)", (k, v))?;
         }
         tx.commit()?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        std::fs::File::options().write(true).open(path).and_then(|f| f.sync_all()).at(path)?;
         Ok(Database { conn, writable: true, keys, body })
     }
 
     /// Opens a database after checking that it belongs to the project. Changes nothing.
     pub(crate) fn open(path: &Path, project_id: Uuid, keys: NormProfile, body: BodyRules, writable: bool) -> Result<Database> {
-        let mode = if writable { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
-        let conn = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        // Readers too, or the last one would leave the WAL files behind; SQLite then keeps them from
+        // changing anything.
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.pragma_update(None, "query_only", !writable)?;
         let pragma = |name| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
         let not = |why: &str| Error::NotAProject(path.into(), why.into());
         let app = pragma("application_id").map_err(|e| match e.sqlite_error_code() {
@@ -177,6 +212,65 @@ impl Database {
         }
         (self.keys, self.body) = (keys, body);
         Ok(())
+    }
+
+    /// From now on all reads see the database as it is at this moment, whatever others write.
+    pub(crate) fn freeze(&self) -> Result<()> {
+        self.conn.execute_batch("BEGIN")?;
+        // `BEGIN` alone doesn't fix the moment, the first read does.
+        self.revision().map(|_| ())
+    }
+
+    /// META `source` as the import noted it; `None` for a project that wasn't imported.
+    pub(crate) fn source_note(&self) -> Result<Option<serde_json::Value>> {
+        let note: Option<String> = self.conn.query_row("SELECT source_note FROM import ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).optional()?;
+        note.map(|n| serde_json::from_str(&n).map_err(|e| Error::Corrupt(format!("source_note: {e}")))).transpose()
+    }
+
+    /// The imports the entries came from, oldest first.
+    pub fn imports(&self) -> Result<Vec<Import>> {
+        let mut s = self.conn.prepare("SELECT id, kind, tool, at FROM import ORDER BY id")?;
+        let rows = s.query_map([], |r| Ok((r.get::<_, i64>(0)?, Import { kind: r.get(1)?, tool: r.get(2)?, at: r.get(3)?, files: Vec::new() })))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, mut i) = row?;
+            i.files = self.conn.prepare("SELECT name FROM import_file WHERE import_id = ?1 ORDER BY ord")?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            out.push(i);
+        }
+        Ok(out)
+    }
+
+    /// The rows behind [`Database::for_each_entry`]: their ids and headwords.
+    pub(crate) fn headwords(&self) -> Result<Vec<(i64, String)>> {
+        Ok(self.conn.prepare("SELECT id, headword FROM entry WHERE deleted_at IS NULL ORDER BY norm_key, headword, seq")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Each redirect's key and target: a headword, or an entry by its row's id.
+    pub(crate) fn redirect_rows(&self) -> Result<Vec<(String, std::result::Result<String, i64>)>> {
+        let sql = "SELECT key, target, entry.id FROM redirect LEFT JOIN entry ON entry.uid = target_uid WHERE redirect.deleted_at IS NULL ORDER BY redirect.id";
+        Ok(self.conn.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.map_or_else(|| r.get(2).map(Err), |t| Ok(Ok(t)))?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Calls `f` with the built text of every entry, by its row's id, in the order of the file.
+    pub(crate) fn for_each_built_text(&self, f: &mut dyn FnMut(i64, String) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        const BATCH: usize = 8 << 20;
+        let rules = &self.body;
+        let mut s = self.conn.prepare("SELECT entry_id, codec, data FROM entry_body ORDER BY entry_id").map_err(Error::from)?;
+        let mut rows = s.query([]).map_err(Error::from)?;
+        loop {
+            let (mut batch, mut bytes) = (Vec::new(), 0);
+            while bytes < BATCH {
+                let Some(r) = rows.next().map_err(Error::from)? else { break };
+                let row = (|| Ok((r.get(0)?, Text { codec: r.get(1)?, data: r.get(2)? })))().map_err(|e: rusqlite::Error| Error::from(e))?;
+                bytes += row.1.data.len();
+                batch.push(row);
+            }
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let texts: Vec<(i64, String)> = batch.into_par_iter().map(|(id, t)| Ok((id, built(rules, t)?))).collect::<Result<_>>()?;
+            texts.into_iter().try_for_each(|(id, t)| f(id, t))?;
+        }
     }
 
     /// How many entries and redirects there are, without deleted ones.
@@ -271,6 +365,72 @@ impl Database {
         finish(tx, built)?;
         Ok(true)
     }
+}
+
+/// Fills a new database, without history.
+pub(crate) struct Bulk<'a> {
+    tx: &'a Transaction<'a>,
+    keys: &'a NormProfile,
+    body: &'a BodyRules,
+    now: i64,
+}
+
+/// An entry of an import.
+pub(crate) struct NewEntry<'a> {
+    pub headword: &'a str,
+    pub seq: i64,
+    /// Its number in the import.
+    pub record: usize,
+    pub text: String,
+}
+
+/// A file an import read its records from.
+pub(crate) struct ImportFile {
+    pub name: String,
+    pub size: u64,
+    pub sha256: [u8; 32],
+}
+
+impl Bulk<'_> {
+    /// Records an import and returns its id.
+    pub fn import(&self, kind: &str, options: &serde_json::Value, source_note: &serde_json::Value, files: &[ImportFile]) -> Result<i64> {
+        let tool = concat!("odix ", env!("CARGO_PKG_VERSION"));
+        self.tx.execute("INSERT INTO import (kind, options, source_note, body_rules, tool, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![kind, options.to_string(), source_note.to_string(), json(self.body), tool, self.now])?;
+        let id = self.tx.last_insert_rowid();
+        for (i, f) in files.iter().enumerate() {
+            self.tx.execute("INSERT INTO import_file (import_id, ord, name, size, sha256) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, i as i64, f.name, f.size as i64, f.sha256])?;
+        }
+        Ok(id)
+    }
+
+    /// Adds entries of an import.
+    pub fn entries(&self, import: i64, entries: &[NewEntry]) -> Result<()> {
+        let ready: Vec<(String, [u8; 8], Text)> = entries.par_iter().map(|e| (self.keys.normalize(e.headword), self.body.hash(&e.text), Text::encode(&e.text))).collect();
+        for (e, (norm_key, hash, text)) in entries.iter().zip(ready) {
+            self.tx
+                .prepare_cached("INSERT INTO entry (uid, headword, norm_key, seq, body_hash, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+                .execute(params![Uuid::now_v7().as_bytes(), e.headword, norm_key, e.seq, hash, self.now])?;
+            let id = self.tx.last_insert_rowid();
+            text.store(self.tx, id)?;
+            self.tx.prepare_cached("INSERT INTO entry_origin (entry_id, import_id, record, headword, body_hash) VALUES (?1, ?2, ?3, ?4, ?5)")?.execute(params![id, import, e.record as i64, e.headword, hash])?;
+        }
+        Ok(())
+    }
+
+    pub fn redirect(&self, key: &str, target: &str) -> Result<()> {
+        self.tx
+            .prepare_cached("INSERT INTO redirect (uid, key, norm_key, target, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)")?
+            .execute(params![Uuid::now_v7().as_bytes(), key, self.keys.normalize(key), target, self.now])?;
+        Ok(())
+    }
+}
+
+fn built(rules: &BodyRules, t: Text) -> Result<String> {
+    let t = t.decode()?;
+    Ok(match rules.built_text(&t) {
+        std::borrow::Cow::Owned(b) => b,
+        std::borrow::Cow::Borrowed(_) => t,
+    })
 }
 
 const ENTRY: &str = "SELECT uid, headword, norm_key, status, body_hash, updated_at FROM entry WHERE deleted_at IS NULL";

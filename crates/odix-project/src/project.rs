@@ -7,6 +7,7 @@ use odix_tools::job::{Job, NoJob};
 
 use crate::db::Database;
 use crate::error::{At, Error, Result};
+use crate::file::Document;
 use crate::manifest::{Manifest, ManifestFile, EXTENSION};
 use crate::text::BodyRules;
 
@@ -30,31 +31,19 @@ impl Project {
     /// Makes a project without entries, open for writing. The folder must be empty or not exist yet.
     pub fn create(folder: &Path, manifest: Manifest) -> Result<Project> {
         manifest.check()?;
-        let folder = std::path::absolute(folder).at(folder)?;
-        let existed = folder.exists();
-        if existed && std::fs::read_dir(&folder).at(&folder)?.next().is_some() {
-            return Err(Error::Exists(folder));
-        }
-        std::fs::create_dir_all(&folder).at(&folder)?;
-        Project::fill(&folder, manifest).inspect_err(|_| {
-            // The folder was empty, so all that is in it was made here.
-            for d in ["data", ".work"] {
-                let _ = std::fs::remove_dir_all(folder.join(d));
-            }
-            if !existed {
-                let _ = std::fs::remove_dir(&folder);
-            }
+        in_new_folder(folder, |folder| {
+            let lock = lock(folder)?;
+            let data = folder.join("data");
+            std::fs::create_dir_all(&data).at(&data)?;
+            let db = Database::create(&data.join("project.db"), manifest.project_id, manifest.dictionary.key_rules(), BodyRules::new(manifest.dictionary.content))?;
+            Project::finish(folder, manifest, db, lock)
         })
     }
 
-    fn fill(folder: &Path, manifest: Manifest) -> Result<Project> {
-        let lock = Some(lock(folder)?);
-        let data = folder.join("data");
-        std::fs::create_dir_all(&data).at(&data)?;
-        let db = Database::create(&data.join("project.db"), manifest.project_id, manifest.dictionary.key_rules(), BodyRules::new(manifest.dictionary.content))?;
-        // Last: it makes the folder a project.
+    /// Writes the manifest, which makes the folder a project.
+    pub(crate) fn finish(folder: &Path, manifest: Manifest, db: Database, lock: File) -> Result<Project> {
         let manifest = ManifestFile::create(&folder.join(format!("{}.{EXTENSION}", manifest.file_name)), manifest)?;
-        Ok(Project { folder: folder.into(), manifest, db, lock })
+        Ok(Project { folder: folder.into(), manifest, db, lock: Some(lock) })
     }
 
     /// Opens a project by its manifest.
@@ -121,15 +110,39 @@ impl Project {
     }
 }
 
+/// Fills a folder that is empty or doesn't exist yet. When that fails, it is left as it was.
+pub(crate) fn in_new_folder<T>(folder: &Path, fill: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let folder = std::path::absolute(folder).at(folder)?;
+    let existed = folder.exists();
+    if existed && std::fs::read_dir(&folder).at(&folder)?.next().is_some() {
+        return Err(Error::Exists(folder));
+    }
+    std::fs::create_dir_all(&folder).at(&folder)?;
+    fill(&folder).inspect_err(|_| {
+        // The folder was empty, so all that is in these was made here.
+        for d in ["data", "templates", "resources", "packages", "user", ".work"] {
+            let _ = std::fs::remove_dir_all(folder.join(d));
+        }
+        if !existed {
+            let _ = std::fs::remove_dir(&folder);
+        }
+    })
+}
+
 /// The writer's lock. It ends with the process, so a crash leaves nothing to clean up.
-fn lock(folder: &Path) -> Result<File> {
+pub(crate) fn lock(folder: &Path) -> Result<File> {
+    take_lock(folder, "lock", Error::Locked)
+}
+
+/// Takes one of the locks in `.work/`, or fails with `held` at once.
+pub(crate) fn take_lock(folder: &Path, name: &str, held: fn(PathBuf) -> Error) -> Result<File> {
     let work = folder.join(".work");
     std::fs::create_dir_all(&work).at(&work)?;
-    let path = work.join("lock");
+    let path = work.join(name);
     let f = File::options().create(true).truncate(false).write(true).open(&path).at(&path)?;
     match f.try_lock() {
         Ok(()) => Ok(f),
-        Err(TryLockError::WouldBlock) => Err(Error::Locked(folder.into())),
+        Err(TryLockError::WouldBlock) => Err(held(folder.into())),
         Err(TryLockError::Error(e)) => Err(Error::Io(path, e)),
     }
 }

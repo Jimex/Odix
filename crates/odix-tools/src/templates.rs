@@ -87,7 +87,9 @@ pub fn write_dir(dir: &Path, t: &Templates) -> Result<Vec<String>> {
         }
         let body = part(t, name);
         if !body.is_empty() {
-            std::fs::write(&p, format!("{body}\n")).with_context(|| format!("writing {}", p.display()))?;
+            // Reading drops one byte-order mark, so a part that starts with one gets a second.
+            let bom = if body.starts_with('\u{feff}') { "\u{feff}" } else { "" };
+            std::fs::write(&p, format!("{bom}{body}\n")).with_context(|| format!("writing {}", p.display()))?;
             written.push(format!("{name}.html"));
         }
     }

@@ -58,6 +58,11 @@ pub fn rewrite(html: &str) -> Cow<'_, str> {
     })
 }
 
+/// The `src` and `href` values in `html` that [`rewrite`] looks at.
+pub fn urls(html: &str) -> impl Iterator<Item = &str> {
+    attr_re().captures_iter(html).filter_map(|c| c.get(2).or(c.get(3)).map(|m| m.as_str()))
+}
+
 /// The other way, for MDict source text: `res://a/b.png` becomes `a/b.png`, and a sound
 /// file `sound://a/b.mp3`. Other links are left alone.
 pub fn unrewrite_url(u: &str) -> Option<String> {

@@ -29,7 +29,8 @@ ODIX（Open Dictionary Index & Text，开放词典索引与文本格式）是一
 | `crates/odix-ffi` | 应用使用的原生库：供 DictTango Android 应用使用的 JNI 绑定（`cn.jimex.dict.engine.odix.OdixNative`、`libodix_ffi.so`，用 `bench/build-android-ffi.sh` 构建），以及供 Windows 应用使用的 C API（`odix_ffi.dll`，声明见 [`include/odix.h`](crates/odix-ffi/include/odix.h)，用 `bench/build-windows-ffi.sh` 构建）。 |
 | `crates/mdx` | MDict MDX/MDD 读取器（1.2 和 2.0 版，支持键索引加密和 zlib/LZO），供转换器使用，也用作 MDX 基准。 |
 | `crates/odix-tools` | `odix-cli` 背后的库（转换、构建、导出、合并、资源 ZIP），`odix-ffi` 也使用该库。 |
-| `crates/odix-project` | 词典项目，即词典的可编辑形式（开发中，见 [docs/project-format.md](docs/project-format.md)）。 |
+| `crates/odix-project` | 词典项目，即词典的可编辑形式：导入、撤销、构建和检查（见 [docs/project-format.md](docs/project-format.md)）。 |
+| `crates/odix-workspace` | 解决方案（`.odixsln`），供编辑器使用的词典项目列表。 |
 | `crates/odix-cli` | `odix-cli` 命令（见下文）。 |
 | `crates/odix-prefix-bench` | 多词典前缀搜索基准测试（桌面和 Android）。 |
 | `bench/readmdict_baseline.py` | 纯 MDX 基准（readmdict），运行 `odix-cli bench` 写出的查询。 |
@@ -79,6 +80,10 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli res list <x.mdd, x.zip or folder> [--json]` | 列出文件及其大小。 |
 | `odix-cli res extract <x.mdd or x.zip…> -o folder [--force]` | 解压到文件夹。名称中含 `..`、盘符或以斜杠开头的文件会被略过；已存在的文件也会跳过，除非指定 `--force`。 |
 | `odix-cli res verify <x.mdd or x.zip…> [--for x.odix]` | 读取每个文件（检查 ZIP 的 CRC），并检查 ZIP 的 UUID 注释。 |
+| `odix-cli project import <x.mdx 或 source.txt…> <folder>` | 从 MDX 文件或 MDict 源文本创建[词典项目](#词典项目)，放在新文件夹或空文件夹中。`--expand-compact` 会展开紧凑 HTML 标记。 |
+| `odix-cli project build <x.odixproj> [--profile 名称] [-o folder]` | 把项目构建到新文件夹 `build/<配置>/<编号>`，或构建到 `-o` 指定的文件夹（该文件夹必须尚不存在）。 |
+| `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件，以及任何查询都查不到的词头。 |
+| `odix-cli project info <x.odixproj> [--json]` | 项目的设置、词条数量、来源，以及最新构建的路径。 |
 | `odix-cli info <x.odix> [--json]` | 文件头、META、模板、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 还会列出作者数据条目。 |
 | `odix-cli user list <x.odix> [--json]` | 列出作者数据条目（`USER` 段中作者自己的数据）：大小、存储大小和名称。 |
 | `odix-cli user get <x.odix> <name> [-o file]` | 把一个作者数据条目写入文件，或输出到标准输出。 |
@@ -134,6 +139,18 @@ Apples
 缺少的文件即为空部分，但文件夹中至少要有其中一个；其他文件会被忽略。文件须为 UTF-8；BOM 和文件末尾的换行会被去掉。链接与词条中的一样会被改写（`style.css` 变为 `res://style.css`）。词条部分可以使用 `{{headword}}`、`{{entry_id}}`、`{{anchor}}` 和 `{{dict_title}}`，页面部分只能使用 `{{dict_title}}`，由阅读器填入。给出的模板适用于所有内容类型，因此 Markdown 和纯文本词典也可以有 CSS。词条按原样存储，META 的 `source.templates` 为 `"given"`。
 
 未给出 `--templates` 时，`build` 会使用第一个源文件旁的 `<源文件名>.templates` 文件夹（如果存在），其次是 `--like` 文件中给出的模板。对于用给出的模板构建的词典，`export` 会写出不含模板的词条和 `<名称>.templates` 文件夹，因此先 `export` 再 `build` 不需要任何选项；`merge` 会原样保留模板。`odix-cli lookup <x.odix> <word> --page` 打印阅读器组装出的页面。参见 [`examples/cli/WithTemplates`](examples/cli/WithTemplates)。
+
+### 词典项目
+
+项目是词典的可编辑形式：一个包含设置（`.odixproj`）、词条数据库、模板和媒体文件的文件夹。`project import` 创建项目，`project build` 由项目生成 `.odix` 文件及其 `.res.zip`：
+
+```sh
+odix-cli project import example.mdx example
+odix-cli project check example/example.odixproj
+odix-cli project build example/example.odixproj --profile release
+```
+
+新项目有两个构建配置：默认的 `draft` 速度快，不含全文索引；`release` 压缩率更高，包含全文索引，并会检查结果。每次构建都写入新的编号文件夹，编号最大的就是当前构建。项目不变时，每次构建的结果逐字节相同。格式说明见 [docs/project-format.md](docs/project-format.md)。
 
 ### `odix-cli merge` 的补丁
 

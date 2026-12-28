@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use odix_tools::job::Cancelled;
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -8,7 +9,7 @@ pub enum Error {
     Io(PathBuf, #[source] std::io::Error),
     #[error("project database: {0}")]
     Database(#[from] rusqlite::Error),
-    #[error("{0} is not a dictionary project: {1}")]
+    #[error("{0} can't be used: {1}")]
     NotAProject(PathBuf, String),
     #[error("{0} was made by a newer version (format {1}, this version knows {2})")]
     Newer(PathBuf, u32, u32),
@@ -20,6 +21,8 @@ pub enum Error {
     Exists(PathBuf),
     #[error("{0} is open for writing in another window or program")]
     Locked(PathBuf),
+    #[error("{0} is being built by another window or program")]
+    Building(PathBuf),
     #[error("the project is open for reading only")]
     ReadOnly,
     #[error("{0} was changed by another program since it was read")]
@@ -30,8 +33,15 @@ pub enum Error {
     NotFound(Uuid),
     #[error("the project database is damaged: {0}")]
     Corrupt(String),
+    #[error("files of the project keep changing while it is being built: {}", .0.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))]
+    KeepsChanging(Vec<PathBuf>),
+    #[error("the built file is not what the project says: {0}")]
+    BuildCheck(String),
+    /// From reading a source, packing media or building the dictionary.
+    #[error("{0:#}")]
+    Tools(anyhow::Error),
     #[error(transparent)]
-    Cancelled(#[from] odix_tools::job::Cancelled),
+    Cancelled(#[from] Cancelled),
 }
 
 impl Error {
@@ -46,13 +56,27 @@ impl Error {
             Error::OtherProject(..) => "other-project",
             Error::Exists(_) => "exists",
             Error::Locked(_) => "locked",
+            Error::Building(_) => "building",
             Error::ReadOnly => "read-only",
             Error::ChangedOnDisk(_) => "changed-on-disk",
             Error::Invalid(_) => "invalid",
             Error::NotFound(_) => "not-found",
             Error::Corrupt(_) => "corrupt",
+            Error::KeepsChanging(_) => "keeps-changing",
+            Error::BuildCheck(_) => "build-check",
+            Error::Tools(_) => "tools",
             Error::Cancelled(_) => "cancelled",
         }
+    }
+}
+
+impl From<anyhow::Error> for Error {
+    /// Keeps one of these errors, and a cancelled job, that went through `odix-tools`.
+    fn from(e: anyhow::Error) -> Error {
+        if e.is::<Cancelled>() {
+            return Cancelled.into();
+        }
+        e.downcast::<Error>().unwrap_or_else(Error::Tools)
     }
 }
 

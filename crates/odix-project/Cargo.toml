@@ -6,11 +6,14 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 odix-core.workspace = true
 odix-tools.workspace = true
+rayon.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v7", "serde"] }
 xxhash-rust.workspace = true

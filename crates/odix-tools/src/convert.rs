@@ -784,6 +784,97 @@ pub fn prepare(src: &dyn Source, opts: &Options, spill_path: &Path, rep: &mut Re
     Ok(Prepared { content, styles, templates, links, bodies: SpillBodies { spill, ranges }, is_html, expand, moved })
 }
 
+/// Where the redirects of a source lead, by record.
+#[derive(Debug, Default)]
+pub struct Resolved {
+    /// Redirects and the entries they lead to.
+    pub targets: Vec<(usize, Vec<usize>)>,
+    /// Redirects that lead to nothing.
+    pub nowhere: Vec<usize>,
+    /// Redirects that only lead to each other.
+    pub loops: Vec<usize>,
+}
+
+/// The records with this key, in a sorted list of keys and records.
+fn equal_range<'a, K: std::borrow::Borrow<str>>(v: &'a [(K, u32)], key: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let a = v.partition_point(|x| x.0.borrow() < key);
+    v[a..].iter().take_while(move |x| x.0.borrow() == key).map(|x| x.1 as usize)
+}
+
+/// Follows every redirect in `link` (by record, None for an entry) to its entries. A target is
+/// looked for as it is written and then, if there is none, by the key rules lookups use.
+pub fn resolve_links(src: &dyn Source, link: &[Option<Link>], norm: &NormProfile, job: &dyn Job) -> Result<Resolved> {
+    let n_keys = src.len();
+    let mut out = Resolved::default();
+    // Key indexes sorted by key and by normalized key (ascending index within
+    // equal keys): flat lists rather than maps with a list per key.
+    let mut by_key: Vec<(&str, u32)> = (0..n_keys).map(|i| (src.key(i), i as u32)).collect();
+    by_key.par_sort_unstable();
+    let mut by_norm: Vec<(Box<str>, u32)> = (0..n_keys).into_par_iter().map(|i| (norm.normalize(src.key(i)).into_boxed_str(), i as u32)).collect();
+    by_norm.par_sort_unstable();
+    let candidates = |target: &str, from: usize| -> Vec<usize> {
+        let c: Vec<usize> = equal_range(&by_key, target).filter(|&c| c != from).collect();
+        if !c.is_empty() {
+            return c;
+        }
+        equal_range(&by_norm, &norm.normalize(target)).filter(|&c| c != from).collect()
+    };
+    for (i, l) in link.iter().enumerate() {
+        if l.is_none() {
+            continue;
+        }
+        job::check(job)?;
+        let mut found: Vec<usize> = Vec::new();
+        let mut visited: HashSet<usize> = HashSet::from([i]);
+        let mut frontier: Vec<usize> = vec![i];
+        let mut looped = false;
+        while let Some(from) = frontier.pop() {
+            let c = match &link[from] {
+                Some(Link::Headword(t)) => candidates(t, from),
+                Some(Link::Record(r)) => vec![*r],
+                None => Vec::new(),
+            };
+            let direct: Vec<usize> = c.iter().copied().filter(|&x| link[x].is_none()).collect();
+            if !direct.is_empty() {
+                found.extend(direct);
+                continue;
+            }
+            for x in c {
+                if visited.insert(x) {
+                    frontier.push(x);
+                } else {
+                    looped = true;
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        if found.is_empty() {
+            if looped {
+                out.loops.push(i);
+            } else {
+                out.nowhere.push(i);
+            }
+        } else {
+            out.targets.push((i, found));
+        }
+    }
+    Ok(out)
+}
+
+/// META `source` for a converted dictionary: where it came from.
+pub fn source_note(src: &dyn Source, redirects: usize) -> serde_json::Value {
+    let mut header = src.header().clone();
+    header.remove("Description");
+    serde_json::json!({
+        "converter": format!("odix {}", env!("CARGO_PKG_VERSION")),
+        "file": src.file_name(),
+        "mdx_header": header,
+        "mdx_keys": src.len(),
+        "redirects": redirects,
+    })
+}
+
 /// Any [`Source`] → `<out_dir>/<stem>.odix` (and `<stem>.res.zip` when there are resources).
 pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir: &Path, opts: &Options) -> Result<Report> {
     convert_source_with(src, stem, res, out_dir, opts, &NoJob)
@@ -818,23 +909,8 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
     rep.normalization = Some(norm.clone());
     rep.source_strip_key = src.header().get("StripKey").cloned();
     rep.source_key_case_sensitive = src.header().get("KeyCaseSensitive").cloned();
-    // Key indexes sorted by key and by normalized key (ascending index within
-    // equal keys): flat lists rather than maps with a list per key.
-    let mut by_key: Vec<(&str, u32)> = (0..n_keys).map(|i| (src.key(i), i as u32)).collect();
-    by_key.par_sort_unstable();
-    let mut by_norm: Vec<(Box<str>, u32)> = (0..n_keys).into_par_iter().map(|i| (norm.normalize(src.key(i)).into_boxed_str(), i as u32)).collect();
-    by_norm.par_sort_unstable();
-    fn equal_range<'a, K: std::borrow::Borrow<str>>(v: &'a [(K, u32)], key: &'a str) -> impl Iterator<Item = usize> + 'a {
-        let a = v.partition_point(|x| x.0.borrow() < key);
-        v[a..].iter().take_while(move |x| x.0.borrow() == key).map(|x| x.1 as usize)
-    }
-    let candidates = |target: &str, from: usize| -> Vec<usize> {
-        let c: Vec<usize> = equal_range(&by_key, target).filter(|&c| c != from).collect();
-        if !c.is_empty() {
-            return c;
-        }
-        equal_range(&by_norm, &norm.normalize(target)).filter(|&c| c != from).collect()
-    };
+    let resolved = resolve_links(src, &link, &norm, job)?;
+    rep.redirects = resolved.targets.len() + resolved.nowhere.len() + resolved.loops.len();
     // What redirect `i` leads to, for the report.
     let target_name = |i: usize| -> &str {
         match &link[i] {
@@ -843,51 +919,10 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
             None => "",
         }
     };
-    let mut redirect_targets: Vec<(usize, Vec<usize>)> = Vec::new();
-    let mut dangling: Vec<usize> = Vec::new();
-    for (i, l) in link.iter().enumerate() {
-        if l.is_none() {
-            continue;
-        }
-        job::check(job)?;
-        rep.redirects += 1;
-        let mut found: Vec<usize> = Vec::new();
-        let mut visited: HashSet<usize> = HashSet::from([i]);
-        let mut frontier: Vec<usize> = vec![i];
-        let mut looped = false;
-        while let Some(from) = frontier.pop() {
-            let c = match &link[from] {
-                Some(Link::Headword(t)) => candidates(t, from),
-                Some(Link::Record(r)) => vec![*r],
-                None => Vec::new(),
-            };
-            let direct: Vec<usize> = c.iter().copied().filter(|&x| link[x].is_none()).collect();
-            if !direct.is_empty() {
-                found.extend(direct);
-                continue;
-            }
-            for x in c {
-                if visited.insert(x) {
-                    frontier.push(x);
-                } else {
-                    looped = true;
-                }
-            }
-        }
-        found.sort_unstable();
-        found.dedup();
-        if found.is_empty() {
-            let what = format!("{} → {}", src.key(i), target_name(i));
-            if looped {
-                rep.redirect_loops.push(what);
-            } else {
-                rep.dangling_redirects.push(what);
-                dangling.push(i);
-            }
-        } else {
-            redirect_targets.push((i, found));
-        }
-    }
+    let name = |&i: &usize| format!("{} → {}", src.key(i), target_name(i));
+    rep.redirect_loops = resolved.loops.iter().map(name).collect();
+    rep.dangling_redirects = resolved.nowhere.iter().map(name).collect();
+    let (redirect_targets, dangling) = (resolved.targets, resolved.nowhere);
     if opts.redirect_hints && !dangling.is_empty() {
         // Diagnostics only: would the target match with MDict's punctuation ignored?
         let legacy = NormProfile::new(casefold, false, LEGACY_MDICT_PUNCTUATION);
@@ -942,17 +977,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
     rep.entries = entries.len();
 
     let title = src.header().get("Title").filter(|t| !t.trim().is_empty()).cloned().unwrap_or_else(|| stem.clone());
-    let mut src_header: BTreeMap<String, String> = src.header().clone();
-    src_header.remove("Description");
-    let mut source_note = opts.source_note.clone().unwrap_or_else(|| {
-        serde_json::json!({
-            "converter": format!("odix {}", env!("CARGO_PKG_VERSION")),
-            "file": src.file_name(),
-            "mdx_header": src_header,
-            "mdx_keys": src.len(),
-            "redirects": rep.redirects,
-        })
-    });
+    let mut source_note = opts.source_note.clone().unwrap_or_else(|| source_note(src, rep.redirects));
     if let serde_json::Value::Object(m) = &mut source_note {
         if opts.given_templates.is_some() {
             m.insert(crate::templates::SOURCE_KEY.into(), crate::templates::SOURCE_GIVEN.into());

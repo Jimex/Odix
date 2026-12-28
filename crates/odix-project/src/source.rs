@@ -1,0 +1,124 @@
+//! A project's entries and redirects as a source for the pipeline in `odix-tools`.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use odix_core::NormProfile;
+use odix_tools::convert::{Link, Record, Source};
+use odix_tools::export::SourceMeta;
+
+use crate::db::Database;
+use crate::error::{Error, Result};
+use crate::manifest::Manifest;
+
+/// The entries in list order, then the redirects.
+pub(crate) struct ProjectSource {
+    /// Frozen, so that every pass reads the same.
+    db: Mutex<Database>,
+    header: BTreeMap<String, String>,
+    file_name: String,
+    /// By record.
+    keys: Vec<String>,
+    /// Entry row id → record, by id.
+    records: Vec<(i64, usize)>,
+    /// By redirect. They come after the entries.
+    links: Vec<Link>,
+    /// Redirects to entries that were deleted, as `key → entry`. The pipeline can't be told of
+    /// them: a headword would lead to other entries.
+    pub to_deleted: Vec<String>,
+}
+
+impl ProjectSource {
+    pub fn new(db: Database, m: &Manifest) -> Result<ProjectSource> {
+        let d = &m.dictionary;
+        let header = SourceMeta {
+            title: d.title.clone(),
+            description: d.description.clone(),
+            languages: Vec::new(),
+            author: None,
+            licence: None,
+            content: d.content,
+            compact_styles: d.compact_styles.clone(),
+            casefold: d.casefold,
+            strip_marks: d.strip_marks,
+            strip_chars: d.strip_chars.clone(),
+            fts: false,
+            custom: Default::default(),
+        }
+        .to_header();
+        let (ids, mut keys): (Vec<i64>, Vec<String>) = db.headwords()?.into_iter().unzip();
+        let mut records: Vec<(i64, usize)> = ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect();
+        records.sort_unstable();
+        let (mut links, mut to_deleted) = (Vec::new(), Vec::new());
+        for (key, target) in db.redirect_rows()? {
+            let link = match target {
+                Ok(h) => Link::Headword(h),
+                Err(id) => match records.binary_search_by_key(&id, |r| r.0) {
+                    Ok(at) => Link::Record(records[at].1),
+                    Err(_) => {
+                        to_deleted.push(format!("{key} → a deleted entry"));
+                        continue;
+                    }
+                },
+            };
+            keys.push(key);
+            links.push(link);
+        }
+        Ok(ProjectSource { db: Mutex::new(db), header, file_name: m.file_name.clone(), keys, records, links, to_deleted })
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.records.len()
+    }
+
+    /// By record, as [`odix_tools::convert::resolve_links`] takes them.
+    pub fn all_links(&self) -> Vec<Option<Link>> {
+        std::iter::repeat_with(|| None).take(self.records.len()).chain(self.links.iter().cloned().map(Some)).collect()
+    }
+
+    /// How many entries and redirects no lookup can find, because their key is empty.
+    pub fn without_key(&self, rules: &NormProfile) -> (usize, usize) {
+        let (e, r) = self.keys.split_at(self.records.len());
+        let count = |v: &[String]| v.iter().filter(|k| rules.normalize(k).is_empty()).count();
+        (count(e), count(r))
+    }
+
+    pub fn for_each_text(&self, f: &mut dyn FnMut(usize, String) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let (mut next, mut seen) = (self.records.iter(), 0);
+        self.db.lock().unwrap_or_else(|e| e.into_inner()).for_each_built_text(&mut |id, text| {
+            // Both are sorted by id.
+            let record = next.by_ref().find(|r| r.0 >= id).filter(|r| r.0 == id).ok_or_else(|| Error::Corrupt(format!("there is a text without an entry ({id})")))?;
+            seen += 1;
+            f(record.1, text)
+        })?;
+        if seen != self.records.len() {
+            return Err(Error::Corrupt(format!("{} entries have no text", self.records.len() - seen)).into());
+        }
+        Ok(())
+    }
+}
+
+impl Source for ProjectSource {
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+    fn key(&self, i: usize) -> &str {
+        &self.keys[i]
+    }
+    fn header(&self) -> &BTreeMap<String, String> {
+        &self.header
+    }
+    fn for_each_record(&self, f: &mut dyn FnMut(usize, Record) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.for_each_text(&mut |i, t| f(i, Record::Finished(t)))?;
+        self.links.iter().enumerate().try_for_each(|(i, l)| {
+            let r = match l {
+                Link::Headword(h) => Record::Redirect(h.clone()),
+                Link::Record(n) => Record::Alias(*n),
+            };
+            f(self.records.len() + i, r)
+        })
+    }
+    fn file_name(&self) -> String {
+        self.file_name.clone()
+    }
+}

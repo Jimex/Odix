@@ -27,7 +27,8 @@ A file starts with the 9-byte magic `ODIX\0\r\n\x1a\n` and a 64-byte header (for
 | `crates/odix-ffi` | The apps' native library: JNI bindings for the DictTango Android app (`cn.jimex.dict.engine.odix.OdixNative`, `libodix_ffi.so`, built with `bench/build-android-ffi.sh`) and a C API for the Windows app (`odix_ffi.dll`, declared in [`include/odix.h`](crates/odix-ffi/include/odix.h), built with `bench/build-windows-ffi.sh`). |
 | `crates/mdx` | MDict MDX/MDD reader (1.2 and 2.0, key-index encryption, zlib/LZO), used by the converter and as the MDX baseline. |
 | `crates/odix-tools` | The library behind `odix-cli` (convert, build, export, merge, resource ZIPs), which `odix-ffi` uses too. |
-| `crates/odix-project` | Dictionary projects, the editable form of a dictionary (in development; see [docs/project-format.md](docs/project-format.md)). |
+| `crates/odix-project` | Dictionary projects, the editable form of a dictionary: import, undo, build and check ([docs/project-format.md](docs/project-format.md)). |
+| `crates/odix-workspace` | Solutions (`.odixsln`), lists of dictionary projects for an editor. |
 | `crates/odix-cli` | The `odix-cli` command (see below). |
 | `crates/odix-prefix-bench` | The multi-dictionary prefix-search benchmark (desktop and Android). |
 | `bench/readmdict_baseline.py` | The plain MDX baseline (readmdict), run on the queries `odix-cli bench` writes. |
@@ -77,6 +78,10 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli res list <x.mdd, x.zip or folder> [--json]` | The files and their sizes. |
 | `odix-cli res extract <x.mdd or x.zip…> -o folder [--force]` | Extracts into a folder. Names with `..`, a drive or a leading slash are left out; files already there are skipped unless `--force`. |
 | `odix-cli res verify <x.mdd or x.zip…> [--for x.odix]` | Reads every file (ZIP CRCs are checked) and checks the ZIP's UUID comment. |
+| `odix-cli project import <x.mdx or source.txt…> <folder>` | Makes a [dictionary project](#dictionary-projects) from an MDX file or MDict source text, in a new or empty folder. `--expand-compact` expands compact HTML markers. |
+| `odix-cli project build <x.odixproj> [--profile name] [-o folder]` | Builds a project into a new folder `build/<profile>/<number>`, or into the folder given with `-o`, which must not exist yet. |
+| `odix-cli project check <x.odixproj>` | Reports redirects that lead nowhere or in circles, media that are linked but missing, and headwords no lookup can find. |
+| `odix-cli project info <x.odixproj> [--json]` | A project's settings, its counts, where it came from and the paths of its newest builds. |
 | `odix-cli info <x.odix> [--json]` | Header, META, templates, sections and the resource ZIPs (present, UUID matching). Also the user data items. |
 | `odix-cli user list <x.odix> [--json]` | The user data items (the author's own data in the `USER` section): size, stored size and name. |
 | `odix-cli user get <x.odix> <name> [-o file]` | Writes one user data item to a file, or to standard output. |
@@ -132,6 +137,18 @@ Shared page markup goes in the file's `TMPL` section once instead of in every en
 A file left out is an empty part, but the folder needs at least one of them; other files are ignored. Files are UTF-8; a BOM and the line breaks at the end of a file are dropped. Links are rewritten as in the entries (`style.css` becomes `res://style.css`). The entry parts may use `{{headword}}`, `{{entry_id}}`, `{{anchor}}` and `{{dict_title}}`, the page parts only `{{dict_title}}`; the reader fills them in. Given templates work with every content type, so Markdown and text dictionaries can have CSS too. The entries are stored as written, and META `source.templates` is `"given"`.
 
 Without `--templates`, `build` uses the `<first source name>.templates` folder when there is one, then the given templates of the `--like` file. `export` writes a dictionary built from given templates as bare entries plus `<name>.templates`, so `export` then `build` needs no option; `merge` keeps the templates as they are. `odix-cli lookup <x.odix> <word> --page` prints the page a reader assembles. See [`examples/cli/WithTemplates`](examples/cli/WithTemplates).
+
+### Dictionary projects
+
+A project is the editable form of a dictionary: a folder with settings (`.odixproj`), a database of entries, templates and media. `project import` makes one and `project build` makes the `.odix` file and its `.res.zip` from it:
+
+```sh
+odix-cli project import example.mdx example
+odix-cli project check example/example.odixproj
+odix-cli project build example/example.odixproj --profile release
+```
+
+A new project has two profiles: `draft`, the default, is quick and has no full-text index; `release` compresses more, has the index and checks the result. Each build goes to a new numbered folder, and the highest number is the current build. An unchanged project always gives the same bytes. [docs/project-format.md](docs/project-format.md) describes the format.
 
 ### Patches for `odix-cli merge`
 

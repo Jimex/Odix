@@ -1,0 +1,176 @@
+//! An open Solution, saved or not.
+
+use std::path::{Path, PathBuf};
+
+use odix_project::file::Stored;
+use odix_project::manifest::ManifestFile;
+use odix_project::{Document, Error, Manifest, Result, Uuid};
+
+use crate::path::{relative, resolve};
+use crate::solution::{Group, Item, Solution, DICTIONARY};
+
+/// Whether a project of a Solution can be used. One that can't stays in the list.
+#[derive(Debug)]
+pub enum State {
+    Available(Box<Manifest>),
+    /// There is no file at its path.
+    Missing,
+    /// Another project is at its path; this is that one's id.
+    Other(Uuid),
+    /// A kind of project this version doesn't know.
+    UnknownKind,
+    /// Its manifest can't be read or used.
+    Unusable(Error),
+}
+
+/// An open Solution. Changes are kept in memory until [`Workspace::save`].
+#[derive(Debug)]
+pub struct Workspace {
+    solution: Solution,
+    /// The file; `None` for one that was never saved. Its projects have absolute paths.
+    file: Option<Stored<Solution>>,
+}
+
+impl Workspace {
+    /// A new, unsaved Solution.
+    pub fn new(name: &str) -> Workspace {
+        Workspace { solution: Solution::new(name), file: None }
+    }
+
+    pub fn open(path: &Path) -> Result<Workspace> {
+        let file = Stored::<Solution>::open(&absolute(path)?)?;
+        Ok(Workspace { solution: file.get().clone(), file: Some(file) })
+    }
+
+    /// An unsaved Solution around one project, for opening a project alone.
+    pub fn around(manifest: &Path) -> Result<Workspace> {
+        let title = ManifestFile::open(&absolute(manifest)?)?.get().dictionary.title.clone();
+        let mut w = Workspace::new(&title);
+        w.add(manifest, None)?;
+        Ok(w)
+    }
+
+    pub fn solution(&self) -> &Solution {
+        &self.solution
+    }
+
+    /// The Solution's file, once it was saved.
+    pub fn path(&self) -> Option<&Path> {
+        self.file.as_ref().map(|f| f.path.as_path())
+    }
+
+    /// Whether there is something to save.
+    pub fn is_changed(&self) -> bool {
+        self.file.as_ref().is_none_or(|f| *f.get() != self.solution)
+    }
+
+    /// Changes names, groups, order or settings; nothing changes when the result isn't valid.
+    pub fn edit(&mut self, f: impl FnOnce(&mut Solution)) -> Result<()> {
+        let mut s = self.solution.clone();
+        f(&mut s);
+        s.check()?;
+        self.solution = s;
+        Ok(())
+    }
+
+    /// Adds a project at the end of the list and returns its id. The project isn't touched.
+    pub fn add(&mut self, manifest: &Path, group: Option<&str>) -> Result<Uuid> {
+        let target = absolute(manifest)?;
+        let id = ManifestFile::open(&target)?.get().project_id;
+        let path = self.path_to(self.folder(), &target)?;
+        let item = Item { id, kind: DICTIONARY.into(), path, group: group.map(str::to_owned), build_all: true, unknown: Default::default() };
+        self.edit(|s| s.projects.push(item))?;
+        Ok(id)
+    }
+
+    /// Takes a project off the list. Its files stay as they are.
+    pub fn remove(&mut self, id: Uuid) -> Result<()> {
+        self.solution.project(id).ok_or(Error::NotFound(id))?;
+        self.edit(|s| s.projects.retain(|p| p.id != id))
+    }
+
+    /// Puts a project into a group (or none), before another project of the list or at its end.
+    pub fn move_project(&mut self, id: Uuid, group: Option<&str>, before: Option<Uuid>) -> Result<()> {
+        let mut projects = self.solution.projects.clone();
+        let at = |v: &[Item], id| v.iter().position(|p| p.id == id).ok_or(Error::NotFound(id));
+        if before == Some(id) {
+            return Err(Error::Invalid("a project can't be put before itself".into()));
+        }
+        let mut item = projects.remove(at(&projects, id)?);
+        item.group = group.map(str::to_owned);
+        let to = before.map_or(Ok(projects.len()), |b| at(&projects, b))?;
+        projects.insert(to, item);
+        self.edit(|s| s.projects = projects)
+    }
+
+    /// Adds a group and returns its id.
+    pub fn add_group(&mut self, name: &str, parent: Option<&str>) -> Result<String> {
+        let id = Uuid::now_v7().to_string();
+        let group = Group { id: id.clone(), name: name.into(), parent: parent.map(str::to_owned), unknown: Default::default() };
+        self.edit(|s| s.groups.push(group))?;
+        Ok(id)
+    }
+
+    /// Removes a group. What was in it moves to the group around it.
+    pub fn remove_group(&mut self, id: &str) -> Result<()> {
+        let Some(g) = self.solution.groups.iter().find(|g| g.id == id) else { return Err(Error::Invalid(format!("no group {id:?}"))) };
+        let up = g.parent.clone();
+        self.edit(|s| {
+            s.groups.retain(|g| g.id != id);
+            let inside = s.groups.iter_mut().map(|g| &mut g.parent).chain(s.projects.iter_mut().map(|p| &mut p.group));
+            inside.filter(|g| g.as_deref() == Some(id)).for_each(|g| g.clone_from(&up));
+        })
+    }
+
+    /// Where a project's manifest should be.
+    pub fn manifest_path(&self, item: &Item) -> PathBuf {
+        resolve(self.folder().unwrap_or(Path::new("")), &item.path)
+    }
+
+    /// Looks whether a project can be used.
+    pub fn state(&self, item: &Item) -> State {
+        if item.kind != DICTIONARY {
+            return State::UnknownKind;
+        }
+        match ManifestFile::open(&self.manifest_path(item)) {
+            Ok(f) if f.get().project_id == item.id => State::Available(Box::new(f.get().clone())),
+            Ok(f) => State::Other(f.get().project_id),
+            Err(Error::Io(_, e)) if e.kind() == std::io::ErrorKind::NotFound => State::Missing,
+            Err(e) => State::Unusable(e),
+        }
+    }
+
+    /// Saves changes to the Solution's file, unless another program changed it in the meantime.
+    pub fn save(&mut self) -> Result<()> {
+        match &mut self.file {
+            Some(f) => f.save(self.solution.clone()),
+            None => Err(Error::Invalid("the Solution has no file yet".into())),
+        }
+    }
+
+    /// Saves to a new file, from which the paths to the projects then start.
+    pub fn save_as(&mut self, path: &Path) -> Result<()> {
+        let path = absolute(path)?;
+        let mut s = self.solution.clone();
+        for p in &mut s.projects {
+            p.path = self.path_to(path.parent(), &self.manifest_path(p))?;
+        }
+        self.file = Some(Stored::create(&path, s.clone())?);
+        self.solution = s;
+        Ok(())
+    }
+
+    fn folder(&self) -> Option<&Path> {
+        self.path().and_then(Path::parent)
+    }
+
+    fn path_to(&self, folder: Option<&Path>, target: &Path) -> Result<String> {
+        relative(folder.unwrap_or(Path::new("")), target)
+    }
+}
+
+/// The absolute path, without `.` and `..`.
+fn absolute(p: &Path) -> Result<PathBuf> {
+    let a = std::path::absolute(p).map_err(|e| Error::Io(p.into(), e))?;
+    Ok(resolve(&a, ""))
+}

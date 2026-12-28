@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 odix-core.workspace = true
 odix-tools.workspace = true
+odix-project.workspace = true
 mdx.workspace = true
 anyhow.workspace = true
 clap.workspace = true

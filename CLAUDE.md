@@ -47,8 +47,9 @@ odix-core          reader: open, lookup/prefix/fuzzy/full-text, rendering, page 
 odix-build         writer; uses core
 mdx                standalone MDict MDX/MDD reader
 odix-tools         convert/build/export/merge/resources library; uses core, build, mdx
-odix-project       dictionary projects: manifest, SQLite database, undo; uses core, tools
-odix-cli           the odix-cli command; uses core, tools, mdx
+odix-project       dictionary projects: manifest, SQLite database, undo, import, build; uses core, tools
+odix-workspace     Solutions, lists of projects; uses project, tools
+odix-cli           the odix-cli command; uses core, tools, project, mdx
 odix-ffi           JNI (Android) + C API (Windows); uses core, tools
 odix-prefix-bench  benchmark binary; uses core, mdx
 ```
@@ -95,7 +96,11 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 
 ### Projects
 
-[docs/project-format.md](docs/project-format.md) is the contract for `odix-project`, the editable form of a dictionary; it also says what isn't implemented yet. The apps must not get SQLite: `odix-core`, `odix-tools` and `odix-ffi` never depend on `odix-project`, and CI checks this. The SQL in the document and `src/schema.sql` must be the same (a test compares them).
+[docs/project-format.md](docs/project-format.md) is the contract for `odix-project`, the editable form of a dictionary, and `odix-workspace`, Solutions; it also says what isn't implemented yet. The apps must not get SQLite: `odix-core`, `odix-tools` and `odix-ffi` never depend on `odix-project`, and CI checks this. The SQL in the document and `src/schema.sql` must be the same (a test compares them).
+
+- A project's build must equal what `convert` makes of the same source, except META `source.templates`; `crates/odix-project/tests/build.rs` compares every section. A new META field or section therefore has to reach projects too.
+- A build reads only its snapshot (`Snapshot` in [build.rs](crates/odix-project/src/build.rs)): the open read transaction and what was captured while the files stood still. Anything new it reads from the folder must be in that file list.
+- A project never knows about Solutions, and `odix-workspace` has no function that deletes or changes a project's files.
 
 ### Keys
 

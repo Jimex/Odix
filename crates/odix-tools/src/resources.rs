@@ -305,6 +305,28 @@ pub fn for_each_member(path: &Path, mut f: impl FnMut(&str, &[u8]) -> Result<()>
     }
 }
 
+/// The names [`for_each_member`] gives for a ZIP or a folder, without reading the files.
+pub fn member_names(path: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    match source_kind(path)? {
+        SourceKind::Folder => {
+            let mut files = Vec::new();
+            walk(path, &mut files)?;
+            out.extend(files.iter().map(|p| p.strip_prefix(path).unwrap().to_string_lossy().replace('\\', "/").nfc().collect::<String>()));
+        }
+        SourceKind::Zip => {
+            let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+            let za = zip::ZipArchive::new(std::io::BufReader::new(file)).with_context(|| format!("reading {}", path.display()))?;
+            out.extend(za.file_names().filter(|n| !n.ends_with(['/', '\\'])).map(|n| clean_path(n).nfc().collect::<String>()));
+        }
+        SourceKind::Mdd => for_each_member(path, |n, _| {
+            out.push(n.to_owned());
+            Ok(())
+        })?,
+    }
+    Ok(out)
+}
+
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let p = e?.path();

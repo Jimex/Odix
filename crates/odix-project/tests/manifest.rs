@@ -4,7 +4,7 @@ use std::path::Path;
 
 use odix_core::{CaseFold, ContentType};
 use odix_project::manifest::ManifestFile;
-use odix_project::{Error, Manifest, Uuid};
+use odix_project::{Document, Error, Manifest, Uuid};
 use serde_json::{json, Value};
 
 mod common;
@@ -80,6 +80,23 @@ fn files_that_cannot_be_understood_are_refused() {
     }
     for name in ["", "a/b", "..", "con", "x "] {
         assert!(matches!(with("/file_name", json!(name)), Err(Error::Invalid(_))), "{name:?}");
+    }
+    // Each profile needs a folder, also where case doesn't matter.
+    let profile = |names: &[&str]| {
+        let mut v = base.clone();
+        v["profiles"] = names.iter().map(|n| (n.to_string(), base["profiles"]["draft"].clone())).collect();
+        parse(&v)
+    };
+    for bad in [&["a/b"][..], &["Draft", "draft"], &[".new"], &[""]] {
+        assert!(matches!(profile(bad), Err(Error::Invalid(_))), "{bad:?}");
+    }
+    profile(&["草稿", "for print"]).unwrap();
+    let mut v = base.clone();
+    v["dictionary"]["content"] = json!("html-compact");
+    assert!(matches!(parse(&v), Err(Error::Invalid(_))), "no styles");
+    for (n, open, good) in [("1", "<b>", true), ("x", "<b>", false), ("01", "<b>", false), ("1", "a\nb", false)] {
+        v["dictionary"]["compact_styles"] = json!({ n: [open, ""] });
+        assert_eq!(parse(&v).is_ok(), good, "{n} {open:?}");
     }
     for path in ["media/set 1", "词典.res.zip", "console", ".hidden"] {
         with("/resources/0/path", json!(path)).unwrap();
