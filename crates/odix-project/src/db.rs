@@ -1,0 +1,792 @@
+//! The project database, `data/project.db`: entries, redirects and their history.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use odix_core::NormProfile;
+use odix_tools::job::{Job, Meter, Phase};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::error::{Error, Result};
+use crate::text::BodyRules;
+
+const SCHEMA: &str = include_str!("schema.sql");
+const APPLICATION_ID: i64 = 0x4F445850;
+const USER_VERSION: u32 = 1;
+
+/// Added to `seq` while several rows move, so that no two are ever the same (see "Order").
+const LIFT: i64 = 1 << 40;
+/// Shorter texts are stored as they are.
+const COMPRESS_FROM: usize = 256;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum EntryStatus {
+    #[default]
+    None,
+    Draft,
+    NeedsReview,
+    Done,
+}
+
+impl EntryStatus {
+    fn from_db(n: i64) -> Result<EntryStatus> {
+        [EntryStatus::None, EntryStatus::Draft, EntryStatus::NeedsReview, EntryStatus::Done].get(n as usize).copied().ok_or_else(|| Error::Corrupt(format!("unknown entry status {n}")))
+    }
+}
+
+/// An entry that isn't deleted, without its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub uid: Uuid,
+    pub headword: String,
+    /// For lists only; stale while [`Database::is_stale`].
+    pub norm_key: String,
+    pub status: EntryStatus,
+    pub body_hash: [u8; 8],
+    /// When the entry itself was last changed, in Unix time, ms. Moving it doesn't count.
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Every entry of this headword, also ones added later.
+    Headword(String),
+    /// This entry alone, also when it is renamed.
+    Entry(Uuid),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Redirect {
+    pub uid: Uuid,
+    pub key: String,
+    pub norm_key: String,
+    pub target: Target,
+    pub updated_at: i64,
+}
+
+/// One change to a project. The caller makes the `uid` of what it adds, with [`Uuid::now_v7`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Edit {
+    /// Goes last among the entries of its headword.
+    AddEntry { uid: Uuid, headword: String, text: String, status: EntryStatus },
+    SetText { uid: Uuid, text: String },
+    /// Goes last among the entries of the new headword.
+    Rename { uid: Uuid, headword: String },
+    SetStatus { uid: Uuid, status: EntryStatus },
+    DeleteEntry { uid: Uuid },
+    /// Gives all entries of a headword a new order; each must be named once.
+    Reorder { headword: String, order: Vec<Uuid> },
+    AddRedirect { uid: Uuid, key: String, target: Target },
+    SetRedirect { uid: Uuid, key: String, target: Target },
+    DeleteRedirect { uid: Uuid },
+}
+
+/// An open project database.
+pub struct Database {
+    conn: Connection,
+    writable: bool,
+    /// The manifest's rules.
+    keys: NormProfile,
+    body: BodyRules,
+}
+
+impl Database {
+    /// Makes a new, empty database.
+    pub(crate) fn create(path: &Path, project_id: Uuid, keys: NormProfile, body: BodyRules) -> Result<Database> {
+        let mut conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        tx.execute_batch(SCHEMA)?;
+        for (k, v) in [("project_id", project_id.to_string()), ("revision", "0".into()), ("modified", String::new()), ("key_rules", json(&keys)), ("body_rules", json(&body))] {
+            tx.execute("INSERT INTO info (key, value) VALUES (?1, ?2)", (k, v))?;
+        }
+        tx.commit()?;
+        Ok(Database { conn, writable: true, keys, body })
+    }
+
+    /// Opens a database after checking that it belongs to the project. Changes nothing.
+    pub(crate) fn open(path: &Path, project_id: Uuid, keys: NormProfile, body: BodyRules, writable: bool) -> Result<Database> {
+        let mode = if writable { OpenFlags::SQLITE_OPEN_READ_WRITE } else { OpenFlags::SQLITE_OPEN_READ_ONLY };
+        let conn = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        let pragma = |name| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+        let not = |why: &str| Error::NotAProject(path.into(), why.into());
+        let app = pragma("application_id").map_err(|e| match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::NotADatabase) => not("it is not a database"),
+            _ => e.into(),
+        })?;
+        if app != APPLICATION_ID {
+            return Err(not("it is another program's database"));
+        }
+        match pragma("user_version")? {
+            v if v > USER_VERSION as i64 => return Err(Error::Newer(path.into(), v as u32, USER_VERSION)),
+            v if v < USER_VERSION as i64 => return Err(Error::Corrupt(format!("unknown format version {v}"))),
+            _ => {}
+        }
+        conn.pragma_update(None, "foreign_keys", true)?;
+        let db = Database { conn, writable, keys, body };
+        let id = db.info("project_id")?;
+        if id != project_id.to_string() {
+            return Err(Error::OtherProject(path.into(), id, project_id));
+        }
+        Ok(db)
+    }
+
+    fn info(&self, key: &str) -> Result<String> {
+        info(&self.conn, key)
+    }
+
+    /// Goes up by one with every change of the database.
+    pub fn revision(&self) -> Result<u64> {
+        let v = self.info("revision")?;
+        v.parse().map_err(|_| Error::Corrupt(format!("revision is {v:?}")))
+    }
+
+    /// Time of the last change that reaches the built file, in ISO 8601; empty when there was none.
+    pub fn modified(&self) -> Result<String> {
+        self.info("modified")
+    }
+
+    /// Whether the stored keys or hashes were made by other rules than the manifest's. Opening
+    /// for writing puts that right.
+    pub fn is_stale(&self) -> Result<bool> {
+        Ok(stored::<NormProfile>(&self.conn, "key_rules")?.as_ref() != Some(&self.keys) || stored::<BodyRules>(&self.conn, "body_rules")?.as_ref() != Some(&self.body))
+    }
+
+    /// Takes over the manifest's rules, computing keys and hashes again if they were made by others.
+    pub(crate) fn set_rules(&mut self, keys: NormProfile, body: BodyRules, job: &dyn Job) -> Result<()> {
+        let tx = write(&mut self.conn, self.writable)?;
+        let mut changed = false;
+        if stored::<NormProfile>(&tx, "key_rules")?.as_ref() != Some(&keys) {
+            rekey(&tx, &keys, job)?;
+            set_info(&tx, "key_rules", &json(&keys))?;
+            changed = true;
+        }
+        if stored::<BodyRules>(&tx, "body_rules")?.as_ref() != Some(&body) {
+            rehash(&tx, &body, job)?;
+            set_info(&tx, "body_rules", &json(&body))?;
+            changed = true;
+        }
+        if changed {
+            next_revision(&tx)?;
+            tx.commit()?;
+        }
+        (self.keys, self.body) = (keys, body);
+        Ok(())
+    }
+
+    /// How many entries and redirects there are, without deleted ones.
+    pub fn counts(&self) -> Result<(u64, u64)> {
+        let count = |t| self.conn.query_row(&format!("SELECT count(*) FROM {t} WHERE deleted_at IS NULL"), [], |r| r.get::<_, i64>(0));
+        Ok((count("entry")? as u64, count("redirect")? as u64))
+    }
+
+    pub fn entry(&self, uid: Uuid) -> Result<Option<Entry>> {
+        self.conn.prepare_cached(&format!("{ENTRY} AND uid = ?1"))?.query_row([uid.as_bytes()], read_entry).optional()?.transpose()
+    }
+
+    /// The entries of a headword, spelled exactly like this, in the author's order.
+    pub fn entries_of(&self, headword: &str) -> Result<Vec<Entry>> {
+        self.conn.prepare_cached(&format!("{ENTRY} AND headword = ?1 ORDER BY seq"))?.query_map([headword], read_entry)?.map(|e| e?).collect()
+    }
+
+    /// Calls `f` for every entry, in list order: by key, headword and the author's order.
+    pub fn for_each_entry(&self, f: &mut dyn FnMut(Entry) -> Result<()>) -> Result<()> {
+        let mut s = self.conn.prepare(&format!("{ENTRY} ORDER BY norm_key, headword, seq"))?;
+        for e in s.query_map([], read_entry)? {
+            f(e??)?;
+        }
+        Ok(())
+    }
+
+    /// An entry's text as the author typed it.
+    pub fn text(&self, uid: Uuid) -> Result<Option<String>> {
+        let t: Option<Text> = self.conn.prepare_cached("SELECT codec, data FROM entry_body JOIN entry ON entry.id = entry_id WHERE uid = ?1 AND deleted_at IS NULL")?.query_row([uid.as_bytes()], read_text).optional()?;
+        t.map(|t| t.decode()).transpose()
+    }
+
+    pub fn redirect(&self, uid: Uuid) -> Result<Option<Redirect>> {
+        self.conn.prepare_cached(&format!("{REDIRECT} AND uid = ?1"))?.query_row([uid.as_bytes()], read_redirect).optional()?.transpose()
+    }
+
+    /// Calls `f` for every redirect, in the order they were made.
+    pub fn for_each_redirect(&self, f: &mut dyn FnMut(Redirect) -> Result<()>) -> Result<()> {
+        let mut s = self.conn.prepare(&format!("{REDIRECT} ORDER BY id"))?;
+        for r in s.query_map([], read_redirect)? {
+            f(r??)?;
+        }
+        Ok(())
+    }
+
+    /// Makes all the changes or, if one fails, none. Together they are undone as one step, shown
+    /// under `label`. Returns whether anything changed.
+    pub fn apply(&mut self, label: &str, edits: &[Edit]) -> Result<bool> {
+        let tx = write(&mut self.conn, self.writable)?;
+        // A new change ends what could be redone.
+        tx.execute("DELETE FROM change_set WHERE undone = 1", [])?;
+        let now = now_ms();
+        tx.execute("INSERT INTO change_set (label, at) VALUES (?1, ?2)", params![label, now])?;
+        let mut c = Changes { set: tx.last_insert_rowid(), tx: &tx, keys: &self.keys, body: &self.body, now, seen: HashMap::new(), built: false };
+        for e in edits {
+            c.edit(e)?;
+        }
+        // Without a change this also takes back the two statements above.
+        if c.seen.is_empty() {
+            return Ok(false);
+        }
+        let built = c.built;
+        finish(tx, built)?;
+        Ok(true)
+    }
+
+    /// The label of the step [`Database::undo`] would undo.
+    pub fn undo_label(&self) -> Result<Option<String>> {
+        Ok(next_set(&self.conn, false)?.map(|s| s.1))
+    }
+
+    /// The label of the step [`Database::redo`] would make again.
+    pub fn redo_label(&self) -> Result<Option<String>> {
+        Ok(next_set(&self.conn, true)?.map(|s| s.1))
+    }
+
+    /// Undoes the newest step that isn't undone; false when there is none.
+    pub fn undo(&mut self) -> Result<bool> {
+        self.swap(false)
+    }
+
+    /// Makes the step undone last again; false when there is none.
+    pub fn redo(&mut self) -> Result<bool> {
+        self.swap(true)
+    }
+
+    fn swap(&mut self, undone: bool) -> Result<bool> {
+        let tx = write(&mut self.conn, self.writable)?;
+        let Some((set, _)) = next_set(&tx, undone)? else { return Ok(false) };
+        let built = swap_set(&tx, set, &self.keys, &self.body)?;
+        tx.execute("UPDATE change_set SET undone = ?2 WHERE id = ?1", params![set, !undone])?;
+        finish(tx, built)?;
+        Ok(true)
+    }
+}
+
+const ENTRY: &str = "SELECT uid, headword, norm_key, status, body_hash, updated_at FROM entry WHERE deleted_at IS NULL";
+const REDIRECT: &str = "SELECT uid, key, norm_key, target, target_uid, updated_at FROM redirect WHERE deleted_at IS NULL";
+
+fn read_entry(r: &Row) -> rusqlite::Result<Result<Entry>> {
+    let status = EntryStatus::from_db(r.get(3)?);
+    let (uid, headword, norm_key, body_hash, updated_at) = (uid_at(r, 0)?, r.get(1)?, r.get(2)?, r.get(4)?, r.get(5)?);
+    Ok(status.map(|status| Entry { uid, headword, norm_key, status, body_hash, updated_at }))
+}
+
+fn read_redirect(r: &Row) -> rusqlite::Result<Result<Redirect>> {
+    let (uid, target_uid) = (uid_at(r, 0)?, r.get::<_, Option<[u8; 16]>>(4)?);
+    let target = match (r.get(3)?, target_uid) {
+        (Some(h), None) => Target::Headword(h),
+        (None, Some(u)) => Target::Entry(Uuid::from_bytes(u)),
+        _ => return Ok(Err(Error::Corrupt(format!("redirect {uid} has no single target")))),
+    };
+    Ok(Ok(Redirect { uid, key: r.get(1)?, norm_key: r.get(2)?, target, updated_at: r.get(5)? }))
+}
+
+fn uid_at(r: &Row, i: usize) -> rusqlite::Result<Uuid> {
+    r.get(i).map(Uuid::from_bytes)
+}
+
+/// A text as it is stored.
+struct Text {
+    codec: i64,
+    data: Vec<u8>,
+}
+
+fn read_text(r: &Row) -> rusqlite::Result<Text> {
+    Ok(Text { codec: r.get(0)?, data: r.get(1)? })
+}
+
+impl Text {
+    fn encode(s: &str) -> Text {
+        if s.len() >= COMPRESS_FROM {
+            if let Ok(z) = zstd::bulk::compress(s.as_bytes(), 3) {
+                if z.len() < s.len() {
+                    return Text { codec: 1, data: z };
+                }
+            }
+        }
+        Text { codec: 0, data: s.as_bytes().to_vec() }
+    }
+
+    fn decode(&self) -> Result<String> {
+        let bytes = match self.codec {
+            0 => self.data.clone(),
+            1 => zstd::decode_all(&self.data[..]).map_err(|e| Error::Corrupt(format!("an entry's text: {e}")))?,
+            c => return Err(Error::Corrupt(format!("unknown text codec {c}"))),
+        };
+        String::from_utf8(bytes).map_err(|_| Error::Corrupt("an entry's text is not UTF-8".into()))
+    }
+
+    fn load(c: &Connection, entry: i64) -> Result<Option<Text>> {
+        Ok(c.prepare_cached("SELECT codec, data FROM entry_body WHERE entry_id = ?1")?.query_row([entry], read_text).optional()?)
+    }
+
+    fn store(&self, c: &Connection, entry: i64) -> Result<()> {
+        c.prepare_cached("INSERT OR REPLACE INTO entry_body (entry_id, codec, data) VALUES (?1, ?2, ?3)")?.execute(params![entry, self.codec, self.data])?;
+        Ok(())
+    }
+}
+
+/// A row of `entry` as the history keeps it. `norm_key` is left out: it is computed again, since
+/// the key rules may have changed in the meantime.
+#[derive(Serialize, Deserialize, Clone)]
+struct EntryRow {
+    id: i64,
+    headword: String,
+    seq: i64,
+    status: i64,
+    #[serde(with = "hash_hex")]
+    body_hash: [u8; 8],
+    updated_at: i64,
+    deleted_at: Option<i64>,
+}
+
+/// A row of `redirect`, likewise.
+#[derive(Serialize, Deserialize, Clone)]
+struct RedirectRow {
+    id: i64,
+    key: String,
+    target: Option<String>,
+    target_uid: Option<uuid::fmt::Simple>,
+    updated_at: i64,
+    deleted_at: Option<i64>,
+}
+
+mod hash_hex {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(h: &[u8; 8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{:016x}", u64::from_be_bytes(*h)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 8], D::Error> {
+        u64::from_str_radix(&String::deserialize(d)?, 16).map(u64::to_be_bytes).map_err(D::Error::custom)
+    }
+}
+
+impl EntryRow {
+    fn load(c: &Connection, uid: Uuid) -> Result<Option<EntryRow>> {
+        let row = |r: &Row| Ok(EntryRow { id: r.get(0)?, headword: r.get(1)?, seq: r.get(2)?, status: r.get(3)?, body_hash: r.get(4)?, updated_at: r.get(5)?, deleted_at: r.get(6)? });
+        Ok(c.prepare_cached("SELECT id, headword, seq, status, body_hash, updated_at, deleted_at FROM entry WHERE uid = ?1")?.query_row([uid.as_bytes()], row).optional()?)
+    }
+
+    fn store(&self, c: &Connection, uid: Uuid, keys: &NormProfile) -> Result<()> {
+        c.prepare_cached(
+            "INSERT INTO entry (id, uid, headword, norm_key, seq, status, body_hash, updated_at, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (uid) DO UPDATE SET headword = ?3, norm_key = ?4, seq = ?5, status = ?6, body_hash = ?7, updated_at = ?8, deleted_at = ?9",
+        )?
+        .execute(params![self.id, uid.as_bytes(), self.headword, keys.normalize(&self.headword), self.seq, self.status, self.body_hash, self.updated_at, self.deleted_at])?;
+        Ok(())
+    }
+}
+
+impl RedirectRow {
+    fn load(c: &Connection, uid: Uuid) -> Result<Option<RedirectRow>> {
+        let row = |r: &Row| Ok(RedirectRow { id: r.get(0)?, key: r.get(1)?, target: r.get(2)?, target_uid: r.get::<_, Option<[u8; 16]>>(3)?.map(|u| Uuid::from_bytes(u).simple()), updated_at: r.get(4)?, deleted_at: r.get(5)? });
+        Ok(c.prepare_cached("SELECT id, key, target, target_uid, updated_at, deleted_at FROM redirect WHERE uid = ?1")?.query_row([uid.as_bytes()], row).optional()?)
+    }
+
+    fn store(&self, c: &Connection, uid: Uuid, keys: &NormProfile) -> Result<()> {
+        let target_uid = self.target_uid.map(|u| *u.as_uuid().as_bytes());
+        c.prepare_cached(
+            "INSERT INTO redirect (id, uid, key, norm_key, target, target_uid, updated_at, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (uid) DO UPDATE SET key = ?3, norm_key = ?4, target = ?5, target_uid = ?6, updated_at = ?7, deleted_at = ?8",
+        )?
+        .execute(params![self.id, uid.as_bytes(), self.key, keys.normalize(&self.key), self.target, target_uid, self.updated_at, self.deleted_at])?;
+        Ok(())
+    }
+
+    fn set_target(&mut self, t: &Target) {
+        (self.target, self.target_uid) = match t {
+            Target::Headword(h) => (Some(h.clone()), None),
+            Target::Entry(u) => (None, Some(u.simple())),
+        };
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Entry = 0,
+    Redirect = 1,
+}
+
+/// One change set being made.
+struct Changes<'a> {
+    tx: &'a Transaction<'a>,
+    set: i64,
+    keys: &'a NormProfile,
+    body: &'a BodyRules,
+    now: i64,
+    /// The rows with an item in this set, and whether the item needs no earlier text any more.
+    seen: HashMap<(Kind, Uuid), bool>,
+    /// Something changed that reaches the built file.
+    built: bool,
+}
+
+impl Changes<'_> {
+    fn edit(&mut self, e: &Edit) -> Result<()> {
+        match e {
+            Edit::AddEntry { uid, headword, text, status } => {
+                check_word("headword", headword)?;
+                if self.seen.contains_key(&(Kind::Entry, *uid)) || EntryRow::load(self.tx, *uid)?.is_some() {
+                    return Err(Error::Invalid(format!("there already is an entry {uid}")));
+                }
+                self.remember(Kind::Entry, *uid, None)?;
+                let row = EntryRow { id: self.next_id("entry")?, headword: headword.clone(), seq: self.last_seq(headword)?, status: *status as i64, body_hash: self.body.hash(text), updated_at: self.now, deleted_at: None };
+                row.store(self.tx, *uid, self.keys)?;
+                Text::encode(text).store(self.tx, row.id)?;
+                self.built = true;
+            }
+            Edit::SetText { uid, text } => {
+                let mut row = self.live(*uid)?;
+                let old = Text::load(self.tx, row.id)?.ok_or_else(|| Error::Corrupt(format!("entry {uid} has no text")))?;
+                if old.decode()? == *text {
+                    return Ok(());
+                }
+                self.remember_entry(*uid, &row)?;
+                self.remember_text(*uid, &old)?;
+                (row.body_hash, row.updated_at) = (self.body.hash(text), self.now);
+                row.store(self.tx, *uid, self.keys)?;
+                Text::encode(text).store(self.tx, row.id)?;
+                self.built = true;
+            }
+            Edit::Rename { uid, headword } => {
+                check_word("headword", headword)?;
+                let mut row = self.live(*uid)?;
+                if row.headword == *headword {
+                    return Ok(());
+                }
+                self.remember_entry(*uid, &row)?;
+                (row.headword, row.seq, row.updated_at) = (headword.clone(), self.last_seq(headword)?, self.now);
+                row.store(self.tx, *uid, self.keys)?;
+                self.built = true;
+            }
+            Edit::SetStatus { uid, status } => {
+                let mut row = self.live(*uid)?;
+                if row.status == *status as i64 {
+                    return Ok(());
+                }
+                self.remember_entry(*uid, &row)?;
+                (row.status, row.updated_at) = (*status as i64, self.now);
+                row.store(self.tx, *uid, self.keys)?;
+            }
+            Edit::DeleteEntry { uid } => {
+                let mut row = self.live(*uid)?;
+                self.remember_entry(*uid, &row)?;
+                // From here on only the history has the text.
+                if let Some(t) = Text::load(self.tx, row.id)? {
+                    self.remember_text(*uid, &t)?;
+                }
+                self.tx.execute("DELETE FROM entry_body WHERE entry_id = ?1", [row.id])?;
+                (row.updated_at, row.deleted_at) = (self.now, Some(self.now));
+                row.store(self.tx, *uid, self.keys)?;
+                self.built = true;
+            }
+            Edit::Reorder { headword, order } => self.reorder(headword, order)?,
+            Edit::AddRedirect { uid, key, target } => {
+                check_word("redirect key", key)?;
+                if self.seen.contains_key(&(Kind::Redirect, *uid)) || RedirectRow::load(self.tx, *uid)?.is_some() {
+                    return Err(Error::Invalid(format!("there already is a redirect {uid}")));
+                }
+                self.check_target(target)?;
+                self.remember(Kind::Redirect, *uid, None)?;
+                let mut row = RedirectRow { id: self.next_id("redirect")?, key: key.clone(), target: None, target_uid: None, updated_at: self.now, deleted_at: None };
+                row.set_target(target);
+                row.store(self.tx, *uid, self.keys)?;
+                self.built = true;
+            }
+            Edit::SetRedirect { uid, key, target } => {
+                let old = self.live_redirect(*uid)?;
+                let mut row = old.clone();
+                row.key = key.clone();
+                row.set_target(target);
+                let same_target = row.target == old.target && row.target_uid == old.target_uid;
+                if same_target && row.key == old.key {
+                    return Ok(());
+                }
+                // One that leads nowhere may keep doing so while its key is corrected.
+                if !same_target {
+                    self.check_target(target)?;
+                }
+                check_word("redirect key", key)?;
+                self.remember(Kind::Redirect, *uid, Some(json(&old)))?;
+                row.updated_at = self.now;
+                row.store(self.tx, *uid, self.keys)?;
+                self.built = true;
+            }
+            Edit::DeleteRedirect { uid } => {
+                let mut row = self.live_redirect(*uid)?;
+                self.remember(Kind::Redirect, *uid, Some(json(&row)))?;
+                (row.updated_at, row.deleted_at) = (self.now, Some(self.now));
+                row.store(self.tx, *uid, self.keys)?;
+                self.built = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn reorder(&mut self, headword: &str, order: &[Uuid]) -> Result<()> {
+        let mut now = Vec::new();
+        for u in self.tx.prepare_cached("SELECT uid FROM entry WHERE headword = ?1 AND deleted_at IS NULL ORDER BY seq")?.query_map([headword], |r| uid_at(r, 0))? {
+            now.push(u?);
+        }
+        if now == order {
+            return Ok(());
+        }
+        let named: HashSet<&Uuid> = order.iter().collect();
+        if order.len() != now.len() || named.len() != now.len() || !now.iter().all(|u| named.contains(u)) {
+            return Err(Error::Invalid(format!("the new order of {headword:?} must name each of its {} entries once", now.len())));
+        }
+        let mut rows = Vec::with_capacity(order.len());
+        for (i, &uid) in order.iter().enumerate() {
+            let row = self.live(uid)?;
+            if row.seq != i as i64 {
+                self.remember_entry(uid, &row)?;
+                rows.push((uid, EntryRow { seq: i as i64, ..row }));
+            }
+        }
+        for (_, r) in &rows {
+            lift(self.tx, r.id)?;
+        }
+        for (uid, r) in &rows {
+            r.store(self.tx, *uid, self.keys)?;
+        }
+        self.built = true;
+        Ok(())
+    }
+
+    fn live(&self, uid: Uuid) -> Result<EntryRow> {
+        EntryRow::load(self.tx, uid)?.filter(|r| r.deleted_at.is_none()).ok_or(Error::NotFound(uid))
+    }
+
+    fn live_redirect(&self, uid: Uuid) -> Result<RedirectRow> {
+        RedirectRow::load(self.tx, uid)?.filter(|r| r.deleted_at.is_none()).ok_or(Error::NotFound(uid))
+    }
+
+    /// A headword may be one that doesn't exist yet; an entry must exist.
+    fn check_target(&self, t: &Target) -> Result<()> {
+        match t {
+            Target::Headword(h) => check_word("redirect target", h),
+            Target::Entry(u) => self.live(*u).map(|_| ()),
+        }
+    }
+
+    /// The place after the last live entry of a headword.
+    fn last_seq(&self, headword: &str) -> Result<i64> {
+        Ok(self.tx.prepare_cached("SELECT ifnull(max(seq) + 1, 0) FROM entry WHERE headword = ?1 AND deleted_at IS NULL")?.query_row([headword], |r| r.get(0))?)
+    }
+
+    fn next_id(&self, table: &str) -> Result<i64> {
+        Ok(self.tx.prepare_cached(&format!("SELECT ifnull(max(id), 0) + 1 FROM {table}"))?.query_row([], |r| r.get(0))?)
+    }
+
+    /// Keeps the state a row had before this set, once.
+    fn remember(&mut self, kind: Kind, uid: Uuid, row: Option<String>) -> Result<()> {
+        if !self.seen.contains_key(&(kind, uid)) {
+            let ord = self.seen.len() as i64;
+            self.tx.prepare_cached("INSERT INTO change_item (set_id, ord, kind, uid, row) VALUES (?1, ?2, ?3, ?4, ?5)")?.execute(params![self.set, ord, kind as i64, uid.as_bytes(), row])?;
+            // A row that didn't exist had no text either.
+            self.seen.insert((kind, uid), row.is_none());
+        }
+        Ok(())
+    }
+
+    fn remember_entry(&mut self, uid: Uuid, row: &EntryRow) -> Result<()> {
+        self.remember(Kind::Entry, uid, Some(json(row)))
+    }
+
+    /// Adds the text an entry had before this set to its item, once.
+    fn remember_text(&mut self, uid: Uuid, t: &Text) -> Result<()> {
+        if self.seen.insert((Kind::Entry, uid), true) == Some(false) {
+            self.tx.prepare_cached("UPDATE change_item SET codec = ?3, body = ?4 WHERE set_id = ?1 AND kind = 0 AND uid = ?2")?.execute(params![self.set, uid.as_bytes(), t.codec, t.data])?;
+        }
+        Ok(())
+    }
+}
+
+/// Swaps every item of a change set with its row. Returns whether that reaches the built file.
+fn swap_set(tx: &Transaction, set: i64, keys: &NormProfile, body: &BodyRules) -> Result<bool> {
+    // An item may bring back an entry after the redirect that leads to it.
+    tx.pragma_update(None, "defer_foreign_keys", true)?;
+    let mut entries: Vec<(i64, Uuid, Option<EntryRow>, Option<EntryRow>)> = Vec::new();
+    let mut redirects: Vec<(i64, Uuid, Option<RedirectRow>, Option<RedirectRow>)> = Vec::new();
+    {
+        let mut s = tx.prepare("SELECT ord, kind, uid, row FROM change_item WHERE set_id = ?1 ORDER BY ord")?;
+        let mut rows = s.query([set])?;
+        while let Some(r) = rows.next()? {
+            let (ord, uid, row): (i64, _, Option<String>) = (r.get(0)?, uid_at(r, 2)?, r.get(3)?);
+            match r.get::<_, i64>(1)? {
+                0 => entries.push((ord, uid, history(row)?, EntryRow::load(tx, uid)?)),
+                1 => redirects.push((ord, uid, history(row)?, RedirectRow::load(tx, uid)?)),
+                k => return Err(Error::Corrupt(format!("unknown kind of change {k}"))),
+            }
+        }
+    }
+    let mut built = !redirects.is_empty();
+    for (ord, uid, other, now) in redirects {
+        match &other {
+            Some(o) => o.store(tx, uid, keys)?,
+            None => drop(tx.execute("DELETE FROM redirect WHERE uid = ?1", [uid.as_bytes()])?),
+        }
+        tx.prepare_cached("UPDATE change_item SET row = ?3 WHERE set_id = ?1 AND ord = ?2")?.execute(params![set, ord, now.as_ref().map(json)])?;
+    }
+    for row in entries.iter().filter_map(|e| e.3.as_ref()) {
+        lift(tx, row.id)?;
+    }
+    for (ord, uid, other, now) in entries {
+        let mut text: Option<Text> = tx.prepare_cached("SELECT codec, body FROM change_item WHERE set_id = ?1 AND ord = ?2 AND codec IS NOT NULL")?.query_row([set, ord], read_text).optional()?;
+        let keep = other.as_ref().is_some_and(|o| o.deleted_at.is_none()) && text.is_none();
+        // The text the row has now, if the swap takes it away.
+        let old = match &now {
+            Some(n) if !keep => Text::load(tx, n.id)?,
+            _ => None,
+        };
+        let place = |r: &EntryRow| (r.headword.clone(), r.seq, r.deleted_at);
+        built |= !keep || other.as_ref().map(place) != now.as_ref().map(place);
+        match other {
+            Some(mut o) => {
+                if let Some(t) = &text {
+                    o.body_hash = body.hash(&t.decode()?);
+                } else if keep {
+                    // The hash of the text that stays, which newer rules may have changed.
+                    o.body_hash = now.as_ref().filter(|n| n.deleted_at.is_none()).ok_or_else(|| Error::Corrupt(format!("the history has no text for entry {uid}")))?.body_hash;
+                }
+                o.store(tx, uid, keys)?;
+                match text.take() {
+                    Some(t) => t.store(tx, o.id)?,
+                    None if keep => {}
+                    None => drop(tx.execute("DELETE FROM entry_body WHERE entry_id = ?1", [o.id])?),
+                }
+            }
+            None => drop(tx.execute("DELETE FROM entry WHERE uid = ?1", [uid.as_bytes()])?),
+        }
+        let (codec, data) = old.map_or((None, None), |t| (Some(t.codec), Some(t.data)));
+        tx.prepare_cached("UPDATE change_item SET row = ?3, codec = ?4, body = ?5 WHERE set_id = ?1 AND ord = ?2")?.execute(params![set, ord, now.as_ref().map(json), codec, data])?;
+    }
+    Ok(built)
+}
+
+/// Computes every key again, deleted rows' too.
+fn rekey(tx: &Transaction, keys: &NormProfile, job: &dyn Job) -> Result<()> {
+    let total: i64 = tx.query_row("SELECT (SELECT count(*) FROM entry) + (SELECT count(*) FROM redirect)", [], |r| r.get(0))?;
+    let mut m = Meter::new(job, Phase::Keys, Some(total as u64))?;
+    for (table, column) in [("entry", "headword"), ("redirect", "key")] {
+        let mut update = tx.prepare(&format!("UPDATE {table} SET norm_key = ?2 WHERE id = ?1 AND norm_key <> ?2"))?;
+        by_id(tx, &format!("SELECT id, {column} FROM {table} WHERE id > ?1 ORDER BY id LIMIT 1000"), &mut |id, r| {
+            update.execute(params![id, keys.normalize(&r.get::<_, String>(1)?)])?;
+            Ok(m.add(1)?)
+        })?;
+    }
+    m.finish();
+    Ok(())
+}
+
+/// Computes the hash of every entry that has a text again.
+fn rehash(tx: &Transaction, body: &BodyRules, job: &dyn Job) -> Result<()> {
+    let total: i64 = tx.query_row("SELECT count(*) FROM entry_body", [], |r| r.get(0))?;
+    let mut m = Meter::new(job, Phase::Read, Some(total as u64))?;
+    let mut update = tx.prepare("UPDATE entry SET body_hash = ?2 WHERE id = ?1")?;
+    by_id(tx, "SELECT entry_id, codec, data FROM entry_body WHERE entry_id > ?1 ORDER BY entry_id LIMIT 200", &mut |id, r| {
+        let t = Text { codec: r.get(1)?, data: r.get(2)? };
+        update.execute(params![id, body.hash(&t.decode()?)])?;
+        Ok(m.add(1)?)
+    })?;
+    m.finish();
+    Ok(())
+}
+
+/// Reads a table in parts by id, so that `f` never changes rows a running query still reads.
+fn by_id(tx: &Transaction, sql: &str, f: &mut dyn FnMut(i64, &Row) -> Result<()>) -> Result<()> {
+    let mut s = tx.prepare(sql)?;
+    let mut last = i64::MIN;
+    loop {
+        let from = last;
+        let mut rows = s.query([from])?;
+        while let Some(r) = rows.next()? {
+            last = r.get(0)?;
+            f(last, r)?;
+        }
+        if last == from {
+            return Ok(());
+        }
+    }
+}
+
+/// Moves a row out of the way of others that will get its place.
+fn lift(tx: &Transaction, id: i64) -> Result<()> {
+    tx.prepare_cached("UPDATE entry SET seq = seq + ?2 WHERE id = ?1 AND deleted_at IS NULL")?.execute([id, LIFT])?;
+    Ok(())
+}
+
+/// The change set to undo (the newest that isn't undone) or to redo (the oldest that is).
+fn next_set(c: &Connection, undone: bool) -> Result<Option<(i64, String)>> {
+    let sql = if undone { "SELECT id, label FROM change_set WHERE undone = 1 ORDER BY id LIMIT 1" } else { "SELECT id, label FROM change_set WHERE undone = 0 ORDER BY id DESC LIMIT 1" };
+    Ok(c.prepare_cached(sql)?.query_row([], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+}
+
+fn write(conn: &mut Connection, writable: bool) -> Result<Transaction<'_>> {
+    if !writable {
+        return Err(Error::ReadOnly);
+    }
+    Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
+fn finish(tx: Transaction, built: bool) -> Result<()> {
+    if built {
+        set_info(&tx, "modified", &odix_tools::now_iso8601())?;
+    }
+    next_revision(&tx)?;
+    Ok(tx.commit()?)
+}
+
+fn next_revision(tx: &Transaction) -> Result<()> {
+    tx.execute("UPDATE info SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'revision'", [])?;
+    Ok(())
+}
+
+fn info(c: &Connection, key: &str) -> Result<String> {
+    c.prepare_cached("SELECT value FROM info WHERE key = ?1")?.query_row([key], |r| r.get(0)).optional()?.ok_or_else(|| Error::Corrupt(format!("{key} is missing")))
+}
+
+fn set_info(c: &Connection, key: &str, value: &str) -> Result<()> {
+    c.execute("UPDATE info SET value = ?2 WHERE key = ?1", [key, value])?;
+    Ok(())
+}
+
+/// Rules kept in `info`; `None` when this version can't read them, which makes them others.
+fn stored<T: for<'a> Deserialize<'a>>(c: &Connection, key: &str) -> Result<Option<T>> {
+    Ok(serde_json::from_str(&info(c, key)?).ok())
+}
+
+fn history<T: for<'a> Deserialize<'a>>(row: Option<String>) -> Result<Option<T>> {
+    row.map(|r| serde_json::from_str(&r).map_err(|e| Error::Corrupt(format!("history: {e}")))).transpose()
+}
+
+fn json<T: Serialize>(v: &T) -> String {
+    serde_json::to_string(v).expect("rows and rules are always JSON")
+}
+
+/// Refuses headwords and keys nobody could look up or write in source text.
+fn check_word(what: &str, s: &str) -> Result<()> {
+    if s.trim().is_empty() {
+        return Err(Error::Invalid(format!("the {what} is empty")));
+    }
+    if s.contains(char::is_control) {
+        return Err(Error::Invalid(format!("the {what} {s:?} contains a line break or another control character")));
+    }
+    Ok(())
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}

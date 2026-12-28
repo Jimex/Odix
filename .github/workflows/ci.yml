@@ -25,3 +25,9 @@ jobs:
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked --release
       - run: cargo clippy --workspace --all-targets
+      - name: The apps' library has no SQLite
+        if: runner.os == 'Linux'
+        run: |
+          cargo tree --locked -p odix-ffi --target all > tree.txt
+          grep -q odix-tools tree.txt
+          ! grep -E 'odix-project|sqlite' tree.txt

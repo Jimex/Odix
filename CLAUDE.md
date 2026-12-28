@@ -47,6 +47,7 @@ odix-core          reader: open, lookup/prefix/fuzzy/full-text, rendering, page 
 odix-build         writer; uses core
 mdx                standalone MDict MDX/MDD reader
 odix-tools         convert/build/export/merge/resources library; uses core, build, mdx
+odix-project       dictionary projects: manifest, SQLite database, undo; uses core, tools
 odix-cli           the odix-cli command; uses core, tools, mdx
 odix-ffi           JNI (Android) + C API (Windows); uses core, tools
 odix-prefix-bench  benchmark binary; uses core, mdx
@@ -91,6 +92,10 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 - Dictionary and host text stay apart: links are mapped and placeholders filled only in the dictionary's HTML (and in `entry_start`/`entry_end`), and a finished entries fragment is never processed again.
 - CSS order is application base, user, dictionary, application override. The first three are the order DictTango users rely on.
 - The output of `odix_entries_html` and `odix_entry_html` may not change by a byte: apps store hashes of it with the user's edits.
+
+### Projects
+
+[docs/project-format.md](docs/project-format.md) is the contract for `odix-project`, the editable form of a dictionary; it also says what isn't implemented yet. The apps must not get SQLite: `odix-core`, `odix-tools` and `odix-ffi` never depend on `odix-project`, and CI checks this. The SQL in the document and `src/schema.sql` must be the same (a test compares them).
 
 ### Keys
 

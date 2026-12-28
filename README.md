@@ -27,6 +27,7 @@ A file starts with the 9-byte magic `ODIX\0\r\n\x1a\n` and a 64-byte header (for
 | `crates/odix-ffi` | The apps' native library: JNI bindings for the DictTango Android app (`cn.jimex.dict.engine.odix.OdixNative`, `libodix_ffi.so`, built with `bench/build-android-ffi.sh`) and a C API for the Windows app (`odix_ffi.dll`, declared in [`include/odix.h`](crates/odix-ffi/include/odix.h), built with `bench/build-windows-ffi.sh`). |
 | `crates/mdx` | MDict MDX/MDD reader (1.2 and 2.0, key-index encryption, zlib/LZO), used by the converter and as the MDX baseline. |
 | `crates/odix-tools` | The library behind `odix-cli` (convert, build, export, merge, resource ZIPs), which `odix-ffi` uses too. |
+| `crates/odix-project` | Dictionary projects, the editable form of a dictionary (in development; see [docs/project-format.md](docs/project-format.md)). |
 | `crates/odix-cli` | The `odix-cli` command (see below). |
 | `crates/odix-prefix-bench` | The multi-dictionary prefix-search benchmark (desktop and Android). |
 | `bench/readmdict_baseline.py` | The plain MDX baseline (readmdict), run on the queries `odix-cli bench` writes. |

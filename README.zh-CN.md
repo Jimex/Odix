@@ -29,6 +29,7 @@ ODIX（Open Dictionary Index & Text，开放词典索引与文本格式）是一
 | `crates/odix-ffi` | 应用使用的原生库：供 DictTango Android 应用使用的 JNI 绑定（`cn.jimex.dict.engine.odix.OdixNative`、`libodix_ffi.so`，用 `bench/build-android-ffi.sh` 构建），以及供 Windows 应用使用的 C API（`odix_ffi.dll`，声明见 [`include/odix.h`](crates/odix-ffi/include/odix.h)，用 `bench/build-windows-ffi.sh` 构建）。 |
 | `crates/mdx` | MDict MDX/MDD 读取器（1.2 和 2.0 版，支持键索引加密和 zlib/LZO），供转换器使用，也用作 MDX 基准。 |
 | `crates/odix-tools` | `odix-cli` 背后的库（转换、构建、导出、合并、资源 ZIP），`odix-ffi` 也使用该库。 |
+| `crates/odix-project` | 词典项目，即词典的可编辑形式（开发中，见 [docs/project-format.md](docs/project-format.md)）。 |
 | `crates/odix-cli` | `odix-cli` 命令（见下文）。 |
 | `crates/odix-prefix-bench` | 多词典前缀搜索基准测试（桌面和 Android）。 |
 | `bench/readmdict_baseline.py` | 纯 MDX 基准（readmdict），运行 `odix-cli bench` 写出的查询。 |

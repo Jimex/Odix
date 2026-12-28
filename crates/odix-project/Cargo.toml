@@ -1,0 +1,20 @@
+[package]
+name = "odix-project"
+description = "Dictionary projects: the manifest (.odixproj) and the project database"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+odix-core.workspace = true
+odix-tools.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid = { workspace = true, features = ["v7", "serde"] }
+xxhash-rust.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

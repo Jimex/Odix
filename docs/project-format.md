@@ -1,6 +1,6 @@
 # Dictionary projects
 
-**Status: agreed design, being implemented.** Done: `odix-cli` in its own crate and the changes to the pipeline ([Crates](#crates)). Not yet: projects themselves. Names may still change until then. What is still undecided is under [Open questions](#open-questions).
+**Status: agreed design, being implemented.** Done: `odix-cli` in its own crate, the changes to the pipeline ([Crates](#crates)), and in `odix-project` the manifest, the database with undo, and opening. Not yet: importing, building, the commands and Solutions. Names may still change until then. What is still undecided is under [Open questions](#open-questions).
 
 A project is the editable form of one dictionary: a folder that an editor (ODIX Studio) or `odix-cli` builds into a `.odix` file and its `.res.zip`. This page defines the folder, the manifest (`.odixproj`), the database (`project.db`), and how projects are imported and built. It also covers what a Solution (`.odixsln`) needs from a project.
 
@@ -183,13 +183,14 @@ CREATE TABLE change_item (
 CREATE INDEX change_uid ON change_item (uid, set_id);
 ```
 
-`info.revision` goes up by one with every transaction that changes the project. `info.modified` is the time of the last change that reaches the built file: an entry or redirect added, deleted, renamed, reordered or given another text. It is empty after an import, and a new `status` doesn't touch it.
+`info.revision` goes up by one with every transaction that changes the project. `info.modified` is the time of the last change that reaches the built file: an entry or redirect added, deleted, renamed, reordered or given another text. It is empty after an import, and a new `status` doesn't touch it. `updated_at` is the time a row itself was last changed; moving an entry among others doesn't count.
 
 ### Entries and redirects
 
 - **Identity** is `uid`, a UUIDv7 as 16 bytes. It stays the same when the entry is renamed. `id` is for joins inside the database only, and neither goes into the `.odix` file.
 - **Deleted rows stay,** without their text once the history no longer needs it. Importing a newer source later must not bring back what the author deleted.
 - **A redirect by headword** is what `@@@LINK=` means: it leads to every entry of that headword, also ones added later. **A redirect to one entry** is for headwords that several entries share, and follows its entry when it is renamed.
+- **New headwords and redirect keys** may not be blank or contain control characters such as line breaks. Imported ones are kept as they are and reported by the check.
 - **A redirect that leads nowhere is kept** and reported by the check. `convert` drops these, but an author has to see one to repair it.
 
 ### Order
@@ -250,7 +251,7 @@ For anything but `html`, a program computes `base_hash` with `odix-core` when it
 
 ### Undo
 
-Each save is one change set. An item holds the *other* state of a row: the state before the change or, once undone, the state after it. Undo and redo are the same step: swap the item with the row and turn `undone` over. Sets are undone from the newest back, and a new change after an undo removes the undone sets.
+Each save is one change set. An item holds the *other* state of a row: the state before the change or, once undone, the state after it. Undo and redo are the same step: swap the item with the row and turn `undone` over. `norm_key` isn't in the item, and a text that comes back is hashed again, because the rules may have changed since. Sets are undone from the newest back, and a new change after an undo removes the undone sets.
 
 Templates, media and the manifest are plain files, so this history doesn't cover them. An import isn't a change set either: it makes a new project.
 

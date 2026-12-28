@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/odix-core", "crates/odix-build", "crates/mdx", "crates/odix-tools", "crates/odix-cli", "crates/odix-prefix-bench", "crates/odix-ffi"]
+members = ["crates/odix-core", "crates/odix-build", "crates/mdx", "crates/odix-tools", "crates/odix-project", "crates/odix-cli", "crates/odix-prefix-bench", "crates/odix-ffi"]
 
 [workspace.package]
 edition = "2021"
@@ -36,6 +36,7 @@ encoding_rs = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rand = "0.8"
 strsim = "0.11"
+rusqlite = { version = "0.44", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
 
