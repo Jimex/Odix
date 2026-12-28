@@ -16,7 +16,7 @@ What it does, in short:
 
 A file starts with the 9-byte magic `ODIX\0\r\n\x1a\n` and a 64-byte header (format version 1.0, `Header::format_name()` gives "ODIX 1.0"); any other file is refused ("not an ODIX file"). META names the profiles `odix-norm-1` and `odix-uax29-cjk2-1`, and a resource ZIP, `<name>.res.zip` as the converter names it (the name MDict readers use; files from earlier converters may use `<name>.zip`, which readers still find), carries an `ODIX-UUID=` comment. ODIX was called LDX while it was being designed; files from that time are not read.
 
-`crates/odix-tools/tests/convert.rs` converts the small MDX dictionaries in `tests/data` and checks the result; `tests/cli.rs` runs the `odix-cli` command. The test dictionaries are small files made for testing; no real dictionary content is included in this repository.
+`crates/odix-tools/tests/convert.rs` converts the small MDX dictionaries in `tests/data` and checks the result; `crates/odix-cli/tests/cli.rs` runs the `odix-cli` command. The test dictionaries are small files made for testing; no real dictionary content is included in this repository.
 
 ## Crates
 
@@ -26,7 +26,8 @@ A file starts with the 9-byte magic `ODIX\0\r\n\x1a\n` and a 64-byte header (for
 | `crates/odix-build` | The writer. |
 | `crates/odix-ffi` | The apps' native library: JNI bindings for the DictTango Android app (`cn.jimex.dict.engine.odix.OdixNative`, `libodix_ffi.so`, built with `bench/build-android-ffi.sh`) and a C API for the Windows app (`odix_ffi.dll`, declared in [`include/odix.h`](crates/odix-ffi/include/odix.h), built with `bench/build-windows-ffi.sh`). |
 | `crates/mdx` | MDict MDX/MDD reader (1.2 and 2.0, key-index encryption, zlib/LZO), used by the converter and as the MDX baseline. |
-| `crates/odix-tools` | The `odix-cli` command (see below) and the library behind it (conversion, resource ZIPs), which `odix-ffi` uses too. |
+| `crates/odix-tools` | The library behind `odix-cli` (convert, build, export, merge, resource ZIPs), which `odix-ffi` uses too. |
+| `crates/odix-cli` | The `odix-cli` command (see below). |
 | `crates/odix-prefix-bench` | The multi-dictionary prefix-search benchmark (desktop and Android). |
 | `bench/readmdict_baseline.py` | The plain MDX baseline (readmdict), run on the queries `odix-cli bench` writes. |
 

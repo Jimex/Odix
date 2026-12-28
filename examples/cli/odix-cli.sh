@@ -12,6 +12,6 @@ else
   done
 fi
 if [ -z "${ODIX:-}" ]; then
-  echo "odix-cli not found: build it with 'cargo build --release -p odix-tools' or set ODIX_CLI" >&2
+  echo "odix-cli not found: build it with 'cargo build --release -p odix-cli' or set ODIX_CLI" >&2
   exit 1
 fi

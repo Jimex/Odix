@@ -1,0 +1,200 @@
+//! The kinds of record a source gives, and storing prepared records elsewhere before building.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use odix_core::{Odix, Templates};
+use odix_tools::convert::{convert_source, prepare, source_casefold, Link, MdxSource, Options, Record, Report, ResourcePlan, Source};
+use odix_tools::export::SourceMeta;
+use odix_tools::job::NoJob;
+use odix_tools::merge::{entry_hash, merge, MergeOptions};
+
+type Header<'a> = &'a [(&'a str, &'a str)];
+
+/// Records held in memory, with MDict header attributes.
+struct Records(Vec<(String, Record)>, BTreeMap<String, String>);
+
+impl Records {
+    fn new(header: Header, v: Vec<(&str, Record)>) -> Records {
+        Records(v.into_iter().map(|(k, r)| (k.to_owned(), r)).collect(), header.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+    }
+}
+
+impl Source for Records {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn key(&self, i: usize) -> &str {
+        &self.0[i].0
+    }
+    fn header(&self) -> &BTreeMap<String, String> {
+        &self.1
+    }
+    fn for_each_record(&self, f: &mut dyn FnMut(usize, Record) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.0.iter().enumerate().try_for_each(|(i, (_, r))| f(i, r.clone()))
+    }
+    fn file_name(&self) -> String {
+        "records".into()
+    }
+}
+
+fn options() -> Options {
+    let mut o = Options { uuid: Some([7; 16]), created: Some("2026-01-01T00:00:00Z".into()), ..Default::default() };
+    o.settings.level = 1;
+    o
+}
+
+fn given(footer: &str) -> Options {
+    Options { given_templates: Some(Templates { entry_footer: footer.into(), ..Default::default() }), ..options() }
+}
+
+fn build(src: &dyn Source, name: &str, dir: &Path, o: &Options) -> Odix {
+    let r = convert_source(src, name, &ResourcePlan::Keep(vec![]), dir, o).unwrap();
+    let v = r.verify.as_ref().unwrap();
+    assert_eq!((v.lookup_failures, v.headword_mismatches, v.body_mismatches, v.redirect_failures), (0, 0, 0, 0), "{v:?}");
+    Odix::open(&r.odix_path).unwrap()
+}
+
+fn raw(o: &Odix, id: u32) -> String {
+    String::from_utf8(o.entry_raw(id).unwrap()).unwrap()
+}
+
+const UNTIDY: &str = "@@@LINK=x <img src=\"a.png\"> \r\n";
+
+#[test]
+fn finished_text_is_stored_as_it_is() {
+    let dir = tempdir::Dir::new();
+    let src = |r: fn(String) -> Record| Records::new(&[], vec![("a", r(UNTIDY.into())), ("b", r("b".into()))]);
+    let o = build(&src(Record::Finished), "finished", dir.path(), &given("</div>"));
+    assert_eq!(raw(&o, 0), UNTIDY);
+    let o = build(&src(Record::Body), "body", dir.path(), &given("</div>"));
+    assert_eq!(raw(&o, 0), "@@@LINK=x <img src=\"res://a.png\">");
+
+    // Templates are never taken out of it.
+    let e = convert_source(&src(Record::Finished), "x", &ResourcePlan::Keep(vec![]), dir.path(), &options()).unwrap_err();
+    assert!(format!("{e:#}").contains("its templates must be given"), "{e:#}");
+    let o = build(&src(Record::Finished), "off", dir.path(), &Options { templates: false, ..options() });
+    assert_eq!(raw(&o, 0), UNTIDY);
+}
+
+#[test]
+fn a_redirect_leads_to_every_entry_of_a_headword() {
+    let dir = tempdir::Dir::new();
+    let text = |s: &str| Record::Body(s.into());
+    let src = Records::new(&[], vec![("bank", text("river")), ("bank", text("money")), ("pear", text("fruit")), ("banks", Record::Redirect("bank".into())), ("bancs", Record::Redirect("banks".into())), ("lost", Record::Redirect("nowhere".into()))]);
+    let r = convert_source(&src, "x", &ResourcePlan::Keep(vec![]), dir.path(), &options()).unwrap();
+    assert_eq!(r.dangling_redirects, ["lost → nowhere"]);
+    let o = Odix::open(&r.odix_path).unwrap();
+    for (word, n) in [("banks", 2), ("bancs", 2), ("lost", 0)] {
+        assert_eq!(o.lookup(word).unwrap().len(), n, "{word}");
+    }
+}
+
+/// Entries whose text ends in a space before the shared footer, as `prepare` leaves them.
+#[test]
+fn merge_leaves_untouched_entries_alone() {
+    let dir = tempdir::Dir::new();
+    let text = |s: &str| Record::Finished(s.into());
+    let src = Records::new(&[], vec![("a", text("<div>one ")), ("b", text("<div>two ")), ("c", text("@@@LINK=a ")), ("d", text("<div>four "))]);
+    let old = build(&src, "x", dir.path(), &given("</div>"));
+    let hashes: Vec<String> = (0..4).map(|id| entry_hash(&old, id).unwrap()).collect();
+    let path = dir.path().join("x.odix");
+    drop(old);
+    let patch = dir.path().join("p.jsonl");
+    // The second change is of an entry the first merge didn't touch: its hash must still fit.
+    for change in [r#"{"op":"replace","headword":"b","html":"new"}"#.to_owned(), format!(r#"{{"op":"replace","headword":"d","html":"new","base_hash":"{}"}}"#, hashes[3])] {
+        std::fs::write(&patch, change).unwrap();
+        let r = merge(&path, std::slice::from_ref(&patch), &MergeOptions::default(), &mut |_| {}).unwrap();
+        assert_eq!((r.replaced, r.conflicts.len()), (1, 0), "{:?}", r.conflicts);
+    }
+    let new = Odix::open(&path).unwrap();
+    assert_eq!((0..4).map(|id| raw(&new, id)).collect::<Vec<_>>(), ["<div>one ", "new", "@@@LINK=a ", "new"]);
+    assert_eq!([entry_hash(&new, 0).unwrap(), entry_hash(&new, 2).unwrap()], [hashes[0].clone(), hashes[2].clone()]);
+}
+
+/// Prepared records kept somewhere else and built later with the templates found: what a project does.
+fn through_prepare(src: &dyn Source, dir: &Path) {
+    let o = Options { casefold: source_casefold(src.header()), ..options() };
+    let direct = build(src, "x", dir, &o);
+    let spill = dir.join("bodies.tmp");
+    let p = prepare(src, &o, &spill, &mut Report::default(), &NoJob).unwrap();
+    let mut v = Vec::new();
+    for (i, link) in p.links.iter().enumerate() {
+        let r = match link {
+            Some(Link::Headword(k)) => Record::Redirect(k.clone()),
+            Some(Link::Record(n)) => Record::Alias(*n),
+            None => {
+                let mut b = Vec::new();
+                p.read_body(i, &mut b).unwrap();
+                Record::Finished(String::from_utf8(b).unwrap())
+            }
+        };
+        v.push((src.key(i).to_owned(), r));
+    }
+    assert_eq!(p.entries().len(), direct.entry_count() as usize);
+    let templates = p.templates.clone();
+    drop(p);
+    assert!(!spill.exists(), "the temporary file is deleted with the result");
+
+    std::fs::create_dir_all(dir.join("later")).unwrap();
+    let o = Options { given_templates: Some(templates), source_note: direct.meta.source.clone(), ..o };
+    let later = build(&Records(v, SourceMeta::from_odix(&direct, false).to_header()), "x", &dir.join("later"), &o);
+    let mut meta = serde_json::to_value(&later.meta).unwrap();
+    assert_eq!(meta["source"].as_object_mut().unwrap().remove("templates").unwrap(), "given");
+    assert_eq!(meta, serde_json::to_value(&direct.meta).unwrap());
+    let (a, b) = (std::fs::read(dir.join("x.odix")).unwrap(), std::fs::read(dir.join("later/x.odix")).unwrap());
+    assert_eq!(direct.sections.len(), later.sections.len());
+    for (s, t) in direct.sections.iter().zip(&later.sections) {
+        let part = |f: &[u8], at: u64, len: u64| f[at as usize..(at + len) as usize].to_vec();
+        assert_eq!(s.kind, t.kind);
+        assert!(&s.kind == b"META" || part(&a, s.offset, s.length) == part(&b, t.offset, t.length), "section {:?} differs", s.kind);
+    }
+}
+
+#[test]
+fn building_from_prepared_records_gives_the_same_dictionary() {
+    let dir = tempdir::Dir::new();
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let mut mdx: Vec<PathBuf> = std::fs::read_dir(data).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "mdx")).collect();
+    mdx.sort();
+    for (n, p) in mdx.iter().enumerate() {
+        through_prepare(&MdxSource::open(p).unwrap(), &dir.path().join(n.to_string()));
+    }
+    let text = |s: &str| Record::MDict(s.into());
+    let made_up: [(&str, Header, [&str; 3]); 4] = [
+        ("html", &[("Title", "T"), ("KeyCaseSensitive", "Yes")], ["<link href=\"s.css\"><div><img src='1.png'>one </div> \r\n", "<link href=\"s.css\"><div>two </div>", "<link href=\"s.css\"><div>three </div>"]),
+        ("compact", &[("Compact", "Yes"), ("StyleSheet", "1\r\n<b>\r\n</b>\r\n2\r\n<img src=\"i.png\">\r\n\r\n")], ["`1`one`2`x", "`1`two ", "`2`three"]),
+        ("markdown", &[("Format", "Markdown")], ["**one**  \n\n", "two \n", "three"]),
+        ("text", &[("Format", "Text")], ["a < b \n", "two ", "three"]),
+    ];
+    for (name, header, [a, b, c]) in made_up {
+        through_prepare(&Records::new(header, vec![("Word", text(a)), ("word", text(b)), ("word", text(c)), ("Words", text("@@@LINK=word")), ("other", Record::Alias(2)), ("lost", text("@@@LINK=nowhere"))]), &dir.path().join(name));
+    }
+}
+
+mod tempdir {
+    use std::path::{Path, PathBuf};
+
+    /// A folder under the system temp folder, deleted on drop.
+    pub struct Dir(PathBuf);
+
+    impl Dir {
+        pub fn new() -> Dir {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("odix-records-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Dir(p)
+        }
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}

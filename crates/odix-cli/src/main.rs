@@ -1,5 +1,5 @@
 //! `odix-cli`: the ODIX command-line tool. Each command is a module here; the work itself is
-//! in the `odix_tools` library, which the Android FFI uses too.
+//! in the `odix_tools` library, which the apps' native libraries use too.
 #![recursion_limit = "256"]
 
 mod bench;

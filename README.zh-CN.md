@@ -18,7 +18,7 @@ ODIX（Open Dictionary Index & Text，开放词典索引与文本格式）是一
 
 文件以 9 字节魔数 `ODIX\0\r\n\x1a\n` 和 64 字节文件头开始（格式版本 1.0，`Header::format_name()` 返回 "ODIX 1.0"）；其他文件一律拒绝（"not an ODIX file"）。META 中注明了配置 `odix-norm-1` 和 `odix-uax29-cjk2-1`；资源 ZIP 带有 `ODIX-UUID=` 注释，转换器将其命名为 `<名称>.res.zip`（与 MDict 读取器使用的名称相同；早期转换器生成的文件可能名为 `<名称>.zip`，读取器仍能找到）。ODIX 在设计阶段曾叫 LDX；那一时期的文件不会被读取。
 
-`crates/odix-tools/tests/convert.rs` 会转换 `tests/data` 中的小型 MDX 词典并检查结果；`tests/cli.rs` 会运行 `odix-cli` 命令。这些测试词典都是专为测试制作的小文件；本仓库不包含任何真实词典的内容。
+`crates/odix-tools/tests/convert.rs` 会转换 `tests/data` 中的小型 MDX 词典并检查结果；`crates/odix-cli/tests/cli.rs` 会运行 `odix-cli` 命令。这些测试词典都是专为测试制作的小文件；本仓库不包含任何真实词典的内容。
 
 ## Crate
 
@@ -28,7 +28,8 @@ ODIX（Open Dictionary Index & Text，开放词典索引与文本格式）是一
 | `crates/odix-build` | 写入器。 |
 | `crates/odix-ffi` | 应用使用的原生库：供 DictTango Android 应用使用的 JNI 绑定（`cn.jimex.dict.engine.odix.OdixNative`、`libodix_ffi.so`，用 `bench/build-android-ffi.sh` 构建），以及供 Windows 应用使用的 C API（`odix_ffi.dll`，声明见 [`include/odix.h`](crates/odix-ffi/include/odix.h)，用 `bench/build-windows-ffi.sh` 构建）。 |
 | `crates/mdx` | MDict MDX/MDD 读取器（1.2 和 2.0 版，支持键索引加密和 zlib/LZO），供转换器使用，也用作 MDX 基准。 |
-| `crates/odix-tools` | `odix-cli` 命令（见下文）及其背后的库（转换、资源 ZIP），`odix-ffi` 也使用该库。 |
+| `crates/odix-tools` | `odix-cli` 背后的库（转换、构建、导出、合并、资源 ZIP），`odix-ffi` 也使用该库。 |
+| `crates/odix-cli` | `odix-cli` 命令（见下文）。 |
 | `crates/odix-prefix-bench` | 多词典前缀搜索基准测试（桌面和 Android）。 |
 | `bench/readmdict_baseline.py` | 纯 MDX 基准（readmdict），运行 `odix-cli bench` 写出的查询。 |
 

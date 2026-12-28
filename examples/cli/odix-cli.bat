@@ -14,7 +14,7 @@ for %%c in ("%~dp0..\..\target\release\odix-cli.exe" "%~dp0..\..\target\debug\od
   if not defined ODIX if exist "%%~c" set "ODIX=%%~fc"
 )
 if not defined ODIX (
-  echo odix-cli not found: build it with "cargo build --release -p odix-tools" or set ODIX_CLI 1>&2
+  echo odix-cli not found: build it with "cargo build --release -p odix-cli" or set ODIX_CLI 1>&2
   exit /b 1
 )
 exit /b 0

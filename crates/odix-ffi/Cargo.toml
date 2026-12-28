@@ -10,7 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 odix-core.workspace = true
-odix-tools = { path = "../odix-tools" }
+odix-tools.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 regex.workspace = true

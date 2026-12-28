@@ -1,0 +1,19 @@
+[package]
+name = "odix-cli"
+description = "The odix-cli command: make, check and inspect ODIX dictionaries"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+odix-core.workspace = true
+odix-tools.workspace = true
+mdx.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+zip.workspace = true

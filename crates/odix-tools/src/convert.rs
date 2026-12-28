@@ -345,7 +345,7 @@ fn head_key(tag: &str) -> String {
     }
 }
 
-/// Moves a body's leading head tags out (see step 4) unless they use template
+/// Moves a body's leading head tags out unless they use template
 /// placeholders. Returns the tags taken, or None if the body is unchanged.
 fn strip_head_tags(r: &mut String) -> Option<Vec<String>> {
     let (tags, consumed) = take_head_tags(r);
@@ -384,33 +384,46 @@ pub enum Record {
     MDict(String),
     /// An entry's body, whatever it starts with.
     Body(String),
+    /// An entry's body stored exactly as it is: links and trailing space stay, and no templates
+    /// are looked for in it, so the options must give the templates or turn them off.
+    Finished(String),
+    /// A redirect to every entry of a headword, as `@@@LINK=` text is.
+    Redirect(String),
     /// Another key of the record with this number. Unlike a redirect by headword, it leads to
     /// that entry alone when others share its headword.
     Alias(usize),
 }
 
 /// Where a redirect record leads.
-enum Link {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// Every entry of this headword.
     Headword(String),
+    /// The entry of this record, or where that record leads.
     Record(usize),
 }
+
+/// An entry's text, and whether it is stored exactly as it is ([`Record::Finished`]).
+type Text = (String, bool);
 
 impl Record {
     /// Bytes of text in the source.
     fn text_len(&self) -> usize {
         match self {
-            Record::MDict(t) | Record::Body(t) => t.len(),
-            Record::Alias(_) => 0,
+            Record::MDict(t) | Record::Body(t) | Record::Finished(t) => t.len(),
+            Record::Redirect(_) | Record::Alias(_) => 0,
         }
     }
 
-    fn split(self) -> std::result::Result<String, Link> {
+    fn split(self) -> std::result::Result<Text, Link> {
         match self {
             Record::MDict(t) => match t.trim_start().strip_prefix("@@@LINK=") {
                 Some(l) => Err(Link::Headword(l.lines().next().unwrap_or("").trim().to_owned())),
-                None => Ok(t),
+                None => Ok((t, false)),
             },
-            Record::Body(t) => Ok(t),
+            Record::Body(t) => Ok((t, false)),
+            Record::Finished(t) => Ok((t, true)),
+            Record::Redirect(k) => Err(Link::Headword(k)),
             Record::Alias(i) => Err(Link::Record(i)),
         }
     }
@@ -513,20 +526,63 @@ pub fn source_casefold(h: &BTreeMap<String, String>) -> CaseFold {
     }
 }
 
-/// Any [`Source`] → `<out_dir>/<stem>.odix` (and `<stem>.res.zip` when there are resources).
-pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir: &Path, opts: &Options) -> Result<Report> {
-    convert_source_with(src, stem, res, out_dir, opts, &NoJob)
+/// The records of a [`Source`], prepared for storing: links taken apart, bodies rewritten and in a
+/// temporary file, and the templates found in them (or given) left out. [`prepare`] makes it.
+pub struct Prepared {
+    pub content: ContentType,
+    /// The compact HTML style table, links rewritten; empty when the markers were expanded.
+    pub styles: BTreeMap<String, [String; 2]>,
+    pub templates: Templates,
+    /// By record: where a redirect leads, None for an entry.
+    pub links: Vec<Option<Link>>,
+    /// By record; a redirect's body is empty.
+    bodies: SpillBodies,
+    /// What the check against the source needs to prepare a record again.
+    is_html: bool,
+    expand: Option<render::Styles>,
+    /// The templates were found: leading head tags are left out of the bodies.
+    moved: bool,
 }
 
-/// [`convert_source`], reporting to `job`. The new files take the place of old ones only at the
-/// end, together: when the job fails or is cancelled before that, the old ones stay.
-pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir: &Path, opts: &Options, job: &dyn Job) -> Result<Report> {
-    let mut rep = Report::default();
-    let mut t = Instant::now();
+impl Prepared {
+    /// The records that are entries, in the source's order.
+    pub fn entries(&self) -> Vec<usize> {
+        (0..self.links.len()).filter(|&i| self.links[i].is_none()).collect()
+    }
 
-    rep.mdx_keys = src.len();
+    /// The text of entry record `i` as it is stored, appended to `out`.
+    pub fn read_body(&self, i: usize, out: &mut Vec<u8>) -> Result<()> {
+        self.bodies.read_body(i, out)
+    }
+
+    /// A record's text once more, as it was before the shared header and footer were left out.
+    fn again(&self, (raw, finished): Text) -> String {
+        if finished {
+            return raw;
+        }
+        let mut b = prepare_body(raw, self.is_html, self.expand.as_ref());
+        if self.moved {
+            strip_head_tags(&mut b);
+        }
+        b
+    }
+
+    /// The bodies of the entry records `idx`, in that order, for the builder. Takes the temporary file.
+    fn take_bodies(&mut self, idx: &[usize]) -> SpillBodies {
+        let ranges = std::mem::take(&mut self.bodies.ranges);
+        SpillBodies {
+            spill: std::mem::replace(&mut self.bodies.spill, SpillFile { path: PathBuf::new(), file: None }),
+            ranges: idx.iter().map(|&i| ranges[i]).collect(),
+        }
+    }
+}
+
+/// Reads a source and prepares its records: the first part of a conversion, also for a caller that
+/// stores the entries elsewhere. The bodies go to a new file at `spill_path`, which is deleted with
+/// the result. Of the options it uses the templates and `expand_compact`.
+pub fn prepare(src: &dyn Source, opts: &Options, spill_path: &Path, rep: &mut Report, job: &dyn Job) -> Result<Prepared> {
     let n_keys = src.len();
-    let stem = stem.to_owned();
+    let given = opts.given_templates.as_ref();
 
     // Content type, from the header: compact HTML, plain text or HTML.
     let compact = header_flag(src.header(), "Compact") || header_flag(src.header(), "Compat");
@@ -544,18 +600,15 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
     };
     let style_map = render::styles_from_meta(&styles);
     let is_html = matches!(content, ContentType::Html | ContentType::HtmlCompact);
-    let expand = if !styles.is_empty() && opts.expand_compact { Some(&style_map) } else { None };
+    let expand = (!styles.is_empty() && opts.expand_compact).then_some(style_map);
 
-    std::fs::create_dir_all(out_dir)?;
-
-    // 1. Read the MDX once, in record order. Each entry is prepared (compact
+    // Read the records once. Each entry is prepared (compact
     // markers, link rewriting) in batches on worker threads and written to the
     // spill file; only the redirects, offsets and template candidates stay in
-    // memory. Head tags (step 4) and the shared prefix and suffix are found here
+    // memory. Head tags and the shared prefix and suffix are found here
     // too, and taken out of the bodies only when they are read back.
-    let spill_path = out_dir.join(format!("{stem}.bodies.tmp"));
-    let mut spill = SpillFile { file: Some(std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&spill_path).with_context(|| format!("creating {}", spill_path.display()))?), path: spill_path };
-    let mut link: Vec<Option<Link>> = (0..n_keys).map(|_| None).collect();
+    let spill = SpillFile { file: Some(std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(spill_path).with_context(|| format!("creating {}", spill_path.display()))?), path: spill_path.to_path_buf() };
+    let mut links: Vec<Option<Link>> = (0..n_keys).map(|_| None).collect();
     // Entry key index → where its body is in the spill file (skip: bytes of movable head tags).
     let mut slots: Vec<SpillRange> = vec![SpillRange::default(); n_keys];
     // Head key → (key index, position, tag) of the first entry, in key order, that has it.
@@ -568,9 +621,9 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
     let mut too_big: Option<usize> = None;
     let mut meter = Meter::new(job, Phase::Read, Some(n_keys as u64))?;
     std::thread::scope(|scope| -> Result<()> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(usize, String)>>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(usize, Text)>>(1);
         let file = spill.file.as_ref().unwrap();
-        let (slots, heads, shared, head_moves, too_big) = (&mut slots, &mut heads, &mut shared, &mut head_moves, &mut too_big);
+        let (expand, slots, heads, shared, head_moves, too_big) = (&expand, &mut slots, &mut heads, &mut shared, &mut head_moves, &mut too_big);
         let worker = scope.spawn(move || -> Result<()> {
             let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
             let mut pos = 0u64;
@@ -579,8 +632,8 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
                     .into_par_iter()
                     .map_init(
                         || zstd::bulk::Compressor::new(SPILL_LEVEL).expect("zstd"),
-                        |c, (i, raw)| -> Result<_> {
-                            let body = prepare_body(raw, is_html, expand);
+                        |c, (i, (raw, finished))| -> Result<_> {
+                            let body = if finished { raw } else { prepare_body(raw, is_html, expand.as_ref()) };
                             let (tags, consumed) = take_head_tags(&body);
                             let movable = !tags.is_empty() && !tags.iter().any(|t| t.contains("{{"));
                             let stored = c.compress(body.as_bytes()).context("compressing a body for the spill file")?;
@@ -628,7 +681,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
             w.flush()?;
             Ok(())
         });
-        let mut batch: Vec<(usize, String)> = Vec::new();
+        let mut batch: Vec<(usize, Text)> = Vec::new();
         let mut batch_bytes = 0usize;
         // A send fails only when the worker has stopped on an error, which join returns.
         let read = src.for_each_record(&mut |i, record| {
@@ -640,11 +693,12 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
                     if let Link::Record(t) = l {
                         anyhow::ensure!(t < n_keys, "{:?} is an alias of record {t}, but there are {n_keys}", src.key(i));
                     }
-                    link[i] = Some(l);
+                    links[i] = Some(l);
                     return Ok(());
                 }
             };
-            batch_bytes += raw.len();
+            anyhow::ensure!(!raw.1 || given.is_some() || !opts.templates, "{:?} is finished text, so its templates must be given", src.key(i));
+            batch_bytes += raw.0.len();
             batch.push((i, raw));
             if batch_bytes >= BATCH_BYTES {
                 tx.send(std::mem::take(&mut batch)).map_err(|_| anyhow::anyhow!("the batch worker stopped"))?;
@@ -664,6 +718,93 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
         None => e,
     })?;
     meter.finish();
+
+    // Compact styles get their links rewritten as well.
+    if content == ContentType::HtmlCompact {
+        for v in styles.values_mut() {
+            v[0] = links::rewrite(&v[0]).into_owned();
+            v[1] = links::rewrite(&v[1]).into_owned();
+        }
+    }
+    if opts.expand_compact {
+        styles.clear();
+    }
+
+    // Templates. First, each entry's leading <link>, <script src> and
+    // <style> tags move to the page head (one copy of each, by URL). Then the
+    // prefix and suffix every entry still shares become the entry header and footer.
+    let mut templates = Templates::default();
+    let (mut pre, mut suf) = (0usize, 0usize);
+    let entries = links.iter().filter(|l| l.is_none()).count();
+    let moved = given.is_none() && opts.templates && entries > 1 && is_html;
+    if let Some(g) = given {
+        // Given templates get the same link rewriting as the entries: style.css → res://style.css.
+        templates = crate::templates::map(g, |x| links::rewrite(x).into_owned());
+        rep.templates_given = Some(templates.clone());
+    }
+    if moved {
+        let mut tags: Vec<(usize, usize, String)> = heads.into_values().collect();
+        tags.sort_unstable_by_key(|x| (x.0, x.1));
+        templates.page_head = tags.into_iter().map(|x| x.2).collect::<Vec<_>>().join("");
+        rep.head_moved = head_moves;
+
+        let is_compact = content == ContentType::HtmlCompact;
+        pre = shared.prefix_len(is_compact);
+        suf = if is_compact { 0 } else { shared.suffix_len(shared.min_len - pre) };
+        let first = shared.first.as_deref().unwrap_or("");
+        let prefix = &first[..pre];
+        let suffix = &first[first.len() - suf..];
+        if prefix.contains("{{") || suffix.contains("{{") {
+            pre = 0;
+            suf = 0;
+        } else {
+            templates.entry_header = prefix.to_owned();
+            templates.entry_footer = suffix.to_owned();
+        }
+    }
+    drop(shared);
+    rep.page_head = templates.page_head.clone();
+    if given.is_none() {
+        rep.entry_header_len = templates.entry_header.len();
+        rep.entry_footer_len = templates.entry_footer.len();
+    }
+    rep.content = Some(content);
+    rep.styles = styles.len();
+    if content == ContentType::HtmlCompact && styles.is_empty() {
+        content = ContentType::Html;
+    }
+
+    // The parts of each body that are stored.
+    let mut ranges = slots;
+    for (r, _) in ranges.iter_mut().zip(&links).filter(|(_, l)| l.is_none()) {
+        let skip = if moved { r.skip as usize } else { 0 } + pre;
+        (r.skip, r.len) = (skip as u32, (r.raw as usize - skip - suf) as u32);
+        rep.stored_body_bytes += r.len as u64;
+    }
+    Ok(Prepared { content, styles, templates, links, bodies: SpillBodies { spill, ranges }, is_html, expand, moved })
+}
+
+/// Any [`Source`] → `<out_dir>/<stem>.odix` (and `<stem>.res.zip` when there are resources).
+pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir: &Path, opts: &Options) -> Result<Report> {
+    convert_source_with(src, stem, res, out_dir, opts, &NoJob)
+}
+
+/// [`convert_source`], reporting to `job`. The new files take the place of old ones only at the
+/// end, together: when the job fails or is cancelled before that, the old ones stay.
+pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir: &Path, opts: &Options, job: &dyn Job) -> Result<Report> {
+    let mut rep = Report::default();
+    let mut t = Instant::now();
+
+    rep.mdx_keys = src.len();
+    let n_keys = src.len();
+    let stem = stem.to_owned();
+
+    std::fs::create_dir_all(out_dir)?;
+
+    // 1. Read and prepare the records, and find the templates.
+    let mut prepared = prepare(src, opts, &out_dir.join(format!("{stem}.bodies.tmp")), &mut rep, job)?;
+    let entry_idx = prepared.entries();
+    let link = std::mem::take(&mut prepared.links);
     lap(&mut rep, &mut t, "read MDX and rewrite links");
     job::begin(job, Phase::Keys)?;
 
@@ -767,63 +908,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
     }
     lap(&mut rep, &mut t, "resolve redirects");
 
-    // 3. Compact styles get their links rewritten as well.
-    let entry_idx: Vec<usize> = (0..n_keys).filter(|&i| link[i].is_none()).collect();
-    if content == ContentType::HtmlCompact {
-        for v in styles.values_mut() {
-            v[0] = links::rewrite(&v[0]).into_owned();
-            v[1] = links::rewrite(&v[1]).into_owned();
-        }
-    }
-    if opts.expand_compact {
-        styles.clear();
-    }
-
-    // 4. Templates. First, each entry's leading <link>, <script src> and
-    // <style> tags move to the page head (one copy of each, by URL). Then the
-    // prefix and suffix every entry still shares become the entry header and footer.
-    let mut templates = Templates::default();
-    let (mut pre, mut suf) = (0usize, 0usize);
-    let given = opts.given_templates.as_ref();
-    let moved = given.is_none() && opts.templates && entry_idx.len() > 1 && is_html;
-    if let Some(g) = given {
-        // Given templates get the same link rewriting as the entries: style.css → res://style.css.
-        templates = crate::templates::map(g, |x| links::rewrite(x).into_owned());
-        rep.templates_given = Some(templates.clone());
-    }
-    if moved {
-        let mut tags: Vec<(usize, usize, String)> = heads.into_values().collect();
-        tags.sort_unstable_by_key(|x| (x.0, x.1));
-        templates.page_head = tags.into_iter().map(|x| x.2).collect::<Vec<_>>().join("");
-        rep.head_moved = head_moves;
-
-        let is_compact = content == ContentType::HtmlCompact;
-        pre = shared.prefix_len(is_compact);
-        suf = if is_compact { 0 } else { shared.suffix_len(shared.min_len - pre) };
-        let first = shared.first.as_deref().unwrap_or("");
-        let prefix = &first[..pre];
-        let suffix = &first[first.len() - suf..];
-        if prefix.contains("{{") || suffix.contains("{{") {
-            pre = 0;
-            suf = 0;
-        } else {
-            templates.entry_header = prefix.to_owned();
-            templates.entry_footer = suffix.to_owned();
-        }
-    }
-    drop(shared);
-    rep.page_head = templates.page_head.clone();
-    if given.is_none() {
-        rep.entry_header_len = templates.entry_header.len();
-        rep.entry_footer_len = templates.entry_footer.len();
-    }
-    rep.content = Some(content);
-    rep.styles = styles.len();
-    if content == ContentType::HtmlCompact && styles.is_empty() {
-        content = ContentType::Html;
-    }
-
-    // 5–7. Build the ODIX file.
+    // 3. Build the ODIX file.
     let odix_path = out_dir.join(format!("{stem}.odix"));
     let zip_name = resources::res_zip_name(&stem);
     // Both files are made under other names and moved into place once everything is done.
@@ -842,17 +927,11 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
 
     let mut input_index = vec![usize::MAX; n_keys];
     let mut entries = Vec::with_capacity(entry_idx.len());
-    let mut ranges = Vec::with_capacity(entry_idx.len());
     for (j, &i) in entry_idx.iter().enumerate() {
         input_index[i] = j;
-        let r = slots[i];
-        let skip = if moved { r.skip as usize } else { 0 } + pre;
-        let len = r.raw as usize - skip - suf;
-        ranges.push(SpillRange { skip: skip as u32, len: len as u32, ..r });
-        rep.stored_body_bytes += len as u64;
         entries.push(InputEntry { headword: src.key(i).to_owned(), is_page: false });
     }
-    drop(slots);
+    let bodies = prepared.take_bodies(&entry_idx);
     let mut extra_keys = Vec::new();
     for (i, targets) in &redirect_targets {
         for t in targets {
@@ -875,7 +954,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
         })
     });
     if let serde_json::Value::Object(m) = &mut source_note {
-        if given.is_some() {
+        if opts.given_templates.is_some() {
             m.insert(crate::templates::SOURCE_KEY.into(), crate::templates::SOURCE_GIVEN.into());
         } else {
             m.remove(crate::templates::SOURCE_KEY);
@@ -887,8 +966,8 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
         languages: opts.languages.clone(),
         author: opts.author.clone(),
         licence: opts.licence.clone(),
-        content,
-        compact_styles: styles,
+        content: prepared.content,
+        compact_styles: std::mem::take(&mut prepared.styles),
         normalization: norm.clone(),
         tokenizer: None,
         resources: match res {
@@ -908,9 +987,9 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
         BuildInput {
             meta,
             entries,
-            bodies: Box::new(SpillBodies { spill: std::mem::replace(&mut spill, SpillFile { path: PathBuf::new(), file: None }), ranges }),
+            bodies: Box::new(bodies),
             extra_keys,
-            templates: templates.clone(),
+            templates: prepared.templates.clone(),
             uuid: *uuid.as_bytes(),
             resources: with_res,
             user_data: opts.user_data.clone(),
@@ -928,7 +1007,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
     }
     t = Instant::now();
 
-    // 8. Resources.
+    // 4. Resources.
     if with_res && !matches!(res, ResourcePlan::Keep(_)) {
         let zip = new_zip.insert(TempFile(out_dir.join(format!("{zip_name}.part"))));
         let zip_path = &zip.0;
@@ -940,7 +1019,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
         lap(&mut rep, &mut t, "write resource ZIP");
     }
 
-    // 9. Check every headword and redirect against the MDX.
+    // 5. Check every headword and redirect against the MDX.
     if opts.verify {
         let total = entry_idx.len() + n_keys + redirect_targets.len();
         let mut meter = Meter::new(job, Phase::Verify, Some(total as u64))?;
@@ -948,7 +1027,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
         odix.verify()?;
         // Found templates were taken out of the entries, so they go back around each one;
         // given templates were never in them.
-        let tm = if given.is_some() { Templates::default() } else { odix.templates()?.clone() };
+        let tm = if opts.given_templates.is_some() { Templates::default() } else { odix.templates()?.clone() };
         let mut v = Verify::default();
         let mut by_id: Vec<(u32, usize)> =
             entry_idx.iter().enumerate().map(|(j, &i)| (build.entry_id_of[j], i)).collect();
@@ -977,12 +1056,9 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
             }
             let Ok(raw) = record.split() else { anyhow::bail!("record {i} of the source changed during the conversion") };
             let id = build.entry_id_of[j];
-            let mut expected = prepare_body(raw, is_html, expand);
-            if moved {
-                strip_head_tags(&mut expected);
-            }
+            let expected = prepared.again(raw);
             let raw = odix.entry_raw(id)?;
-            let mut full = String::with_capacity(raw.len() + pre + suf);
+            let mut full = String::with_capacity(raw.len() + tm.entry_header.len() + tm.entry_footer.len());
             full.push_str(&tm.entry_header);
             full.push_str(&String::from_utf8_lossy(&raw));
             full.push_str(&tm.entry_footer);
@@ -1014,7 +1090,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
         lap(&mut rep, &mut t, "verify");
     }
 
-    // 10. Move the new files into place; from here on the job can't be cancelled.
+    // 6. Move the new files into place; from here on the job can't be cancelled.
     job::check(job)?;
     move_into_place(&new_odix.0, &odix_path).with_context(|| format!("moving the new file to {}", odix_path.display()))?;
     if let Some(z) = &new_zip {

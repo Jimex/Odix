@@ -1,0 +1,452 @@
+# Dictionary projects
+
+**Status: agreed design, being implemented.** Done: `odix-cli` in its own crate and the changes to the pipeline ([Crates](#crates)). Not yet: projects themselves. Names may still change until then. What is still undecided is under [Open questions](#open-questions).
+
+A project is the editable form of one dictionary: a folder that an editor (ODIX Studio) or `odix-cli` builds into a `.odix` file and its `.res.zip`. This page defines the folder, the manifest (`.odixproj`), the database (`project.db`), and how projects are imported and built. It also covers what a Solution (`.odixsln`) needs from a project.
+
+## Rules
+
+1. **A project works alone.** Everything a build needs is in its folder. It never mentions a Solution.
+2. **Each fact has one home.** Settings are in the manifest, entries in the database, templates and media in files. No transaction covers both the manifest and the database, so nothing is stored in both, except the ID that ties them together.
+3. **The project is the source, the `.odix` file is output.** It can always be made again.
+4. **The same project gives the same bytes,** in Studio and on the command line, whatever else is open.
+5. **Nothing the author wrote is changed or dropped silently.** That includes redirects that lead nowhere and manifest fields this version doesn't know.
+
+## The folder
+
+```text
+example-english/
+├── example-english.odixproj    the manifest
+├── data/project.db             entries, redirects, origins, history
+├── templates/                  page_head.html … (as `odix-cli build --templates` reads them)
+├── resources/                  loose media files
+├── packages/                   imported resource ZIPs, never changed
+├── user/                       USER section items (as `--user-data` reads them)
+├── backups/                    database copies made before a format change
+├── build/<profile>/<number>/   the built .odix and .res.zip
+└── .work/                      locks and caches; safe to delete while the project is closed
+```
+
+The names are fixed. Only the resource list is in the manifest, because its order matters. Only the manifest and `data/project.db` must exist; a missing or empty `templates/` means no templates. For Git or a backup, leave out `build/` and `.work/`.
+
+A folder is a project once it has an `.odixproj`, so creating or importing a project writes that file last.
+
+## The manifest
+
+UTF-8 JSON. The field names are those of `META` and of the `.meta.json` files that `export` writes.
+
+```json
+{
+  "format": "odix-project",
+  "format_version": 1,
+  "requires": [],
+  "project_id": "0197a1c2-0000-7000-8000-000000000001",
+  "file_name": "example-english",
+  "dictionary": {
+    "uuid": "6f1d2c3b-0000-4000-8000-000000000002",
+    "created": "2026-12-28T00:00:00Z",
+    "title": "Example English Dictionary",
+    "description": "",
+    "languages": ["en"],
+    "author": "Example Author",
+    "licence": "CC-BY-4.0",
+    "content": "html",
+    "compact_styles": {},
+    "casefold": "full",
+    "strip_marks": false,
+    "strip_chars": [],
+    "custom": {}
+  },
+  "resources": [
+    {"kind": "folder", "path": "resources"},
+    {"kind": "zip", "path": "packages/example-english.res.zip"}
+  ],
+  "profiles": {
+    "draft": {"level": 3, "fts": false, "verify": false},
+    "release": {"level": 19, "fts": true, "verify": true}
+  },
+  "default_profile": "draft"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `format_version` | A program refuses a newer version. |
+| `requires` | Features a program must know to build the project correctly, like critical sections in `.odix`. An unknown one is refused with its name. Version 1 defines none. |
+| `project_id` | Identifies the project. The database holds the same value; when they differ, the project isn't built or changed, because the database may be another project's. |
+| `file_name` | Name of the built files, without an extension. |
+| `dictionary` | Goes into `META` and the header. `uuid` and `created` are set once and stay, so resource ZIPs still pair with every build. |
+| `resources` | Media sources in search order; the first one that has a path wins. Loose files therefore override imported packages. |
+| `profiles` | Named build settings. The names are the author's own. |
+
+- **Paths** are relative to the manifest, use `/`, and stay inside the folder; `..` and absolute paths are refused.
+- **Unknown fields** at any level are kept when the file is saved. They have no effect; a field that must have one also needs an entry in `requires`.
+- **Saving** writes a new file and renames it over the old one. If the file changed on disk since it was read, saving stops and says so.
+- **Text is written the same way each time:** fields in the order above, unknown ones after them by name, two-space indents, LF.
+
+Two projects with the same `project_id` are copies of one another. An editor offers to make one a separate dictionary, which gives it a new `project_id` and `uuid`. Entry identities stay, because they record the shared origin.
+
+## The database
+
+SQLite, one database for each project. `application_id` marks the file and `user_version` is its format version, separate from the manifest's.
+
+```sql
+PRAGMA application_id = 0x4F445850;  -- "ODXP"
+PRAGMA user_version = 1;
+
+-- project_id, revision, modified, key_rules, body_rules
+CREATE TABLE info (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE entry (
+  id         INTEGER PRIMARY KEY,
+  uid        BLOB NOT NULL UNIQUE CHECK (length(uid) = 16),
+  headword   TEXT NOT NULL,
+  norm_key   TEXT NOT NULL,              -- cache for lists, see "Key rules"
+  seq        INTEGER NOT NULL CHECK (seq >= 0),               -- see "Order"
+  status     INTEGER NOT NULL DEFAULT 0, -- 0 none, 1 draft, 2 needs review, 3 done
+  body_hash  BLOB NOT NULL CHECK (length(body_hash) = 8),     -- see "Text and hashes"
+  updated_at INTEGER NOT NULL,           -- Unix time, ms
+  deleted_at INTEGER                     -- set: deleted, kept as a record
+) STRICT;
+CREATE UNIQUE INDEX entry_order ON entry (headword, seq) WHERE deleted_at IS NULL;
+CREATE INDEX entry_browse ON entry (norm_key, headword, seq) WHERE deleted_at IS NULL;
+
+-- Apart from entry, so that listing never reads text.
+CREATE TABLE entry_body (
+  entry_id INTEGER PRIMARY KEY REFERENCES entry (id) ON DELETE CASCADE,
+  codec    INTEGER NOT NULL,             -- 0 UTF-8, 1 zstd
+  data     BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE redirect (
+  id         INTEGER PRIMARY KEY,
+  uid        BLOB NOT NULL UNIQUE CHECK (length(uid) = 16),
+  key        TEXT NOT NULL,
+  norm_key   TEXT NOT NULL,
+  target     TEXT,                       -- every entry of this headword
+  target_uid BLOB REFERENCES entry (uid),-- or this entry alone
+  updated_at INTEGER NOT NULL,
+  deleted_at INTEGER,
+  CHECK ((target IS NULL) <> (target_uid IS NULL))
+) STRICT;
+CREATE INDEX redirect_key ON redirect (norm_key) WHERE deleted_at IS NULL;
+CREATE INDEX redirect_target ON redirect (target) WHERE target IS NOT NULL;
+CREATE INDEX redirect_target_uid ON redirect (target_uid) WHERE target_uid IS NOT NULL;
+
+-- Where entries came from.
+CREATE TABLE import (
+  id          INTEGER PRIMARY KEY,
+  kind        TEXT NOT NULL,             -- mdx, text
+  options     TEXT NOT NULL,             -- JSON
+  source_note TEXT NOT NULL,             -- JSON for META "source"
+  body_rules  TEXT NOT NULL,             -- the rules of the hashes in entry_origin
+  tool        TEXT NOT NULL,
+  at          INTEGER NOT NULL
+) STRICT;
+CREATE TABLE import_file (               -- the files the records were read from
+  import_id INTEGER NOT NULL REFERENCES import (id) ON DELETE CASCADE,
+  ord       INTEGER NOT NULL,
+  name      TEXT NOT NULL,               -- without its folder
+  size      INTEGER NOT NULL,
+  sha256    BLOB NOT NULL CHECK (length(sha256) = 32),
+  PRIMARY KEY (import_id, ord)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE entry_origin (
+  entry_id  INTEGER NOT NULL REFERENCES entry (id) ON DELETE CASCADE,
+  import_id INTEGER NOT NULL REFERENCES import (id),
+  record    INTEGER NOT NULL,            -- number in the import, across its files
+  headword  TEXT NOT NULL,               -- as it was then
+  body_hash BLOB NOT NULL CHECK (length(body_hash) = 8),      -- as it was then
+  PRIMARY KEY (entry_id, import_id, record)
+) STRICT, WITHOUT ROWID;
+
+-- Undo and history.
+CREATE TABLE change_set (
+  id     INTEGER PRIMARY KEY,
+  label  TEXT NOT NULL,
+  at     INTEGER NOT NULL,
+  undone INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE change_item (
+  set_id INTEGER NOT NULL REFERENCES change_set (id) ON DELETE CASCADE,
+  ord    INTEGER NOT NULL,
+  kind   INTEGER NOT NULL,               -- 0 entry, 1 redirect
+  uid    BLOB NOT NULL CHECK (length(uid) = 16),
+  row    TEXT,                           -- the other state as JSON, blobs in hex; NULL: the row didn't exist
+  codec  INTEGER,                        -- the other text, when the text changed
+  body   BLOB,
+  PRIMARY KEY (set_id, ord)
+) STRICT;
+CREATE INDEX change_uid ON change_item (uid, set_id);
+```
+
+`info.revision` goes up by one with every transaction that changes the project. `info.modified` is the time of the last change that reaches the built file: an entry or redirect added, deleted, renamed, reordered or given another text. It is empty after an import, and a new `status` doesn't touch it.
+
+### Entries and redirects
+
+- **Identity** is `uid`, a UUIDv7 as 16 bytes. It stays the same when the entry is renamed. `id` is for joins inside the database only, and neither goes into the `.odix` file.
+- **Deleted rows stay,** without their text once the history no longer needs it. Importing a newer source later must not bring back what the author deleted.
+- **A redirect by headword** is what `@@@LINK=` means: it leads to every entry of that headword, also ones added later. **A redirect to one entry** is for headwords that several entries share, and follows its entry when it is renamed.
+- **A redirect that leads nowhere is kept** and reported by the check. `convert` drops these, but an author has to see one to repair it.
+
+### Order
+
+The builder sorts entries by normalized key, then by the bytes of the headword. The project decides only one thing: **the order of live entries whose headwords are the same, byte for byte.** That is `seq`. Lookups show such entries in this order, and it is the `index` of DictTango's edits.
+
+| Operation | Effect on `seq` |
+|---|---|
+| Import | 0, 1, 2 … within each headword, in record order |
+| Add | One more than the highest `seq` of the headword's live entries, or 0 |
+| Delete | Its row keeps `seq` but no longer counts; the others stay as they are |
+| Rename | Goes last under the new headword, as if added there. The old headword keeps its gap. |
+| Reorder | All live entries of the headword are numbered again from 0 |
+| Undo, redo | Exactly the earlier values |
+
+- **Unique:** `entry_order` allows a `seq` once among the live entries of a headword. **Gaps are fine,** and the value itself means nothing: programs show and exchange the position (0, 1, 2 …), never `seq`.
+- **Case counts:** `Apple` and `apple` are different headwords, each with its own order. Which of the two comes first is fixed by the format.
+- **Moving several rows:** SQLite checks a unique index row by row, so two rows can't swap values directly. Every change of more than one `seq`, undo included, first adds 2^40 to `seq` in all rows it touches and then writes the final values, in one transaction.
+
+### Text and hashes
+
+**Text is stored as the author typed it.** What goes into the file is the *built text*, made from it by one function. Builds, the preview and the hash all use that function, and its result is never saved back as the author's text.
+
+The function has a name, `odix-body-1`:
+
+- **`html` and `html-compact`:** links in quoted `src` and `href` attributes are rewritten, by the rules `convert` uses: `sound://x` becomes `res://x`, `bword://x` becomes `entry://x`, and a relative path becomes `res://` and the path with forward slashes and no leading `/` or `./`. Other links stay.
+- **`markdown` and `text`:** nothing changes.
+- **Nothing else is done.** No trimming, and no change to line breaks, Unicode form, entities or markup. Applying the function to its own result changes nothing.
+
+There are three hashes, for three purposes:
+
+| Hash | Of what | Stored as | For |
+|---|---|---|---|
+| `body_hash` | XXH3-64 (seed 0) of the built text in UTF-8, without headword or templates | 8 bytes, most significant first | Finding out quickly whether a text changed |
+| `base_hash` | XXH3-64 of the entry's HTML as `odix_entry_html` returns it | Not stored | Matching DictTango's edits |
+| `sha256` | SHA-256 of a whole source file | 32 bytes | Telling whether a file is the one imported before |
+
+- **Why bytes:** XXH3-64 is an unsigned 64-bit number and SQLite's `INTEGER` is signed, so half of all hashes don't fit. As bytes, `lower(hex(body_hash))` is the usual text form. Hashes are never passed on as JSON numbers, which lose digits above 2^53.
+- **XXH3-64 isn't proof.** It is fast and fine for one entry against its earlier self, but not for deciding that two files are the same. SHA-256 is only computed when importing.
+
+**`base_hash` stays exactly what it is today,** so DictTango needs no change:
+
+| Content | `base_hash` is the XXH3-64 of |
+|---|---|
+| `html` | The built text, so it equals `body_hash` |
+| `html-compact` | The built text with its markers expanded by the style table |
+| `markdown`, `text` | The HTML that `odix-core` makes of the built text |
+
+For anything but `html`, a program computes `base_hash` with `odix-core` when it has an edit to compare. It must not compare the edit with `body_hash`.
+
+**Versions.** `info.body_rules` holds the function's name and whether the content is HTML, for example `{"name": "odix-body-1", "html": true}`. When this differs from what the program and the manifest say, `body_hash` is computed again for all entries that have text when the project is next opened for writing. A change to the function needs a new name. Hashes made under different rules are never compared; that is why each import records its own.
+
+### Key rules
+
+`norm_key` is computed by `odix-core` and by nothing else. `info.key_rules` holds the rules it was computed with, including the Unicode version. When they differ from the manifest's, for example after a hand edit, the project recomputes the column when it is next opened for writing.
+
+**A stale `norm_key` can't spoil a build.** The builder computes keys itself and takes only the order of entries with the same headword from the project.
+
+### Undo
+
+Each save is one change set. An item holds the *other* state of a row: the state before the change or, once undone, the state after it. Undo and redo are the same step: swap the item with the row and turn `undone` over. Sets are undone from the newest back, and a new change after an undo removes the undone sets.
+
+Templates, media and the manifest are plain files, so this history doesn't cover them. An import isn't a change set either: it makes a new project.
+
+### Not in the database
+
+Lists of links between entries, search indexes and check results can all be computed again. They go in `.work/`, so the project format doesn't change when they do.
+
+## Opening
+
+- **One writer.** Opening for writing takes an operating system lock on `.work/lock`. A second window opens the project read-only. The lock ends with its process, so a crash leaves nothing to clean up.
+- **Building doesn't need that lock,** so `odix-cli` can build a project that is open in Studio.
+- **WAL mode** with foreign keys on. A copy of the folder is only complete when the project is closed; an editor copies an open one with `VACUUM INTO`. Network folders aren't supported, because WAL doesn't work on them.
+- **A newer database format** is refused. An older one is copied to `backups/` and then changed in one transaction.
+
+## Importing
+
+`import` makes a new project from an MDX file or MDict source text.
+
+1. Records are read and prepared by the same code as `convert`. The shared page markup it finds goes to `templates/`, and entries are stored without it.
+2. Entries, redirects and their origins go into a new database. Indexes are made at the end.
+3. The MDD files and loose files beside the source go into one ZIP in `packages/`.
+4. The manifest is written, with a new `project_id` and `uuid`. The case rule comes from the source, as in `convert`.
+
+Templates are found once, here, and are then the author's. A later build doesn't look for them again: one unusual new entry would change what all entries share, and with it every stored text and hash.
+
+Compact HTML keeps its markers and style table unless the import is told to expand them.
+
+A failed or cancelled import leaves no project behind. Importing into an existing project isn't part of version 1, but the origins it will need are recorded from the start.
+
+## Building
+
+One build runs at a time in a project; it holds an operating system lock on `.work/build.lock`. A build first captures the project, then builds from what it captured, then publishes the result.
+
+### The snapshot
+
+A build must see the project as it was at one moment, even while it is being edited. SQLite gives this for the database but nothing does for files, so the build checks that the files stood still:
+
+1. Read the manifest. List every input file with its size and modification time: the manifest, `templates/`, `user/` and the manifest's resources.
+2. Open a read transaction on the database and read `info`. The read fixes the snapshot; `BEGIN` alone doesn't.
+3. Read the templates and USER items into memory, and pack the media into the new `.res.zip`.
+4. List the files again. If the lists are the same, no file changed between steps 1 and 4, so what was read belongs to the moment of step 2. If not, throw the capture away and start again.
+
+After three failed tries the build stops and names the files that keep changing. Edits to entries never cause a new try. From step 4 on, only the captured data and the open transaction are read, also by the check at the end.
+
+- **Limit:** a file rewritten with the same size and the same modification time isn't noticed.
+- **One moment isn't one intention.** If the author has renamed an image but not yet the link to it, the snapshot holds just that. `project check` reports the missing file.
+
+### What is built
+
+The pipeline gets a `Source` with the entries in list order, as built text, then the redirects, and these options:
+
+| Option | From |
+|---|---|
+| Title, languages, key rules, `custom`, `uuid`, `created` | The manifest |
+| `modified` | `info.modified` |
+| `source` | The import's note, as `convert` writes it |
+| Templates | `templates/`, always as given templates, also when there are none |
+| Resources | The ZIP packed in the snapshot |
+| USER section | `user/` |
+| Level, full-text index, check | The profile |
+
+A profile that doesn't exist is an error, never replaced by another.
+
+### Publishing
+
+No file system replaces two files in one step. A dictionary and its ZIP are therefore published together as one **generation**: a new folder with a number, `build/release/12/`, that is never changed afterwards. The highest number is the current one.
+
+1. Everything is written to `build/<profile>/.new/`, checked if the profile says so, closed and flushed to disk.
+2. `.new` is renamed to the next number. **This is the moment of publishing,** and it happens completely or not at all.
+3. Older generations are removed. Each is first renamed to `.old-<number>` and then deleted, so a folder with a number is always complete.
+
+| Interrupted | Afterwards |
+|---|---|
+| Before the rename | The old generation is current |
+| After it | The new generation is current |
+| While removing old ones | The new generation is current; at most a `.old-…` folder is left |
+
+The next build deletes a leftover `.new` and `.old-…`, which is safe because it holds the build lock. There is no journal and nothing to repair.
+
+- **Files in use:** Windows refuses to rename a folder while a file in it is open. An old generation that a reader has open stays until a later build. If something else, such as a virus scanner, holds the new one, the rename is retried for a few seconds; then the build fails and the old generation stays current.
+- **No media:** the generation has no ZIP, so an older one can't be taken for it.
+- **`-o folder`** publishes one generation to a folder of the author's choice, in the same way. The folder must not exist yet.
+
+`convert`, `odix-cli build` and `merge` write their files as before.
+
+## Commands
+
+```text
+odix-cli project import <x.mdx | source.txt…> <folder> [--expand-compact]
+odix-cli project build <x.odixproj> [--profile release] [-o folder]
+odix-cli project check <x.odixproj>
+odix-cli project info <x.odixproj> [--json]
+```
+
+`build` prints the paths of the new files, and `info` those of each profile's current generation. `check` reports redirects that lead nowhere or in circles, media that are linked but missing, empty headwords and stale keys.
+
+## Solutions
+
+A Solution is a list of projects. It knows its projects; they don't know it.
+
+```json
+{
+  "format": "odix-solution",
+  "format_version": 1,
+  "requires": [],
+  "solution_id": "0197b000-0000-7000-8000-000000000003",
+  "name": "Example Dictionary Suite",
+  "groups": [{"id": "g1", "name": "English", "parent": null}],
+  "projects": [
+    {
+      "id": "0197a1c2-0000-7000-8000-000000000001",
+      "kind": "dictionary",
+      "path": "example-english/example-english.odixproj",
+      "group": "g1",
+      "build_all": true
+    }
+  ],
+  "build_all": {"profile": "release", "on_error": "continue"}
+}
+```
+
+All it needs from a project is `project_id` and the manifest's path, and both exist from version 1. The order of `projects` is the order shown and built. A path may lead outside the Solution's folder, and one on another drive is absolute.
+
+- Adding, moving or removing a project changes only the `.odixsln`. The code that handles Solutions has no function that deletes project files.
+- A project can be in several Solutions, and opening one alone gives an unsaved Solution around it.
+- A missing project, or an unknown `kind`, stays in the list and is shown as unavailable.
+- Later features between projects, such as shared media or composite dictionaries, are declared in the project that uses them, with an entry in `requires`.
+
+## Crates
+
+```text
+odix-tools      convert, export, merge, pipeline
+odix-project    this page, except Solutions         new; uses core, tools, SQLite, SHA-256
+odix-workspace  Solutions, open projects            new; uses odix-project
+odix-cli        the command line                    uses tools, project, workspace
+```
+
+- **`odix-cli` has its own crate,** because it uses `odix-project`, which needs the pipeline in `odix-tools`. Inside `odix-tools` the two crates would need each other.
+- **The apps don't get SQLite.** `odix-core`, `odix-tools` and `odix-ffi` never depend on `odix-project`, and CI checks this.
+
+The pipeline in `odix-tools` has three things for this. None changes what `convert` and `odix-cli build` write.
+
+1. `prepare`: reading and preparing the records and finding the templates, a step that `convert` and `import` share.
+2. `Record::Redirect`, a redirect by headword, so that a project needn't write `@@@LINK=` text, and `Record::Finished`, **finished text** that is stored exactly as it is.
+3. `merge` passes entries it doesn't touch as finished text when the file has given templates.
+
+The finished text is needed because `convert` drops spaces at the end of an entry *before* it takes off the shared footer. In `word </div>`, the space is inside the entry. Once the footer is a template, the stored text ends with that space, and trimming it again would change the entry and its `base_hash`.
+
+## Tests
+
+**Same as `convert`.** Each fixture, and made-up dictionaries with media, compact HTML, Markdown and text, go MDX or source text → project → build. `convert` runs with the project's `uuid` and `created` and the same settings. The two results may differ only here:
+
+| Where | Allowed difference |
+|---|---|
+| `META` | `/source/templates`: missing from `convert`, `"given"` in the project's file |
+| Section table | `META`'s length and checksum; the offsets of later sections if `META` takes up another 4 KB page |
+| Header | The CRC, which covers the section table |
+
+Every other `META` field, every other section and the whole `.res.zip` must be the same. The test compares `META` field by field and fails on a difference that isn't in the table, and also when the one in the table is missing.
+
+**Builds**
+- Two builds of an unchanged project give identical files, with no exceptions; also when entries are edited during one of them, or `norm_key` is stale.
+- Changing the manifest, a template, a media file or a USER item during the capture gives a build of the state before or after the change, never a mixture. A file that keeps changing stops the build with its name, and the old generation stays.
+- A build stopped at every step of publishing leaves a current generation whose two files belong together, and the next build cleans up. An old generation that is open in a reader survives and is removed later.
+- A build without media after one with media has no ZIP.
+
+**Hashes**
+- A hash of 2^63 or more is stored and read back unchanged, and `lower(hex(body_hash))` equals what `odix_entry_hash` returns for the built HTML entry.
+- `base_hash` for each content type equals that of the built file, including compact markers and an entry whose text ends with a space.
+- `odix-body-1` has fixed examples of input, output and hash. They may never change.
+- After a change of content type, or of the rules' name, `body_hash` is computed again.
+- `merge` on a project's file leaves the hash of every untouched entry as it was.
+- An import of several text files records each file's SHA-256.
+
+**Order**
+- Two live entries can't have the same headword and `seq`; a deleted one doesn't count.
+- Random adds, deletes, renames and reorders, each undone and redone, restore the exact rows.
+- Reversing the entries of one headword changes the built file's order and nothing else about them.
+
+**The rest**
+- Redirects that lead nowhere survive an import and are reported.
+- Unknown manifest fields, and missing projects in a Solution, survive a save.
+- Import and build, cancelled at every check, leave the old files (as `tests/jobs.rs` does).
+- A database with another `project_id` is refused.
+- Adding a project to a Solution and removing it leaves every project file unchanged, and building it alone or through a Solution gives the same bytes.
+
+## Open questions
+
+1. **A fixed path for the built file.** With numbered folders the path changes with each build. That is the price of publishing two files together. A copy at a fixed place would bring back the moment when only one of the two is new.
+2. **A mixed pair outside the project.** If someone copies the `.odix` of one build and the ZIP of another, nothing notices, because the ZIP's comment holds only the dictionary's UUID, which stays the same. Marking each build would need a change to the `.odix` specification.
+3. **`source` for a project that wasn't imported.** `META` `source` comes from an import. What a project started from nothing writes there isn't decided; nothing in version 1 creates one.
+4. **Making a copy a separate dictionary** changes `project_id` in both the manifest and the database. A crash between the two leaves a project that is refused. How an editor recovers must be decided with that feature.
+5. **Origins across versions of the body rules.** Hashes from different rules can't be compared. How a later import into an existing project treats such entries must be decided with that feature.
+
+## Left for later
+
+- Importing into an existing project, `.odix` files and DictTango edits as import sources.
+- Page entries: the format has them, but the pipeline doesn't write them yet.
+- A text form of the entries for Git, project packages, shared media libraries.

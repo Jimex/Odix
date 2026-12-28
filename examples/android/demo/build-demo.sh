@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ASSETS=../app/src/main/assets
 mkdir -p "$ASSETS"
-cargo run --release -q -p odix-tools --bin odix-cli -- build demo.txt \
+cargo run --release -q -p odix-cli -- build demo.txt \
   -o "$ASSETS/demo.odix" --title "Fruit Demo" \
   --description "A small sample dictionary for the ODIX Android sample." \
   --languages en --format html --resources res --force

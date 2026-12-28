@@ -379,7 +379,8 @@ impl<'a> Model<'a> {
         let meta = SourceMeta::from_odix(self.odix, false);
         // Found templates go back around the entries so the converter finds them again;
         // given templates stay as they are (see the merge options).
-        let tm = if crate::templates::is_given(self.odix) { Templates::default() } else { self.odix.templates()?.clone() };
+        let given = crate::templates::is_given(self.odix);
+        let tm = if given { Templates::default() } else { self.odix.templates()?.clone() };
         let mut report = self.report;
         // Record numbers once the dead ones are left out. A link to one entry whose record was
         // replaced leads to its headword again.
@@ -392,7 +393,7 @@ impl<'a> Model<'a> {
             r.only = r.only.and_then(|i| number[i]);
         }
         report.entries_after = recs.iter().filter(|r| !matches!(r.body, Body::Link(_))).count();
-        Ok((MergeSource { odix: self.odix, recs, header: meta.to_header(), tm, name: "merge".into() }, report))
+        Ok((MergeSource { odix: self.odix, recs, header: meta.to_header(), given, tm, name: "merge".into() }, report))
     }
 }
 
@@ -401,6 +402,8 @@ pub struct MergeSource<'a> {
     odix: &'a Odix,
     recs: Vec<Rec>,
     header: BTreeMap<String, String>,
+    /// The file has given templates.
+    given: bool,
     tm: Templates,
     name: String,
 }
@@ -422,6 +425,12 @@ impl Source for MergeSource<'_> {
                 continue;
             }
             let text = match &r.body {
+                // Stored text again: preparing it a second time would drop a space at its end that
+                // stood before a shared footer, and with it change the entry's hash.
+                Body::Base(id) if self.given && r.before.is_empty() && r.after.is_empty() => {
+                    f(i, Record::Finished(String::from_utf8_lossy(&self.odix.entry_raw(*id)?).into_owned()))?;
+                    continue;
+                }
                 // The page head goes back in front, so the converter finds it again; notes
                 // go after it, so they don't hide it.
                 Body::Base(id) => {

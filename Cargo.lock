@@ -596,6 +596,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "odix-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "mdx",
+ "odix-core",
+ "odix-tools",
+ "rand",
+ "serde",
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "odix-core"
 version = "0.1.0"
 dependencies = [
@@ -649,7 +664,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cc",
- "clap",
  "mdx",
  "odix-build",
  "odix-core",

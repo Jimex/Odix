@@ -13,5 +13,5 @@ Git Bash) and a `build.bat` (Windows):
 To build it, run this from the workspace root:
 
 ```bash
-cargo build --release -p odix-tools
+cargo build --release -p odix-cli
 ```

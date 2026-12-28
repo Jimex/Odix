@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/odix-core", "crates/odix-build", "crates/mdx", "crates/odix-tools", "crates/odix-prefix-bench", "crates/odix-ffi"]
+members = ["crates/odix-core", "crates/odix-build", "crates/mdx", "crates/odix-tools", "crates/odix-cli", "crates/odix-prefix-bench", "crates/odix-ffi"]
 
 [workspace.package]
 edition = "2021"
@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 odix-core = { path = "crates/odix-core" }
 odix-build = { path = "crates/odix-build" }
+odix-tools = { path = "crates/odix-tools" }
 mdx = { path = "crates/mdx" }
 anyhow = "1"
 thiserror = "2"

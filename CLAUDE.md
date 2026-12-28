@@ -13,11 +13,11 @@ cargo build --release
 cargo test --release --workspace
 cargo test --release -p odix-tools                      # one crate
 cargo test --release -p odix-tools --test convert       # one integration test file
-cargo test --release -p odix-tools --test cli user_data # one test, by name substring
+cargo test --release -p odix-cli --test cli user_data   # one test, by name substring
 cargo clippy --workspace --all-targets
 ```
 
-The CLI binary is `target/release/odix-cli`; during development use `cargo run -p odix-tools --bin odix-cli -- <args>`.
+The CLI binary is `target/release/odix-cli`; during development use `cargo run -p odix-cli -- <args>`.
 
 **Do not run `cargo fmt`.** The code is hand-formatted with long lines and there is no rustfmt config, so it rewrites files across every crate. Match the surrounding style instead. Clippy has existing warnings and CI does not fail on them; just don't add new ones.
 
@@ -46,7 +46,8 @@ The apps carry prebuilt copies of these libraries and rebuild `.odix` files them
 odix-core          reader: open, lookup/prefix/fuzzy/full-text, rendering, page assembly
 odix-build         writer; uses core
 mdx                standalone MDict MDX/MDD reader
-odix-tools         convert/build/export/merge/resources library + odix-cli; uses core, build, mdx
+odix-tools         convert/build/export/merge/resources library; uses core, build, mdx
+odix-cli           the odix-cli command; uses core, tools, mdx
 odix-ffi           JNI (Android) + C API (Windows); uses core, tools
 odix-prefix-bench  benchmark binary; uses core, mdx
 ```
@@ -55,7 +56,8 @@ odix-prefix-bench  benchmark binary; uses core, mdx
 
 `convert`, `build` and `merge` all go through the pipeline in [convert.rs](crates/odix-tools/src/convert.rs): each supplies a `Source` (MDX, MDict source text, or an existing ODIX plus changes) and `Options`.
 
-- A `Source` gives typed `Record`s: MDict text (which may be an `@@@LINK=` redirect to every entry of a headword), a body taken literally, or an alias of one record. An alias survives `merge`, but MDict source text can't express it, so `export` turns it into a redirect to the headword.
+- A `Source` gives typed `Record`s: MDict text (which may be an `@@@LINK=` redirect to every entry of a headword), a body taken literally, a redirect to a headword, an alias of one record, or finished text, which is stored exactly as it is. An alias survives `merge`, but MDict source text can't express it, so `export` turns it into a redirect to the headword.
+- `prepare` is the pipeline's first part on its own: it reads a source, rewrites links and finds the templates. Stored entries go back into the pipeline as finished text, because preparing them again would drop a space that stood before a shared footer and so change the entry's `base_hash`.
 - Long jobs have a `…_with` form taking a `&dyn Job` ([job.rs](crates/odix-build/src/job.rs)) for progress and cancellation. New loops over records, blocks or files must count in a `Meter` or call `job::check`. Output is made under temporary names and moved into place at the end, so a failed or cancelled job leaves the old files; `tests/jobs.rs` cancels at every check to prove it.
 
 ### The `.odix` file ([format.rs](crates/odix-core/src/format.rs))

@@ -60,7 +60,7 @@ jobs:
       # The optional C++ MDX sort check is skipped here: the Android sources
       # it needs are not in this repo, so build.rs prints a warning and goes on.
       - name: Build
-        run: cargo build --release --locked -p odix-tools --bin ${{ env.BIN_NAME }} --target ${{ matrix.target }}
+        run: cargo build --release --locked -p odix-cli --bin ${{ env.BIN_NAME }} --target ${{ matrix.target }}
 
       - name: Package
         shell: bash

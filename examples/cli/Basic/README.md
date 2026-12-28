@@ -10,7 +10,7 @@ The full command reference is in the [README](../../../README.md#the-odix-cli-co
 Build `odix-cli` first. From the workspace root:
 
 ```bash
-cargo build --release -p odix-tools
+cargo build --release -p odix-cli
 ```
 
 Each example has a `build.sh` (Linux, macOS, Git Bash) and a `build.bat` (Windows) that write
