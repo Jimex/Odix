@@ -22,12 +22,12 @@ example-english/
 ├── resources/                  loose media files
 ├── packages/                   imported resource ZIPs, never changed
 ├── user/                       USER section items (as `--user-data` reads them)
-├── backups/                    database copies made before a format change
+├── backups/                    snapshots, and database copies made before a format change
 ├── build/<profile>/<number>/   the built .odix and .res.zip
-└── .work/                      locks and caches; safe to delete while the project is closed
+└── .work/                      locks and caches, and after a crash texts that weren't saved
 ```
 
-The names are fixed. Only the resource list is in the manifest, because its order matters. Only the manifest and `data/project.db` must exist; a missing or empty `templates/` means no templates. A missing media folder counts as empty, because Git doesn't keep empty folders, but a missing ZIP stops a build. For Git or a backup, leave out `build/` and `.work/`.
+The names are fixed. Only the resource list is in the manifest, because its order matters. Only the manifest and `data/project.db` must exist; a missing or empty `templates/` means no templates. A missing media folder counts as empty, because Git doesn't keep empty folders, but a missing ZIP stops a build. For Git or a backup, leave out `build/`, `backups/` and `.work/`. `.work/` can be deleted while the project is closed; after a crash of an editor, only once the editor has offered the texts in it.
 
 A folder is a project once it has an `.odixproj`, so creating or importing a project writes that file last.
 
@@ -253,7 +253,7 @@ For anything but `html`, a program computes `base_hash` with `odix-core` when it
 
 Each save is one change set. An item holds the *other* state of a row: the state before the change or, once undone, the state after it. Undo and redo are the same step: swap the item with the row and turn `undone` over. `norm_key` isn't in the item, and a text that comes back is hashed again, because the rules may have changed since. Sets are undone from the newest back, and a new change after an undo removes the undone sets.
 
-Templates, media and the manifest are plain files, so this history doesn't cover them. An import isn't a change set either: it makes a new project.
+Templates, media and the manifest are plain files, so this history doesn't cover them. [Snapshots](#snapshots) hold the templates and the manifest, but not the media. An import isn't a change set either: it makes a new project.
 
 ### Not in the database
 
@@ -265,6 +265,18 @@ Lists of links between entries, search indexes and check results can all be comp
 - **Building doesn't need that lock,** so `odix-cli` can build a project that is open in Studio.
 - **WAL mode** with foreign keys on. A copy of the folder is only complete when the project is closed; an editor copies an open one with `VACUUM INTO`. Network folders aren't supported, because WAL doesn't work on them.
 - **A newer database format** is refused. An older one is copied to `backups/` and then changed in one transaction.
+
+## Snapshots
+
+A snapshot is a folder in `backups/` with `project.db` (made with `VACUUM INTO`, so its history is in it too), the manifest as `manifest.json`, and `templates/`. Media aren't in it. The project may be open, also in another program, while one is made.
+
+- **The name is the time** in UTC, `20261229T101500Z`, with `-kept` at the end when only the author may remove it. A folder with such a name is always whole: it is made and removed under other names (`.new`, `.old`).
+- **Nothing changed, no snapshot:** when the newest one has the same database revision, manifest and templates, no other is made.
+- **Which ones stay:** after each new one, those that aren't kept are removed, except the newest three and the last one of each of the five newest days.
+- **Going back** first makes a snapshot of the present state. Then the database is replaced in one step, then the templates and the manifest. The revision still goes up, so nothing that remembers a revision mistakes the old state for the present one.
+- **A database or manifest that can't be read** is moved to `backups/damaged-<time>-<n>/`, and the copy from a snapshot takes its place. This needs the writer's lock.
+
+An editor keeps the texts it hasn't saved in `.work/session-<uuid>/`, one folder for each opening. The folder goes when the project is closed, so one that is still there means that the editor ended without closing it. Only the holder of the writer's lock may look into the folders of others. What the files in it look like is the editor's own business.
 
 ## Importing
 

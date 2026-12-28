@@ -12,6 +12,7 @@ pub mod file;
 pub mod import;
 pub mod manifest;
 mod project;
+pub mod snapshot;
 mod source;
 pub mod text;
 

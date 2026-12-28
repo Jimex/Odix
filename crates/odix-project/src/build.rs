@@ -177,7 +177,7 @@ impl Drop for Place {
 }
 
 /// Windows refuses to rename a folder while a virus scanner still reads a new file in it.
-fn rename_patiently(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn rename_patiently(from: &Path, to: &Path) -> Result<()> {
     let mut tries = if cfg!(windows) { 25 } else { 1 };
     loop {
         tries -= 1;
@@ -301,8 +301,9 @@ impl Snapshot {
     }
 }
 
-/// The parts in `templates/`; a missing or empty folder has none.
-pub(crate) fn read_templates(folder: &Path) -> Result<Templates> {
+/// The parts in a project's `templates/` as the author wrote them; a missing or empty folder has
+/// none. A build also rewrites their links.
+pub fn read_templates(folder: &Path) -> Result<Templates> {
     let dir = folder.join("templates");
     if templates::PARTS.iter().any(|p| dir.join(format!("{p}.html")).is_file()) {
         Ok(templates::read_dir(&dir)?)

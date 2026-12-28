@@ -43,6 +43,19 @@ fn creating_makes_a_whole_project_or_nothing() {
 }
 
 #[test]
+fn a_step_names_its_entries() {
+    let dir = Dir::new();
+    let mut p = dir.project();
+    let [a, b, r] = ids();
+    assert!(p.db().step_entries(false).unwrap().is_empty());
+    p.db_mut().apply("add", &[add(a, "a", "1"), add(b, "b", "2"), redirect(r, "c", Target::Entry(a))]).unwrap();
+    p.db_mut().apply("change", &[Edit::SetText { uid: b, text: "3".into() }]).unwrap();
+    assert_eq!((p.db().step_entries(false).unwrap(), p.db().step_entries(true).unwrap()), (vec![b], vec![]));
+    p.db_mut().undo().unwrap();
+    assert_eq!((p.db().step_entries(false).unwrap(), p.db().step_entries(true).unwrap()), (vec![a, b], vec![b]));
+}
+
+#[test]
 fn one_writer_and_any_number_of_readers() {
     let dir = Dir::new();
     let mut p = dir.project();

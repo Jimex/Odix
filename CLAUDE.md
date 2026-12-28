@@ -100,6 +100,7 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 
 - A project's build must equal what `convert` makes of the same source, except META `source.templates`; `crates/odix-project/tests/build.rs` compares every section. A new META field or section therefore has to reach projects too.
 - A build reads only its snapshot (`Snapshot` in [build.rs](crates/odix-project/src/build.rs)): the open read transaction and what was captured while the files stood still. Anything new it reads from the folder must be in that file list.
+- `crates/odix-project/src/snapshot.rs` makes and restores snapshots. What a project holds besides the database (now the manifest and the templates) has to be in its `files`, or going back leaves it as it is.
 - A project never knows about Solutions, and `odix-workspace` has no function that deletes or changes a project's files.
 
 ### Keys

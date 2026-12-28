@@ -2,11 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use odix_core::NormProfile;
-use odix_tools::job::{Job, Meter, Phase};
+use odix_tools::job::{check, Job, Meter, Phase};
 use rayon::prelude::*;
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -221,6 +222,47 @@ impl Database {
         self.revision().map(|_| ())
     }
 
+    /// Copies the database to a new file, as it is at this moment, also while others write to it.
+    pub(crate) fn copy_to(&self, file: &Path) -> Result<()> {
+        self.conn.execute("VACUUM INTO ?1", [file.to_str().ok_or_else(|| Error::Invalid(format!("{} is not Unicode", file.display())))?])?;
+        std::fs::File::options().write(true).open(file).and_then(|f| f.sync_all()).at(file)
+    }
+
+    /// Takes over everything another database of this project holds, its history too. This is one
+    /// step: a crash or cancelling leaves all as it was. The revision still goes up.
+    pub(crate) fn replace_with(&mut self, other: &Database, job: &dyn Job) -> Result<()> {
+        if !self.writable {
+            return Err(Error::ReadOnly);
+        }
+        let revision = self.revision()?.max(other.revision()?) + 1;
+        let backup = Backup::new(&other.conn, &mut self.conn)?;
+        let mut meter: Option<Meter> = None;
+        let mut left = 0;
+        loop {
+            check(job)?;
+            let step = backup.step(1024)?;
+            let p = backup.progress();
+            match &mut meter {
+                Some(m) => m.add((left - p.remaining).max(0) as u64)?,
+                None => meter = Some(Meter::new(job, Phase::Write, Some(p.pagecount.max(0) as u64))?),
+            }
+            left = p.remaining;
+            match step {
+                StepResult::Done => break,
+                StepResult::More => {}
+                _ => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        drop(backup);
+        set_info(&self.conn, "revision", &revision.to_string())
+    }
+
+    /// Fails when SQLite finds damage. This reads the whole file.
+    pub fn quick_check(&self) -> Result<()> {
+        let r: String = self.conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if r == "ok" { Ok(()) } else { Err(Error::Corrupt(r)) }
+    }
+
     /// META `source` as the import noted it; `None` for a project that wasn't imported.
     pub(crate) fn source_note(&self) -> Result<Option<serde_json::Value>> {
         let note: Option<String> = self.conn.query_row("SELECT source_note FROM import ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).optional()?;
@@ -345,6 +387,15 @@ impl Database {
     /// The label of the step [`Database::redo`] would make again.
     pub fn redo_label(&self) -> Result<Option<String>> {
         Ok(next_set(&self.conn, true)?.map(|s| s.1))
+    }
+
+    /// The entries that [`Database::undo`], or with `redo` [`Database::redo`], would change, so that
+    /// a list of entries can follow it. Some may not exist before or after.
+    pub fn step_entries(&self, redo: bool) -> Result<Vec<Uuid>> {
+        let Some((set, _)) = next_set(&self.conn, redo)? else { return Ok(Vec::new()) };
+        let mut s = self.conn.prepare_cached("SELECT uid FROM change_item WHERE set_id = ?1 AND kind = 0 ORDER BY ord")?;
+        let uids = s.query_map([set], |r| r.get::<_, [u8; 16]>(0))?.map(|u| Ok(Uuid::from_bytes(u?))).collect();
+        uids
     }
 
     /// Undoes the newest step that isn't undone; false when there is none.

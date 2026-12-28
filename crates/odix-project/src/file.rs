@@ -93,7 +93,7 @@ pub fn read_json(text: &str, path: &Path, format: &str, version: u32, features: 
 }
 
 /// Puts a file in place of the old one in one step, so that there is always a whole one.
-fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);

@@ -4,10 +4,12 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use odix_tools::job::{Job, NoJob};
+use odix_tools::templates::{self, PARTS};
 
+use crate::build::read_templates;
 use crate::db::Database;
 use crate::error::{At, Error, Result};
-use crate::file::Document;
+use crate::file::{replace, Document};
 use crate::manifest::{Manifest, ManifestFile, EXTENSION};
 use crate::text::BodyRules;
 
@@ -83,6 +85,50 @@ impl Project {
 
     pub fn manifest(&self) -> &Manifest {
         self.manifest.get()
+    }
+
+    /// Whether the manifest's file still is what this project was opened with or last saved.
+    pub fn is_manifest_current(&self) -> Result<bool> {
+        self.manifest.is_current()
+    }
+
+    /// Reads the manifest again after it was changed outside, and takes over its rules.
+    pub fn reload_manifest(&mut self, job: &dyn Job) -> Result<()> {
+        let new = ManifestFile::open(self.manifest_path())?;
+        new.get().check_change(self.manifest())?;
+        self.manifest = new;
+        if !self.is_writable() {
+            return Ok(());
+        }
+        let d = &self.manifest.get().dictionary;
+        self.db.set_rules(d.key_rules(), BodyRules::new(d.content), job)
+    }
+
+    /// Saves a template part, unless its file no longer holds `old`, which is what
+    /// [`crate::build::read_templates`] gave. An empty part has no file. Returns the part as it is
+    /// read from now on: without line breaks at its end.
+    pub fn save_template(&self, part: &str, old: &str, new: &str) -> Result<String> {
+        if !self.is_writable() {
+            return Err(Error::ReadOnly);
+        }
+        let name = PARTS.into_iter().find(|p| *p == part).ok_or_else(|| Error::Invalid(format!("there is no template {part:?}")))?;
+        let dir = self.folder.join("templates");
+        let path = dir.join(format!("{name}.html"));
+        if templates::part(&read_templates(&self.folder)?, name) != old {
+            return Err(Error::ChangedOnDisk(path));
+        }
+        let new = new.trim_end_matches(['\r', '\n']);
+        if new.is_empty() {
+            if path.exists() {
+                std::fs::remove_file(&path).at(&path)?;
+            }
+        } else {
+            std::fs::create_dir_all(&dir).at(&dir)?;
+            // Reading drops one byte-order mark, so a part that starts with one gets a second.
+            let bom = if new.starts_with('\u{feff}') { "\u{feff}" } else { "" };
+            replace(&path, format!("{bom}{new}\n").as_bytes())?;
+        }
+        Ok(new.into())
     }
 
     pub fn is_writable(&self) -> bool {
