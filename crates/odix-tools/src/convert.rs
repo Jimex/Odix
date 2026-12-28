@@ -9,7 +9,8 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 
-use odix_build::{BodySource, BuildInput, BuildReport, InputEntry, InputKey, Settings};
+use odix_build::job::{self, Job, Meter, NoJob, Phase};
+use odix_build::{move_into_place, BodySource, BuildInput, BuildReport, InputEntry, InputKey, Settings, TempFile};
 use odix_core::format::{ContentType, Meta};
 use odix_core::render::{self, Templates};
 use odix_core::{CaseFold, Odix, NormProfile};
@@ -376,18 +377,59 @@ fn prepare_body(b: String, is_html: bool, expand: Option<&render::Styles>) -> St
     }
 }
 
+/// What one record of a [`Source`] holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    /// MDict text: an entry's body, or `@@@LINK=word`, a redirect to every entry of that headword.
+    MDict(String),
+    /// An entry's body, whatever it starts with.
+    Body(String),
+    /// Another key of the record with this number. Unlike a redirect by headword, it leads to
+    /// that entry alone when others share its headword.
+    Alias(usize),
+}
+
+/// Where a redirect record leads.
+enum Link {
+    Headword(String),
+    Record(usize),
+}
+
+impl Record {
+    /// Bytes of text in the source.
+    fn text_len(&self) -> usize {
+        match self {
+            Record::MDict(t) | Record::Body(t) => t.len(),
+            Record::Alias(_) => 0,
+        }
+    }
+
+    fn split(self) -> std::result::Result<String, Link> {
+        match self {
+            Record::MDict(t) => match t.trim_start().strip_prefix("@@@LINK=") {
+                Some(l) => Err(Link::Headword(l.lines().next().unwrap_or("").trim().to_owned())),
+                None => Ok(t),
+            },
+            Record::Body(t) => Ok(t),
+            Record::Alias(i) => Err(Link::Record(i)),
+        }
+    }
+}
+
+/// Where a converter's input comes from: an MDX file, MDict source text or an ODIX file with
+/// changes. Records are numbered `0..len()`.
+///
 /// Memory: the converter does not hold the dictionary's text. Entry bodies go to
 /// a spill file in `out_dir` (deleted afterwards), the builder reads them back
-/// block by block, and the check against the MDX reads the records again.
-/// Where a converter's input comes from: an MDX file or MDict source text. Records are
-/// numbered `0..len()`; a record whose text starts with `@@@LINK=` is a redirect.
+/// block by block, and the check against the source reads the records again, so
+/// a source must give the same records each time.
 pub trait Source: Sync {
     fn len(&self) -> usize;
     fn key(&self, i: usize) -> &str;
     /// MDict header attributes: Title, Description, StyleSheet, Compact, Format, …
     fn header(&self) -> &BTreeMap<String, String>;
-    /// Calls `f` once with each record's text, in whatever order is cheapest.
-    fn for_each_record(&self, f: &mut dyn FnMut(usize, String) -> Result<()>) -> Result<()>;
+    /// Calls `f` once with each record, in whatever order is cheapest, and stops at its first error.
+    fn for_each_record(&self, f: &mut dyn FnMut(usize, Record) -> Result<()>) -> Result<()>;
     /// For the META source note.
     fn file_name(&self) -> String;
     /// The MDX key order check; not available for other sources.
@@ -420,8 +462,8 @@ impl Source for MdxSource {
     fn header(&self) -> &BTreeMap<String, String> {
         &self.mdx.header
     }
-    fn for_each_record(&self, f: &mut dyn FnMut(usize, String) -> Result<()>) -> Result<()> {
-        self.mdx.for_each_record_par(|b| self.mdx.record_text(b), |i, t| f(i, t))
+    fn for_each_record(&self, f: &mut dyn FnMut(usize, Record) -> Result<()>) -> Result<()> {
+        self.mdx.for_each_record_par(|b| self.mdx.record_text(b), |i, t| f(i, Record::MDict(t)))
     }
     fn file_name(&self) -> String {
         self.name.clone()
@@ -443,9 +485,14 @@ pub enum ResourcePlan {
 
 /// MDX (and the MDD files beside it) → `<out_dir>/<name>.odix` and `<name>.res.zip`.
 pub fn convert(mdx_path: &Path, out_dir: &Path, opts: &Options) -> Result<Report> {
+    convert_with(mdx_path, out_dir, opts, &NoJob)
+}
+
+/// [`convert`], reporting to `job`.
+pub fn convert_with(mdx_path: &Path, out_dir: &Path, opts: &Options, job: &dyn Job) -> Result<Report> {
     let src = MdxSource::open(mdx_path)?;
     let stem = mdx_path.file_stem().unwrap().to_string_lossy().into_owned();
-    convert_source(&src, &stem, &ResourcePlan::BesideMdx(mdx_path.to_path_buf()), out_dir, opts)
+    convert_source_with(&src, &stem, &ResourcePlan::BesideMdx(mdx_path.to_path_buf()), out_dir, opts, job)
 }
 
 fn header_flag(h: &BTreeMap<String, String>, name: &str) -> bool {
@@ -468,6 +515,12 @@ pub fn source_casefold(h: &BTreeMap<String, String>) -> CaseFold {
 
 /// Any [`Source`] → `<out_dir>/<stem>.odix` (and `<stem>.res.zip` when there are resources).
 pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir: &Path, opts: &Options) -> Result<Report> {
+    convert_source_with(src, stem, res, out_dir, opts, &NoJob)
+}
+
+/// [`convert_source`], reporting to `job`. The new files take the place of old ones only at the
+/// end, together: when the job fails or is cancelled before that, the old ones stay.
+pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir: &Path, opts: &Options, job: &dyn Job) -> Result<Report> {
     let mut rep = Report::default();
     let mut t = Instant::now();
 
@@ -502,7 +555,7 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
     // too, and taken out of the bodies only when they are read back.
     let spill_path = out_dir.join(format!("{stem}.bodies.tmp"));
     let mut spill = SpillFile { file: Some(std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&spill_path).with_context(|| format!("creating {}", spill_path.display()))?), path: spill_path };
-    let mut link: Vec<Option<String>> = vec![None; n_keys];
+    let mut link: Vec<Option<Link>> = (0..n_keys).map(|_| None).collect();
     // Entry key index → where its body is in the spill file (skip: bytes of movable head tags).
     let mut slots: Vec<SpillRange> = vec![SpillRange::default(); n_keys];
     // Head key → (key index, position, tag) of the first entry, in key order, that has it.
@@ -513,6 +566,7 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
     // a worker thread, which spreads it over the rayon pool) overlap: the
     // reader fills the next batch while the worker prepares this one.
     let mut too_big: Option<usize> = None;
+    let mut meter = Meter::new(job, Phase::Read, Some(n_keys as u64))?;
     std::thread::scope(|scope| -> Result<()> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(usize, String)>>(1);
         let file = spill.file.as_ref().unwrap();
@@ -577,13 +631,19 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
         let mut batch: Vec<(usize, String)> = Vec::new();
         let mut batch_bytes = 0usize;
         // A send fails only when the worker has stopped on an error, which join returns.
-        let read = src.for_each_record(&mut |i, raw| {
-            rep.mdx_body_bytes += raw.len() as u64;
-            let l = raw.trim_start().strip_prefix("@@@LINK=").map(|t| t.lines().next().unwrap_or("").trim().to_owned());
-            if l.is_some() {
-                link[i] = l;
-                return Ok(());
-            }
+        let read = src.for_each_record(&mut |i, record| {
+            meter.add(1)?;
+            rep.mdx_body_bytes += record.text_len() as u64;
+            let raw = match record.split() {
+                Ok(raw) => raw,
+                Err(l) => {
+                    if let Link::Record(t) = l {
+                        anyhow::ensure!(t < n_keys, "{:?} is an alias of record {t}, but there are {n_keys}", src.key(i));
+                    }
+                    link[i] = Some(l);
+                    return Ok(());
+                }
+            };
             batch_bytes += raw.len();
             batch.push((i, raw));
             if batch_bytes >= BATCH_BYTES {
@@ -603,10 +663,13 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
         Some(i) => anyhow::anyhow!("entry {:?} is over 4 GB", src.key(i)),
         None => e,
     })?;
+    meter.finish();
     lap(&mut rep, &mut t, "read MDX and rewrite links");
+    job::begin(job, Phase::Keys)?;
 
     rep.sort = src.sort_check();
     lap(&mut rep, &mut t, "check key order (C++ module)");
+    job::check(job)?;
 
     // 2. Resolve redirects, with the same key rules lookups use.
     let casefold = if opts.casefold_from_source { source_casefold(src.header()) } else { opts.casefold };
@@ -631,17 +694,32 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
         }
         equal_range(&by_norm, &norm.normalize(target)).filter(|&c| c != from).collect()
     };
+    // What redirect `i` leads to, for the report.
+    let target_name = |i: usize| -> &str {
+        match &link[i] {
+            Some(Link::Headword(t)) => t,
+            Some(Link::Record(r)) => src.key(*r),
+            None => "",
+        }
+    };
     let mut redirect_targets: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut dangling: Vec<usize> = Vec::new();
     for (i, l) in link.iter().enumerate() {
-        let Some(target) = l else { continue };
+        if l.is_none() {
+            continue;
+        }
+        job::check(job)?;
         rep.redirects += 1;
         let mut found: Vec<usize> = Vec::new();
         let mut visited: HashSet<usize> = HashSet::from([i]);
-        let mut frontier: Vec<(String, usize)> = vec![(target.clone(), i)];
+        let mut frontier: Vec<usize> = vec![i];
         let mut looped = false;
-        while let Some((tgt, from)) = frontier.pop() {
-            let c = candidates(&tgt, from);
+        while let Some(from) = frontier.pop() {
+            let c = match &link[from] {
+                Some(Link::Headword(t)) => candidates(t, from),
+                Some(Link::Record(r)) => vec![*r],
+                None => Vec::new(),
+            };
             let direct: Vec<usize> = c.iter().copied().filter(|&x| link[x].is_none()).collect();
             if !direct.is_empty() {
                 found.extend(direct);
@@ -649,7 +727,7 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
             }
             for x in c {
                 if visited.insert(x) {
-                    frontier.push((link[x].clone().unwrap(), x));
+                    frontier.push(x);
                 } else {
                     looped = true;
                 }
@@ -658,7 +736,7 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
         found.sort_unstable();
         found.dedup();
         if found.is_empty() {
-            let what = format!("{} → {}", src.key(i), target);
+            let what = format!("{} → {}", src.key(i), target_name(i));
             if looped {
                 rep.redirect_loops.push(what);
             } else {
@@ -676,7 +754,7 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
             (0..n_keys).into_par_iter().filter(|&i| link[i].is_none()).map(|i| (legacy.normalize(src.key(i)).into_boxed_str(), i as u32)).collect();
         by_legacy.par_sort_unstable();
         for &i in &dangling {
-            let target = link[i].as_deref().unwrap_or("");
+            let target = target_name(i);
             let mut keys: Vec<&str> = equal_range(&by_legacy, &legacy.normalize(target)).map(|c| src.key(c)).collect();
             keys.sort_unstable();
             keys.dedup();
@@ -748,6 +826,9 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
     // 5–7. Build the ODIX file.
     let odix_path = out_dir.join(format!("{stem}.odix"));
     let zip_name = resources::res_zip_name(&stem);
+    // Both files are made under other names and moved into place once everything is done.
+    let new_odix = TempFile(out_dir.join(format!("{stem}.odix.part")));
+    let mut new_zip: Option<TempFile> = None;
     let with_res = opts.resources
         && match res {
             ResourcePlan::BesideMdx(mdx_path) => !resources::mdx_resources(mdx_path).is_empty() || resources::has_loose_files(mdx_path),
@@ -823,7 +904,7 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
         custom: opts.custom.clone(),
     };
     lap(&mut rep, &mut t, "prepare entries");
-    let build = odix_build::build(
+    let build = odix_build::build_with(
         BuildInput {
             meta,
             entries,
@@ -835,7 +916,8 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
             user_data: opts.user_data.clone(),
         },
         &opts.settings,
-        &odix_path,
+        &new_odix.0,
+        job,
     )
     .context("building the ODIX file")?;
     if let Some(u) = &opts.user_data {
@@ -848,19 +930,21 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
 
     // 8. Resources.
     if with_res && !matches!(res, ResourcePlan::Keep(_)) {
-        let zip_path = out_dir.join(&zip_name);
+        let zip = new_zip.insert(TempFile(out_dir.join(format!("{zip_name}.part"))));
+        let zip_path = &zip.0;
         rep.resources = Some(match res {
-            ResourcePlan::BesideMdx(mdx_path) => resources::write_zip(mdx_path, &resources::mdx_resources(mdx_path), &zip_path, &uuid.to_string())?,
-            ResourcePlan::Sources(v) => resources::pack(v, &zip_path, Some(&uuid.to_string()))?,
+            ResourcePlan::BesideMdx(mdx_path) => resources::write_zip(mdx_path, &resources::mdx_resources(mdx_path), zip_path, &uuid.to_string(), job)?,
+            ResourcePlan::Sources(v) => resources::pack_with(v, zip_path, Some(&uuid.to_string()), job, |_| {})?,
             ResourcePlan::Keep(_) => unreachable!(),
         });
-        rep.zip_path = Some(zip_path);
         lap(&mut rep, &mut t, "write resource ZIP");
     }
 
     // 9. Check every headword and redirect against the MDX.
     if opts.verify {
-        let odix = Odix::open(&odix_path)?;
+        let total = entry_idx.len() + n_keys + redirect_targets.len();
+        let mut meter = Meter::new(job, Phase::Verify, Some(total as u64))?;
+        let odix = Odix::open(&new_odix.0)?;
         odix.verify()?;
         // Found templates were taken out of the entries, so they go back around each one;
         // given templates were never in them.
@@ -870,6 +954,7 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
             entry_idx.iter().enumerate().map(|(j, &i)| (build.entry_id_of[j], i)).collect();
         by_id.sort_unstable();
         for &(id, i) in &by_id {
+            meter.add(1)?;
             v.checked += 1;
             let key = src.key(i);
             let hits = odix.lookup(key)?;
@@ -884,11 +969,13 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
             }
         }
         // Bodies: each MDX record prepared again, one at a time, against the stored entry.
-        src.for_each_record(&mut |i, raw| {
+        src.for_each_record(&mut |i, record| {
+            meter.add(1)?;
             let j = input_index[i];
             if j == usize::MAX {
                 return Ok(());
             }
+            let Ok(raw) = record.split() else { anyhow::bail!("record {i} of the source changed during the conversion") };
             let id = build.entry_id_of[j];
             let mut expected = prepare_body(raw, is_html, expand);
             if moved {
@@ -908,6 +995,7 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
             Ok(())
         })?;
         for (i, targets) in &redirect_targets {
+            meter.add(1)?;
             v.redirects_checked += 1;
             let hits = odix.lookup(src.key(*i))?;
             let ok = targets.iter().all(|t| {
@@ -921,8 +1009,18 @@ pub fn convert_source(src: &dyn Source, stem: &str, res: &ResourcePlan, out_dir:
                 }
             }
         }
+        meter.finish();
         rep.verify = Some(v);
         lap(&mut rep, &mut t, "verify");
+    }
+
+    // 10. Move the new files into place; from here on the job can't be cancelled.
+    job::check(job)?;
+    move_into_place(&new_odix.0, &odix_path).with_context(|| format!("moving the new file to {}", odix_path.display()))?;
+    if let Some(z) = &new_zip {
+        let zip_path = out_dir.join(&zip_name);
+        move_into_place(&z.0, &zip_path).with_context(|| format!("moving the new file to {}", zip_path.display()))?;
+        rep.zip_path = Some(zip_path);
     }
 
     rep.build = build;

@@ -21,10 +21,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use odix_build::job::{self, Job, NoJob, Phase};
 use odix_core::render::Templates;
 use odix_core::Odix;
 
-use crate::convert::{convert_source, Options, Report, ResourcePlan, Source};
+use crate::convert::{convert_source_with, Options, Record, Report, ResourcePlan, Source};
 use crate::export::SourceMeta;
 use crate::source_text::TextSource;
 
@@ -98,6 +99,9 @@ struct Rec {
     before: String,
     after: String,
     live: bool,
+    /// For a link that leads to one entry only, though others have the same headword: its
+    /// record. The other links lead to every entry of their headword, also to ones added later.
+    only: Option<usize>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -128,6 +132,8 @@ pub struct Model<'a> {
     recs: Vec<Rec>,
     by_key: HashMap<String, Vec<usize>>,
     by_norm: HashMap<String, Vec<usize>>,
+    /// Record → the links that lead to it alone ([`Rec::only`]).
+    only_links: HashMap<usize, Vec<usize>>,
     /// Ignore `base_hash` mismatches.
     pub force: bool,
     pub report: MergeReport,
@@ -140,6 +146,7 @@ impl<'a> Model<'a> {
             recs: Vec::new(),
             by_key: HashMap::new(),
             by_norm: HashMap::new(),
+            only_links: HashMap::new(),
             force: false,
             report: MergeReport { entries_before: odix.entry_count(), ..Default::default() },
         };
@@ -152,10 +159,25 @@ impl<'a> Model<'a> {
         }
         let mut variants = Vec::new();
         odix.for_each_variant(|k, id| variants.push((k.to_owned(), id)))?;
-        for (k, id) in variants {
-            let target = headwords[id as usize].clone();
+        // How many entries each headword has, and how many of them each variant leads to.
+        let mut homographs: HashMap<&str, usize> = HashMap::new();
+        for hw in &headwords {
+            *homographs.entry(hw).or_default() += 1;
+        }
+        let mut reached: HashMap<(&str, &str), usize> = HashMap::new();
+        for (k, id) in &variants {
+            *reached.entry((k, &headwords[*id as usize])).or_default() += 1;
+        }
+        for (k, id) in &variants {
+            let target = &headwords[*id as usize];
             if k != target {
-                m.push(k, Body::Link(target));
+                m.push(k.clone(), Body::Link(target.clone()));
+                if reached[&(k.as_str(), target.as_str())] < homographs[target.as_str()] {
+                    // Entry ids are the numbers of their records: they were added first.
+                    let l = m.recs.len() - 1;
+                    m.recs[l].only = Some(*id as usize);
+                    m.only_links.entry(*id as usize).or_default().push(l);
+                }
             }
         }
         Ok(m)
@@ -165,7 +187,7 @@ impl<'a> Model<'a> {
         let i = self.recs.len();
         self.by_key.entry(key.clone()).or_default().push(i);
         self.by_norm.entry(self.odix.normalize(&key)).or_default().push(i);
-        self.recs.push(Rec { key, body, before: String::new(), after: String::new(), live: true });
+        self.recs.push(Rec { key, body, before: String::new(), after: String::new(), live: true, only: None });
     }
 
     /// Live records of `key` as spelled or, when there are none, by the key rules;
@@ -230,6 +252,12 @@ impl<'a> Model<'a> {
                     for i in t {
                         self.recs[i].live = false;
                         self.report.deleted += 1;
+                        // Links to this entry alone go with it, not over to its homographs.
+                        for l in self.only_links.remove(&i).unwrap_or_default() {
+                            if std::mem::replace(&mut self.recs[l].live, false) {
+                                self.report.redirects_removed += 1;
+                            }
+                        }
                     }
                     if index.is_none() {
                         for i in self.find(headword, true) {
@@ -353,7 +381,16 @@ impl<'a> Model<'a> {
         // given templates stay as they are (see the merge options).
         let tm = if crate::templates::is_given(self.odix) { Templates::default() } else { self.odix.templates()?.clone() };
         let mut report = self.report;
-        let recs: Vec<Rec> = self.recs.into_iter().filter(|r| r.live).collect();
+        // Record numbers once the dead ones are left out. A link to one entry whose record was
+        // replaced leads to its headword again.
+        let mut number: Vec<Option<usize>> = vec![None; self.recs.len()];
+        for (n, (i, _)) in self.recs.iter().enumerate().filter(|(_, r)| r.live).enumerate() {
+            number[i] = Some(n);
+        }
+        let mut recs: Vec<Rec> = self.recs.into_iter().filter(|r| r.live).collect();
+        for r in &mut recs {
+            r.only = r.only.and_then(|i| number[i]);
+        }
         report.entries_after = recs.iter().filter(|r| !matches!(r.body, Body::Link(_))).count();
         Ok((MergeSource { odix: self.odix, recs, header: meta.to_header(), tm, name: "merge".into() }, report))
     }
@@ -378,8 +415,12 @@ impl Source for MergeSource<'_> {
     fn header(&self) -> &BTreeMap<String, String> {
         &self.header
     }
-    fn for_each_record(&self, f: &mut dyn FnMut(usize, String) -> Result<()>) -> Result<()> {
+    fn for_each_record(&self, f: &mut dyn FnMut(usize, Record) -> Result<()>) -> Result<()> {
         for (i, r) in self.recs.iter().enumerate() {
+            if let Some(n) = r.only {
+                f(i, Record::Alias(n))?;
+                continue;
+            }
             let text = match &r.body {
                 // The page head goes back in front, so the converter finds it again; notes
                 // go after it, so they don't hide it.
@@ -390,7 +431,7 @@ impl Source for MergeSource<'_> {
                 Body::Text(t) => format!("{}{t}{}", r.before, r.after),
                 Body::Link(t) => format!("@@@LINK={t}"),
             };
-            f(i, text)?;
+            f(i, Record::MDict(text))?;
         }
         Ok(())
     }
@@ -457,6 +498,12 @@ fn replace_file(new: &Path, target: &Path, backup: bool) -> Result<Option<PathBu
 /// Nothing is written when the check of the result fails, or in `strict` mode when a
 /// change is not found or conflicts.
 pub fn merge(base: &Path, patches: &[PathBuf], opts: &MergeOptions, warn: &mut dyn FnMut(&str)) -> Result<MergeReport> {
+    merge_with(base, patches, opts, warn, &NoJob)
+}
+
+/// [`merge`], reporting to `job`. A cancelled merge replaces nothing.
+pub fn merge_with(base: &Path, patches: &[PathBuf], opts: &MergeOptions, warn: &mut dyn FnMut(&str), job: &dyn Job) -> Result<MergeReport> {
+    job::begin(job, Phase::Read)?;
     let start = std::time::Instant::now();
     let target = opts.out.clone().unwrap_or_else(|| base.to_path_buf());
     let stem = target.file_stem().unwrap_or_default().to_string_lossy().into_owned();
@@ -547,7 +594,7 @@ pub fn merge(base: &Path, patches: &[PathBuf], opts: &MergeOptions, warn: &mut d
 
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work)?;
-        let r = convert_source(&src, &stem, &plan, &work, &o);
+        let r = convert_source_with(&src, &stem, &plan, &work, &o, job);
         let r = match r {
             Ok(r) => r,
             Err(e) => {

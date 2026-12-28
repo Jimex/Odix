@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::convert::Source;
+use crate::convert::{Record, Source};
 
 /// The end-of-entry line.
 pub const END: &str = "</>";
@@ -156,9 +156,9 @@ impl Source for TextSource {
     fn header(&self) -> &BTreeMap<String, String> {
         &self.header
     }
-    fn for_each_record(&self, f: &mut dyn FnMut(usize, String) -> Result<()>) -> Result<()> {
+    fn for_each_record(&self, f: &mut dyn FnMut(usize, Record) -> Result<()>) -> Result<()> {
         for i in 0..self.entries.len() {
-            f(i, self.body(i).to_owned())?;
+            f(i, Record::MDict(self.body(i).to_owned()))?;
         }
         Ok(())
     }

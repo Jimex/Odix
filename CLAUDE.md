@@ -55,6 +55,9 @@ odix-prefix-bench  benchmark binary; uses core, mdx
 
 `convert`, `build` and `merge` all go through the pipeline in [convert.rs](crates/odix-tools/src/convert.rs): each supplies a `Source` (MDX, MDict source text, or an existing ODIX plus changes) and `Options`.
 
+- A `Source` gives typed `Record`s: MDict text (which may be an `@@@LINK=` redirect to every entry of a headword), a body taken literally, or an alias of one record. An alias survives `merge`, but MDict source text can't express it, so `export` turns it into a redirect to the headword.
+- Long jobs have a `…_with` form taking a `&dyn Job` ([job.rs](crates/odix-build/src/job.rs)) for progress and cancellation. New loops over records, blocks or files must count in a `Meter` or call `job::check`. Output is made under temporary names and moved into place at the end, so a failed or cancelled job leaves the old files; `tests/jobs.rs` cancels at every check to prove it.
+
 ### The `.odix` file ([format.rs](crates/odix-core/src/format.rs))
 
 A 64-byte header (starting with the 9-byte magic `ODIX\0\r\n\x1a\n`), a section table, and 4 KB-aligned sections with 4-byte tags:

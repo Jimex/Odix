@@ -10,6 +10,8 @@ pub mod source_text;
 pub mod templates;
 pub mod user_data;
 
+pub use odix_build::job;
+
 /// "YYYY-MM-DDTHH:MM:SSZ" for the current time, without a date crate.
 pub fn now_iso8601() -> String {
     let secs = std::time::SystemTime::now()

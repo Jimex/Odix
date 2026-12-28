@@ -104,7 +104,7 @@ fn pack(sources: &[PathBuf], out: Option<PathBuf>, for_odix: Option<PathBuf>, uu
         }
     }
 
-    let r = resources::pack_with(sources, &out, uuid.as_deref(), |step| match step {
+    let r = resources::pack_with(sources, &out, uuid.as_deref(), &odix_tools::job::NoJob, |step| match step {
         PackStep::LooseBeside(mdx) => {
             let n = resources::loose_files(mdx).len();
             if n > 0 {

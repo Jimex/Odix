@@ -11,6 +11,9 @@ use unicode_normalization::UnicodeNormalization;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
+use odix_build::job::{Job, Meter, NoJob, Phase};
+use odix_build::{move_into_place, TempFile};
+
 use crate::links::clean_path;
 
 const STORED: &[&str] = &[
@@ -132,10 +135,12 @@ pub fn has_loose_files(mdx_path: &Path) -> bool {
 /// The MDX's packed resources ([`mdx_resources`]: MDD files or resource ZIPs) and the loose files
 /// next to it → `out`, as the converter packs them. `out` may be one of those ZIPs: they are read
 /// before it is replaced.
-pub fn write_zip(mdx_path: &Path, mdds: &[PathBuf], out: &Path, uuid: &str) -> Result<ResReport> {
+pub fn write_zip(mdx_path: &Path, mdds: &[PathBuf], out: &Path, uuid: &str, job: &dyn Job) -> Result<ResReport> {
+    let mut meter = Meter::new(job, Phase::Resources, None)?;
     let mut z = ZipPacker::create(out)?;
     // Loose files win over MDD members of the same name, as in MDict readers.
     for p in loose_files(mdx_path) {
+        meter.add(1)?;
         let data = std::fs::read(&p)?;
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
         if z.add(&name, &data)? {
@@ -143,8 +148,9 @@ pub fn write_zip(mdx_path: &Path, mdds: &[PathBuf], out: &Path, uuid: &str) -> R
         }
     }
     for mdd_path in mdds {
-        z.add_source(mdd_path)?;
+        z.add_source(mdd_path, &mut meter)?;
     }
+    meter.finish();
     z.finish(Some(uuid))
 }
 
@@ -155,21 +161,23 @@ pub fn safe_member_name(name: &str) -> bool {
         && !name.split('/').any(|s| s == ".." || s.contains(':'))
 }
 
-/// Writes a resource ZIP: to `<out>.tmp` first, renamed over `out` by [`ZipPacker::finish`].
+/// Writes a resource ZIP: to `<out>.tmp` first, renamed over `out` by [`ZipPacker::finish`]
+/// or deleted when the packer is dropped before that.
 /// The first member of a name wins; later ones are counted as duplicates.
 pub struct ZipPacker {
     zw: ZipWriter<BufWriter<File>>,
     seen: HashSet<String>,
     base: SimpleFileOptions,
-    tmp: PathBuf,
+    /// After `zw`, which has the file open and is dropped first.
+    tmp: TempFile,
     out: PathBuf,
     pub rep: ResReport,
 }
 
 impl ZipPacker {
     pub fn create(out: &Path) -> Result<ZipPacker> {
-        let tmp = PathBuf::from(format!("{}.tmp", out.display()));
-        let f = File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        let tmp = TempFile(PathBuf::from(format!("{}.tmp", out.display())));
+        let f = File::create(&tmp.0).with_context(|| format!("creating {}", tmp.0.display()))?;
         Ok(ZipPacker {
             zw: ZipWriter::new(BufWriter::with_capacity(1 << 20, f)),
             seen: HashSet::new(),
@@ -210,9 +218,12 @@ impl ZipPacker {
         Ok(true)
     }
 
-    /// Adds every member of an MDD, a ZIP or a folder (see [`for_each_member`]).
-    pub fn add_source(&mut self, path: &Path) -> Result<()> {
-        for_each_member(path, |name, data| self.add(name, data).map(|_| ()))
+    /// Adds every member of an MDD, a ZIP or a folder (see [`for_each_member`]), counting them in `meter`.
+    pub fn add_source(&mut self, path: &Path, meter: &mut Meter) -> Result<()> {
+        for_each_member(path, |name, data| {
+            meter.add(1)?;
+            self.add(name, data).map(|_| ())
+        })
     }
 
     /// Writes the comment (`ODIX-UUID=…` when a UUID is given) and moves the ZIP into place.
@@ -224,10 +235,7 @@ impl ZipPacker {
         let f = w.into_inner().map_err(|e| e.into_error())?;
         f.sync_all()?;
         drop(f);
-        if self.out.exists() {
-            std::fs::remove_file(&self.out)?;
-        }
-        std::fs::rename(&self.tmp, &self.out)?;
+        move_into_place(&self.tmp.0, &self.out)?;
         self.rep.zip_bytes = std::fs::metadata(&self.out)?.len();
         Ok(self.rep)
     }
@@ -366,26 +374,29 @@ pub fn pack_steps(sources: &[PathBuf]) -> Result<Vec<PackStep>> {
 
 /// Packs `sources` (see [`pack_steps`]) into the resource ZIP `out`; the first file of a name wins.
 pub fn pack(sources: &[PathBuf], out: &Path, uuid: Option<&str>) -> Result<ResReport> {
-    pack_with(sources, out, uuid, |_| {})
+    pack_with(sources, out, uuid, &NoJob, |_| {})
 }
 
-/// [`pack`], calling `progress` before each step.
-pub fn pack_with(sources: &[PathBuf], out: &Path, uuid: Option<&str>, mut progress: impl FnMut(&PackStep)) -> Result<ResReport> {
+/// [`pack`], reporting to `job` and calling `on_step` before each step.
+pub fn pack_with(sources: &[PathBuf], out: &Path, uuid: Option<&str>, job: &dyn Job, mut on_step: impl FnMut(&PackStep)) -> Result<ResReport> {
     let steps = pack_steps(sources)?;
+    let mut meter = Meter::new(job, Phase::Resources, None)?;
     let mut z = ZipPacker::create(out)?;
     for step in &steps {
-        progress(step);
+        on_step(step);
         match step {
             PackStep::LooseBeside(mdx) => {
                 for p in loose_files(mdx) {
+                    meter.add(1)?;
                     let data = std::fs::read(&p)?;
                     if z.add(&p.file_name().unwrap().to_string_lossy(), &data)? {
                         z.rep.loose += 1;
                     }
                 }
             }
-            PackStep::Source(p) => z.add_source(p)?,
+            PackStep::Source(p) => z.add_source(p, &mut meter)?,
         }
     }
+    meter.finish();
     z.finish(uuid)
 }
