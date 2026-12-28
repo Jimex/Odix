@@ -14,4 +14,7 @@ libdeflater.workspace = true
 ripemd.workspace = true
 encoding_rs.workspace = true
 regex.workspace = true
+
+[dev-dependencies]
+# Makes LZO blocks, and what the reader's own decoder is compared with.
 lzokay-native = "0.1"

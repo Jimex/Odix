@@ -4,16 +4,25 @@
 //! as MDict readers do. Records are read by decompressing their record block.
 //! Files encrypted with a registration code (Encrypted bit 0) are refused;
 //! key-index encryption (bit 1) is handled.
+//!
+//! Nothing a file says about itself is trusted: a damaged file gives an error, or
+//! wrong text where only text is damaged, but never a panic. Sizes in it don't
+//! decide how much memory is allocated; what is really in the file does.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
 use memmap2::Mmap;
 use ripemd::{Digest, Ripemd128};
+
+mod lzo;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextEncoding {
@@ -76,21 +85,34 @@ pub struct Mdx {
     pub inflater: Inflater,
 }
 
-fn be_u64(b: &[u8], o: usize) -> u64 {
-    u64::from_be_bytes(b[o..o + 8].try_into().unwrap())
+/// Reads a file, or a part of one, from start to end. `None`: it ends too early.
+struct Parts<'a> {
+    data: &'a [u8],
+    pos: usize,
 }
-fn be_u32(b: &[u8], o: usize) -> u32 {
-    u32::from_be_bytes(b[o..o + 4].try_into().unwrap())
+
+impl<'a> Parts<'a> {
+    fn take(&mut self, n: u64) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(usize::try_from(n).ok()?)?;
+        let part = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(part)
+    }
+    /// A big-endian number of `size` bytes, at most 8.
+    fn uint(&mut self, size: u64) -> Option<u64> {
+        self.take(size).map(be)
+    }
 }
-fn be_u16(b: &[u8], o: usize) -> u16 {
-    u16::from_be_bytes(b[o..o + 2].try_into().unwrap())
+
+fn be(b: &[u8]) -> u64 {
+    b.iter().fold(0, |n, &b| n << 8 | b as u64)
 }
 
 fn unescape_attr(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
 }
 
-/// Decrypts the key block index (Encrypted bit 1).
+/// Decrypts the key block index (Encrypted bit 1), which is at least 8 bytes.
 fn decrypt_key_info(block: &[u8]) -> Vec<u8> {
     let mut seed = block[4..8].to_vec();
     seed.extend_from_slice(&0x3695u32.to_le_bytes());
@@ -112,7 +134,7 @@ fn parse_key_block(block: &[u8], v2: bool, encoding: TextEncoding, keys: &mut Ve
     let mut i = 0usize;
     let id_len = if v2 { 8 } else { 4 };
     while i + id_len <= block.len() {
-        let offset = if v2 { be_u64(block, i) } else { be_u32(block, i) as u64 };
+        let offset = be(&block[i..i + id_len]);
         i += id_len;
         let start = i;
         if utf16 {
@@ -131,6 +153,14 @@ fn parse_key_block(block: &[u8], v2: bool, encoding: TextEncoding, keys: &mut Ve
     }
 }
 
+/// The most to allocate for a block at once, whatever size the file gives for it.
+/// Few blocks are larger or shrink more; those grow as they are decompressed.
+fn trusted_size(compressed: usize) -> usize {
+    compressed.saturating_mul(32).max(16 << 20)
+}
+
+/// Decompresses a block. The result may be shorter or longer than `decomp_size`
+/// when the file gives a wrong size.
 pub fn decompress_block(block: &[u8], decomp_size: usize, inflater: Inflater) -> Result<Vec<u8>> {
     if block.len() < 8 {
         bail!("compressed block too short");
@@ -139,24 +169,19 @@ pub fn decompress_block(block: &[u8], decomp_size: usize, inflater: Inflater) ->
     let data = &block[8..];
     match kind {
         0 => Ok(data.to_vec()),
-        1 => {
-            let mut cur = std::io::Cursor::new(data);
-            lzokay_native::decompress(&mut cur, Some(decomp_size)).map_err(|e| anyhow!("LZO: {e:?}"))
+        1 => lzo::decompress(data, decomp_size.min(trusted_size(data.len()))),
+        2 if inflater == Inflater::Libdeflate && decomp_size <= trusted_size(data.len()) => {
+            let mut out = vec![0u8; decomp_size];
+            let mut d = libdeflater::Decompressor::new();
+            let n = d.zlib_decompress(data, &mut out).map_err(|e| anyhow!("libdeflate: {e:?}"))?;
+            out.truncate(n);
+            Ok(out)
         }
-        2 => match inflater {
-            Inflater::Standard => {
-                let mut out = Vec::with_capacity(decomp_size);
-                flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).context("zlib")?;
-                Ok(out)
-            }
-            Inflater::Libdeflate => {
-                let mut out = vec![0u8; decomp_size];
-                let mut d = libdeflater::Decompressor::new();
-                let n = d.zlib_decompress(data, &mut out).map_err(|e| anyhow!("libdeflate: {e:?}"))?;
-                out.truncate(n);
-                Ok(out)
-            }
-        },
+        2 => {
+            let mut out = Vec::with_capacity(decomp_size.min(trusted_size(data.len())));
+            flate2::read::ZlibDecoder::new(data).read_to_end(&mut out).context("zlib")?;
+            Ok(out)
+        }
         k => bail!("unknown block compression {k}"),
     }
 }
@@ -167,18 +192,27 @@ impl Mdx {
         let is_mdd = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mdd"));
         let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let data = unsafe { Mmap::map(&f)? };
-        let d: &[u8] = &data;
+        Mdx::parse(data, path, is_mdd, inflater)
+    }
+
+    /// `path` is only for messages.
+    fn parse(data: Mmap, path: &Path, is_mdd: bool, inflater: Inflater) -> Result<Mdx> {
+        let mut d = Parts { data: &data, pos: 0 };
+        let damaged = |what: &str| anyhow!("{} is damaged or cut off: {what}", path.display());
 
         // Header: u32 BE length, UTF-16LE XML, adler32.
-        let hlen = be_u32(d, 0) as usize;
-        let hbytes = &d[4..4 + hlen];
+        let not = || anyhow!("{} is not an MDX or MDD file", path.display());
+        let hbytes = d.uint(4).and_then(|n| d.take(n)).ok_or_else(not)?;
         let htext = String::from_utf16_lossy(
             &hbytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>(),
         );
-        let re = regex::Regex::new(r#"(?s)(\w+)="(.*?)""#).unwrap();
+        if !htext.trim_start_matches(['\u{feff}', ' ', '\r', '\n']).starts_with('<') {
+            return Err(not());
+        }
+        static ATTR: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?s)(\w+)="(.*?)""#).unwrap());
         let header: BTreeMap<String, String> =
-            re.captures_iter(&htext).map(|c| (c[1].to_string(), unescape_attr(&c[2]))).collect();
-        let mut pos = 4 + hlen + 4;
+            ATTR.captures_iter(&htext).map(|c| (c[1].to_string(), unescape_attr(&c[2]))).collect();
+        d.take(4).ok_or_else(|| damaged("it ends after the header"))?;
 
         let version: f32 = header.get("GeneratedByEngineVersion").and_then(|v| v.trim().parse().ok()).unwrap_or(2.0);
         if version >= 3.0 {
@@ -203,112 +237,85 @@ impl Mdx {
                 _ => TextEncoding::Utf8,
             }
         };
-        let utf16 = encoding == TextEncoding::Utf16Le;
 
-        // Key section header.
-        let (num_key_blocks, _num_entries, key_info_decomp, key_info_size, key_blocks_size);
+        // Key section header: number of key blocks, number of entries, decompressed size
+        // of the key block index (v2), its size in the file, size of all key blocks.
+        let word = if v2 { 8 } else { 4 };
+        let mut fields = [0u64; 5];
+        for (i, f) in fields.iter_mut().enumerate() {
+            if v2 || i != 2 {
+                *f = d.uint(word).ok_or_else(|| damaged("it ends in the key section header"))?;
+            }
+        }
+        let [num_key_blocks, _num_entries, key_info_decomp, key_info_size, key_blocks_size] = fields;
         if v2 {
-            num_key_blocks = be_u64(d, pos) as usize;
-            _num_entries = be_u64(d, pos + 8);
-            key_info_decomp = be_u64(d, pos + 16) as usize;
-            key_info_size = be_u64(d, pos + 24) as usize;
-            key_blocks_size = be_u64(d, pos + 32) as usize;
-            pos += 40 + 4;
-        } else {
-            num_key_blocks = be_u32(d, pos) as usize;
-            _num_entries = be_u32(d, pos + 4) as u64;
-            key_info_decomp = 0;
-            key_info_size = be_u32(d, pos + 8) as usize;
-            key_blocks_size = be_u32(d, pos + 12) as usize;
-            pos += 16;
+            d.take(4).ok_or_else(|| damaged("it ends in the key section header"))?;
         }
 
         // Key block index: compressed and encrypted sizes of each key block.
-        let info_raw = &d[pos..pos + key_info_size];
-        pos += key_info_size;
+        let info_raw = d.take(key_info_size).ok_or_else(|| damaged("the key block index goes past its end"))?;
         let info: Vec<u8> = if v2 {
+            if info_raw.len() < 8 {
+                return Err(damaged("the key block index is too short"));
+            }
             let block = if encrypted & 2 != 0 { decrypt_key_info(info_raw) } else { info_raw.to_vec() };
-            decompress_block(&block, key_info_decomp, Inflater::Standard).context("key block index")?
+            let size = usize::try_from(key_info_decomp).unwrap_or(usize::MAX);
+            decompress_block(&block, size, Inflater::Standard).map_err(|e| damaged(&format!("the key block index can't be read: {e:#}")))?
         } else {
             info_raw.to_vec()
         };
-        let mut key_block_sizes = Vec::with_capacity(num_key_blocks);
-        let mut key_text: Vec<(String, String)> = Vec::with_capacity(num_key_blocks);
-        let mut ip = 0usize;
-        let term = if v2 { 1 } else { 0 };
-        let unit = if utf16 { 2 } else { 1 };
-        for _ in 0..num_key_blocks {
-            if v2 {
-                ip += 8;
-                let fs = be_u16(&info, ip) as usize;
-                let first = decode_text(encoding, &info[ip + 2..ip + 2 + fs * unit]);
-                ip += 2 + (fs + term) * unit;
-                let ls = be_u16(&info, ip) as usize;
-                let last = decode_text(encoding, &info[ip + 2..ip + 2 + ls * unit]);
-                ip += 2 + (ls + term) * unit;
-                let comp = be_u64(&info, ip) as usize;
-                let decomp = be_u64(&info, ip + 8) as usize;
-                ip += 16;
-                key_block_sizes.push((comp, decomp));
-                key_text.push((first, last));
-            } else {
-                ip += 4;
-                let fs = info[ip] as usize;
-                let first = decode_text(encoding, &info[ip + 1..ip + 1 + fs * unit]);
-                ip += 1 + fs * unit;
-                let ls = info[ip] as usize;
-                let last = decode_text(encoding, &info[ip + 1..ip + 1 + ls * unit]);
-                ip += 1 + ls * unit;
-                let comp = be_u32(&info, ip) as usize;
-                let decomp = be_u32(&info, ip + 4) as usize;
-                ip += 8;
-                key_block_sizes.push((comp, decomp));
-                key_text.push((first, last));
-            }
-        }
+        let mut info = Parts { data: &info, pos: 0 };
+        // Its first and last key, and its sizes. The lengths of the keys are in characters.
+        let mut next_block = || -> Option<(String, String, u64, u64)> {
+            let (len_size, end) = if v2 { (2, 1) } else { (1, 0) };
+            let unit = if encoding == TextEncoding::Utf16Le { 2 } else { 1 };
+            info.take(word)?;
+            let mut text = || {
+                let n = info.uint(len_size)?;
+                let text = decode_text(encoding, info.take(n * unit)?);
+                info.take(end * unit)?;
+                Some(text)
+            };
+            Some((text()?, text()?, info.uint(word)?, info.uint(word)?))
+        };
 
         // Key blocks.
         let mut keys = Vec::new();
-        let mut key_blocks = Vec::with_capacity(num_key_blocks);
-        let mut kp = pos;
-        for (&(comp, decomp), (first, last)) in key_block_sizes.iter().zip(key_text) {
-            let block = decompress_block(&d[kp..kp + comp], decomp, inflater).context("key block")?;
-            key_blocks.push(KeyBlockInfo { first, last, file_offset: kp, comp_size: comp, decomp_size: decomp });
-            kp += comp;
+        let mut key_blocks = Vec::new();
+        let mut blocks = Parts { data: d.data, pos: d.pos };
+        for i in 0..num_key_blocks {
+            let (first, last, comp, decomp) = next_block().ok_or_else(|| damaged(&format!("the key block index ends at block {i} of {num_key_blocks}")))?;
+            let file_offset = blocks.pos;
+            let block = blocks.take(comp).ok_or_else(|| damaged(&format!("key block {i} goes past its end")))?;
+            let decomp_size = usize::try_from(decomp).unwrap_or(usize::MAX);
+            key_blocks.push(KeyBlockInfo { first, last, file_offset, comp_size: block.len(), decomp_size });
+            let block = decompress_block(block, decomp_size, inflater).map_err(|e| damaged(&format!("key block {i} can't be read: {e:#}")))?;
             parse_key_block(&block, v2, encoding, &mut keys);
         }
-        pos += key_blocks_size;
+        d.take(key_blocks_size).ok_or_else(|| damaged("the key blocks go past its end"))?;
 
-        // Record section.
-        let (num_rec_blocks, rec_info_size, word) = if v2 {
-            let n = be_u64(d, pos) as usize;
-            let info = be_u64(d, pos + 16) as usize;
-            pos += 32;
-            (n, info, 8)
-        } else {
-            let n = be_u32(d, pos) as usize;
-            let info = be_u32(d, pos + 8) as usize;
-            pos += 16;
-            (n, info, 4)
-        };
-        let mut record_blocks = Vec::with_capacity(num_rec_blocks);
-        let mut file_offset = (pos + rec_info_size) as u64;
+        // Record section: number of blocks, number of entries, size of the block table,
+        // size of all blocks.
+        let mut field = || d.uint(word).ok_or_else(|| damaged("it ends before the records"));
+        let (num_rec_blocks, _, rec_info_size, _) = (field()?, field()?, field()?, field()?);
+        let mut blocks = Parts { data: d.data, pos: d.pos };
+        let outside = || damaged("the record block table goes past its end");
+        let table = num_rec_blocks.checked_mul(2 * word).and_then(|n| d.take(n)).ok_or_else(outside)?;
+        blocks.take(rec_info_size).ok_or_else(outside)?;
+        let mut record_blocks = Vec::with_capacity(table.len() / (2 * word) as usize);
         let mut decomp_offset = 0u64;
-        for i in 0..num_rec_blocks {
-            let o = pos + i * 2 * word;
-            let (comp, decomp) = if v2 {
-                (be_u64(d, o), be_u64(d, o + 8))
-            } else {
-                (be_u32(d, o) as u64, be_u32(d, o + 4) as u64)
-            };
-            record_blocks.push(RecordBlock { comp_size: comp, decomp_size: decomp, file_offset, decomp_offset });
-            file_offset += comp;
-            decomp_offset += decomp;
+        for (i, sizes) in table.chunks_exact(2 * word as usize).enumerate() {
+            let (comp_size, decomp_size) = (be(&sizes[..word as usize]), be(&sizes[word as usize..]));
+            record_blocks.push(RecordBlock { comp_size, decomp_size, file_offset: blocks.pos as u64, decomp_offset });
+            blocks.take(comp_size).ok_or_else(|| damaged(&format!("record block {i} goes past its end")))?;
+            decomp_offset = decomp_offset.checked_add(decomp_size).ok_or_else(|| damaged(&format!("record block {i} has an impossible size")))?;
         }
         let mut record_starts: Vec<u64> = keys.iter().map(|k| k.offset).collect();
         record_starts.sort_unstable();
         record_starts.dedup();
-        drop(f);
+        if record_starts.last().is_some_and(|&s| s > decomp_offset) {
+            return Err(damaged("a key's record is outside the records"));
+        }
         Ok(Mdx {
             header,
             is_mdd,
@@ -317,7 +324,7 @@ impl Mdx {
             keys,
             record_blocks,
             total_record_size: decomp_offset,
-            key_block_count: num_key_blocks,
+            key_block_count: key_blocks.len(),
             key_blocks,
             record_starts,
             data,
@@ -358,13 +365,16 @@ impl Mdx {
     pub fn read_block(&self, bi: usize) -> Result<Vec<u8>> {
         let b = self.record_blocks[bi];
         let src = &self.data[b.file_offset as usize..(b.file_offset + b.comp_size) as usize];
-        decompress_block(src, b.decomp_size as usize, self.inflater)
+        decompress_block(src, usize::try_from(b.decomp_size).unwrap_or(usize::MAX), self.inflater).with_context(|| format!("record block {bi} is damaged"))
     }
 
     /// Reads the bytes [start, end) of the record stream, decompressing the
     /// blocks it covers. `cache` holds the most recently used block.
     pub fn read_range(&self, start: u64, end: u64, cache: &mut Option<(usize, Vec<u8>)>) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity((end - start) as usize);
+        if start > end || end > self.total_record_size {
+            bail!("no such place in the records");
+        }
+        let mut out = Vec::new();
         let mut pos = start;
         while pos < end {
             let bi = self.block_for(pos);
@@ -373,13 +383,12 @@ impl Mdx {
             }
             let (_, data) = cache.as_ref().unwrap();
             let b = self.record_blocks[bi];
-            let a = (pos - b.decomp_offset) as usize;
-            let z = ((end.min(b.decomp_offset + b.decomp_size)) - b.decomp_offset) as usize;
-            if a >= data.len() || z > data.len() {
-                bail!("record outside its block");
+            let (a, z) = (pos - b.decomp_offset, end.min(b.decomp_offset + b.decomp_size) - b.decomp_offset);
+            if z > data.len() as u64 {
+                bail!("record block {bi} is shorter than the file says");
             }
-            out.extend_from_slice(&data[a..z]);
-            pos = b.decomp_offset + z as u64;
+            out.extend_from_slice(&data[a as usize..z as usize]);
+            pos = b.decomp_offset + z;
         }
         Ok(out)
     }
@@ -413,6 +422,7 @@ impl Mdx {
     /// [`Mdx::for_each_record`] with the blocks decompressed and each record
     /// passed through `decode` on worker threads, about `ROUND` bytes ahead of
     /// `f`. `f` gets the records in the same order as `for_each_record`.
+    /// Don't call it on one of rayon's threads: it waits for work that they do.
     pub fn for_each_record_par<T: Send>(&self, decode: impl Fn(&[u8]) -> T + Sync, mut f: impl FnMut(usize, T) -> Result<()>) -> Result<()> {
         /// Record bytes per task: a block shared by two tasks is decompressed twice.
         const CHUNK: u64 = 512 << 10;
@@ -426,10 +436,11 @@ impl Mdx {
         let (mut start, mut bytes) = (0usize, 0u64);
         for (k, &i) in order.iter().enumerate() {
             let (a, b) = self.record_range(i);
-            bytes += b - a;
+            // Many keys may share a record, and a damaged file can make it look huge.
+            bytes = (b - a).saturating_add(bytes);
             if bytes >= CHUNK || k + 1 == order.len() {
                 round.push(start..k + 1);
-                round_bytes += bytes;
+                round_bytes = bytes.saturating_add(round_bytes);
                 (start, bytes) = (k + 1, 0);
                 if round_bytes >= ROUND || k + 1 == order.len() {
                     rounds.push(std::mem::take(&mut round));

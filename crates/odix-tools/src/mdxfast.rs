@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use mdx::{Inflater, Mdx};
 
 pub struct MdxFast {
@@ -65,13 +65,12 @@ impl MdxFast {
     pub fn record(&mut self, i: usize) -> Result<String> {
         let (a, b) = self.mdx.record_range(i);
         let bi = self.mdx.block_for(a);
-        let blk = self.mdx.record_blocks[bi];
-        let bytes = if b <= blk.decomp_offset + blk.decomp_size {
-            let data = self.block(bi)?;
-            data[(a - blk.decomp_offset) as usize..(b - blk.decomp_offset) as usize].to_vec()
-        } else {
-            let mut c = None;
-            self.mdx.read_range(a, b, &mut c)?
+        let bytes = match self.mdx.record_blocks.get(bi).copied() {
+            Some(blk) if b <= blk.decomp_offset + blk.decomp_size => {
+                let data = self.block(bi)?;
+                data.get((a - blk.decomp_offset) as usize..(b - blk.decomp_offset) as usize).context("record outside its block")?.to_vec()
+            }
+            _ => self.mdx.read_range(a, b, &mut None)?,
         };
         let text = self.mdx.record_text(&bytes);
         Ok(if self.styles.is_empty() { text } else { odix_core::render::expand_compact(&text, &self.styles) })
