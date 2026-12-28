@@ -1,0 +1,99 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+ODIX (Open Dictionary Index & Text) is an open dictionary format and its Rust reference implementation: a reader, a writer, an MDict (`.mdx`/`.mdd`) converter, and the `odix-cli` command. A dictionary is one read-only `.odix` file; media go in separate `<name>.res.zip` resource packages. The format spec is [docs/spec.md](docs/spec.md) (draft v0.1; the on-disk layout may still change before v1.0). [README.md](README.md) documents the full `odix-cli` command surface, the key rules, templates, and merge patch formats; read it for user-facing behavior.
+
+## Build, test, run
+
+Needs stable Rust (MSVC toolchain on Windows). The first release build is slow (thin LTO, one codegen unit).
+
+```sh
+cargo build --release
+cargo test --release --workspace
+cargo test --release -p odix-tools                      # one crate
+cargo test --release -p odix-tools --test convert       # one integration test file
+cargo test --release -p odix-tools --test cli user_data # one test, by name substring
+cargo clippy --workspace --all-targets
+```
+
+The CLI binary is `target/release/odix-cli`; during development use `cargo run -p odix-tools --bin odix-cli -- <args>`.
+
+**Do not run `cargo fmt`.** The code is hand-formatted with long lines and there is no rustfmt config, so it rewrites files across every crate. Match the surrounding style instead. Clippy has existing warnings and CI does not fail on them; just don't add new ones.
+
+`crates/odix-build/src/lib.rs` contains one literal NUL byte (in the extra-key check, `xk.key.contains(…)`), so git, grep and some edit tools treat the file as binary. Use `grep -a`.
+
+### CI and releases (`.github/workflows/`)
+
+- `ci.yml` builds, tests and runs clippy on Linux, macOS and Windows with `--locked`, so commit `Cargo.lock` changes. `cfg(unix)` includes macOS: gate Linux-only libc calls (such as `posix_fadvise`) on `target_os = "linux"` / `"android"`.
+- `release.yml` runs when a `v*` tag is pushed and publishes a GitHub release with `odix-cli` for five targets. Release tags are lightweight and named `v0.1.0-YYYYMMDDNN` (NN counts the day's releases).
+
+### Native libraries for the apps
+
+- `bench/build-android-ffi.sh [ndk-dir]` builds `libodix_ffi.so` (arm64-v8a, armeabi-v7a, x86; `android` profile) and copies it into the sibling Android project. The default is `ANDROID_NDK_HOME`; it must be an NDK that contains clang, not an empty legacy `ndk-bundle`.
+- `bench/build-windows-ffi.sh [out-dir]` builds `odix_ffi.dll` (x86_64, static CRT; `ffi` profile) and copies it into the sibling Windows project.
+- `examples/android/build-ffi.sh` builds the library for the sample app; those `.so` files are git-ignored.
+
+The apps carry prebuilt copies of these libraries and rebuild `.odix` files themselves (merging edits). An app with an older library still reads newer files, but its merge drops data that library doesn't know about, so rebuild both after changing what a file can hold.
+
+### Optional MDX sort check
+
+`odix-tools/build.rs` compiles C++ sort code from the DictTango Android app when it finds it (`../Android/libCommon/src/main/cpp` from the repository root, or `ODIX_SORT_CPP`) and sets `cfg(sortcheck)`. Without it the build prints a warning and skips that check; this is normal, and is how CI builds.
+
+## Architecture
+
+```
+odix-core          reader: open, lookup/prefix/fuzzy/full-text, rendering, page assembly
+odix-build         writer; uses core
+mdx                standalone MDict MDX/MDD reader
+odix-tools         convert/build/export/merge/resources library + odix-cli; uses core, build, mdx
+odix-ffi           JNI (Android) + C API (Windows); uses core, tools
+odix-prefix-bench  benchmark binary; uses core, mdx
+```
+
+`odix-core` holds reading only; writer logic belongs in `odix-build`. The apps link only `odix-ffi`, which includes the converter and merge as well as the reader.
+
+`convert`, `build` and `merge` all go through the pipeline in [convert.rs](crates/odix-tools/src/convert.rs): each supplies a `Source` (MDX, MDict source text, or an existing ODIX plus changes) and `Options`.
+
+### The `.odix` file ([format.rs](crates/odix-core/src/format.rs))
+
+A 64-byte header (starting with the 9-byte magic `ODIX\0\r\n\x1a\n`), a section table, and 4 KB-aligned sections with 4-byte tags:
+
+- `META`: JSON settings, parsed on every open, so it must stay small
+- `KEYS`: the one FST key index; `MULT`: entry lists for shared keys; `VARS`: original spellings of redirect keys; `HWRD`: display headwords
+- `BIDX`/`BLKS`/`ZDIC`: block index, zstd entry blocks, trained zstd dictionary
+- `TMPL`: shared page and entry templates
+- `FTSI`/`FTSP`/`FTSN`: full-text index
+- `USER`: the author's own large data, read only on request
+- `RANK`, `TOCS`: specified, but not implemented by the reader or writer
+
+Invariants to preserve:
+- **Constant-time open:** opening parses the header, section table and META and maps the file. Nothing is decompressed, and no cost grows with dictionary size. A lookup decompresses at most one ~16 KB block.
+- **Reproducible builds:** the same input and settings give the same bytes, except the UUID and dates in META.
+- **Compatibility:** readers ignore unknown META fields and unknown non-critical sections, and refuse unknown critical ones. Files from the format's earlier life as "LDX" are deliberately unsupported; don't add compatibility for them.
+
+### Adding something to the format
+
+Rebuild paths drop anything they aren't told about. A new META field or section has to be carried through `build` (including `--like`), `export` (`SourceMeta` or a sidecar folder) and `merge`, and shown by `info` and checked by `verify` where that applies. META `custom` and the `USER` section are the examples to follow. Update both specs (`docs/spec.md`, `docs/spec.zh-CN.md`) and both READMEs, which mirror each other's structure.
+
+`META.source` belongs to the tools (origin, merge history, given templates); author data goes in `custom` (small) or `USER` (large).
+
+### Keys
+
+There is exactly **one** key index. Normalized key = NFKC → case fold (unless case-sensitive) → remove the listed `strip_chars` → trim and collapse spaces. The rules are stored in META and implemented only in [normalize.rs](crates/odix-core/src/normalize.rs); the CLI and both apps all use it, so never normalize keys anywhere else.
+
+Settled decisions, not oversights: punctuation is removed only when the user lists it; the MDX header's `StripKey` is reported but ignored; `KeyCaseSensitive` is followed; there is no second "loose" index. Redirects resolve only by these same rules, and redirect hints are diagnostics that never change the output. See README "Keys" for match order and the empty-key fallback.
+
+### Round trips
+
+`export` then `build` must give the same dictionary, and `convert` checks its result against the source MDX. `merge` works in a temporary folder and replaces nothing if its check fails. The tests run these on the made-up dictionaries in `crates/odix-tools/tests/data`; [convert.rs](crates/odix-tools/tests/convert.rs) asserts the fixture count (7), so update it when adding one.
+
+### FFI
+
+[odix-ffi](crates/odix-ffi/src/lib.rs) returns rows as one string, fields separated by U+001F and rows by U+001E, so a keystroke costs one native call. The C API ([capi.rs](crates/odix-ffi/src/capi.rs)) is declared by hand in [odix.h](crates/odix-ffi/include/odix.h); keep the two in step. JNI function names are tied to the Kotlin class `cn.jimex.dict.engine.odix.OdixNative`, so the sample app's copy must stay in that package. `cargo test -p odix-ffi` reads the sample's committed `demo.odix`.
+
+## Repository rules
+
+- This repository is public. Never put the names of real dictionaries, or content from them, in code, docs, scripts, tests or commit messages; use made-up names. Keep local paths and personal details out too.
+- Commit with the author's GitHub noreply address, as the existing history does. Check `git config user.email` first, because a global setting may hold a private address.
+- `.sh` files must be LF and `.bat` files CRLF (see `.gitattributes`). Keep `.bat` files ASCII only, because cmd reads them in the system code page. Every example in `examples/cli` has both a `build.sh` and a `build.bat`.
