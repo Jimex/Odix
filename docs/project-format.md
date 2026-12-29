@@ -396,7 +396,7 @@ A Solution is a list of projects. It knows its projects; they don't know it.
 }
 ```
 
-All it needs from a project is `project_id` and the manifest's path, and both exist from version 1. The order of `projects` is the order shown and built. A path may lead outside the Solution's folder, and one on another drive is absolute.
+All it needs from a project is `project_id` and the manifest's path, and both exist from version 1. The order of `projects` is the order shown and built. In a tree, the groups come before the projects beside them; whoever changes the list puts `projects` in that order. A path may lead outside the Solution's folder, and one on another drive is absolute.
 
 - Adding, moving or removing a project changes only the `.odixsln`. The code that handles Solutions has no function that deletes project files.
 - A project can be in several Solutions, and opening one alone gives an unsaved Solution around it.

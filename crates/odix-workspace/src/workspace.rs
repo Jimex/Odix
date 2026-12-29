@@ -24,7 +24,7 @@ pub enum State {
 }
 
 /// An open Solution. Changes are kept in memory until [`Workspace::save`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Workspace {
     solution: Solution,
     /// The file; `None` for one that was never saved. Its projects have absolute paths.
@@ -64,6 +64,11 @@ impl Workspace {
         self.file.as_ref().is_none_or(|f| *f.get() != self.solution)
     }
 
+    /// Whether the file still is what was last read or saved here. So is a Solution without one.
+    pub fn is_current(&self) -> Result<bool> {
+        self.file.as_ref().map_or(Ok(true), Stored::is_current)
+    }
+
     /// Changes names, groups, order or settings; nothing changes when the result isn't valid.
     pub fn edit(&mut self, f: impl FnOnce(&mut Solution)) -> Result<()> {
         let mut s = self.solution.clone();
@@ -73,13 +78,32 @@ impl Workspace {
         Ok(())
     }
 
-    /// Adds a project at the end of the list and returns its id. The project isn't touched.
+    /// Changes the list, and then puts the projects in the order a tree shows them: in each group
+    /// first the groups in it, then its projects. So what is shown and what is built agree.
+    fn edit_list(&mut self, f: impl FnOnce(&mut Solution)) -> Result<()> {
+        self.edit(f)?;
+        let Solution { groups, projects, .. } = &mut self.solution;
+        let place = |group: &Option<String>| {
+            let mut path = vec![usize::MAX];
+            let mut up = group.as_ref();
+            // `edit` has made sure that this ends.
+            while let Some(i) = up.and_then(|id| groups.iter().position(|g| g.id == *id)) {
+                path.insert(0, i);
+                up = groups[i].parent.as_ref();
+            }
+            path
+        };
+        projects.sort_by_cached_key(|p| place(&p.group));
+        Ok(())
+    }
+
+    /// Adds a project at the end of its group and returns its id. The project isn't touched.
     pub fn add(&mut self, manifest: &Path, group: Option<&str>) -> Result<Uuid> {
         let target = absolute(manifest)?;
         let id = ManifestFile::open(&target)?.get().project_id;
         let path = self.path_to(self.folder(), &target)?;
         let item = Item { id, kind: DICTIONARY.into(), path, group: group.map(str::to_owned), build_all: true, unknown: Default::default() };
-        self.edit(|s| s.projects.push(item))?;
+        self.edit_list(|s| s.projects.push(item))?;
         Ok(id)
     }
 
@@ -89,7 +113,19 @@ impl Workspace {
         self.edit(|s| s.projects.retain(|p| p.id != id))
     }
 
-    /// Puts a project into a group (or none), before another project of the list or at its end.
+    /// Says where a project is now, after its folder was moved.
+    pub fn locate(&mut self, id: Uuid, manifest: &Path) -> Result<()> {
+        self.solution.project(id).ok_or(Error::NotFound(id))?;
+        let target = absolute(manifest)?;
+        let found = ManifestFile::open(&target)?.get().project_id;
+        if found != id {
+            return Err(Error::Invalid(format!("{} is another project (its project_id is {found}, not {id})", target.display())));
+        }
+        let path = self.path_to(self.folder(), &target)?;
+        self.edit(|s| s.projects.iter_mut().filter(|p| p.id == id).for_each(|p| p.path.clone_from(&path)))
+    }
+
+    /// Puts a project into a group (or none), before another project in it or at its end.
     pub fn move_project(&mut self, id: Uuid, group: Option<&str>, before: Option<Uuid>) -> Result<()> {
         let mut projects = self.solution.projects.clone();
         let at = |v: &[Item], id| v.iter().position(|p| p.id == id).ok_or(Error::NotFound(id));
@@ -100,7 +136,7 @@ impl Workspace {
         item.group = group.map(str::to_owned);
         let to = before.map_or(Ok(projects.len()), |b| at(&projects, b))?;
         projects.insert(to, item);
-        self.edit(|s| s.projects = projects)
+        self.edit_list(|s| s.projects = projects)
     }
 
     /// Adds a group and returns its id.
@@ -111,11 +147,25 @@ impl Workspace {
         Ok(id)
     }
 
+    /// Puts a group into another one (or none), before a group in it or after them all.
+    pub fn move_group(&mut self, id: &str, parent: Option<&str>, before: Option<&str>) -> Result<()> {
+        let mut groups = self.solution.groups.clone();
+        let at = |v: &[Group], id: &str| v.iter().position(|g| g.id == id).ok_or_else(|| Error::Invalid(format!("no group {id:?}")));
+        if before == Some(id) {
+            return Err(Error::Invalid("a group can't be put before itself".into()));
+        }
+        let mut group = groups.remove(at(&groups, id)?);
+        group.parent = parent.map(str::to_owned);
+        let to = before.map_or(Ok(groups.len()), |b| at(&groups, b))?;
+        groups.insert(to, group);
+        self.edit_list(|s| s.groups = groups)
+    }
+
     /// Removes a group. What was in it moves to the group around it.
     pub fn remove_group(&mut self, id: &str) -> Result<()> {
         let Some(g) = self.solution.groups.iter().find(|g| g.id == id) else { return Err(Error::Invalid(format!("no group {id:?}"))) };
         let up = g.parent.clone();
-        self.edit(|s| {
+        self.edit_list(|s| {
             s.groups.retain(|g| g.id != id);
             let inside = s.groups.iter_mut().map(|g| &mut g.parent).chain(s.projects.iter_mut().map(|p| &mut p.group));
             inside.filter(|g| g.as_deref() == Some(id)).for_each(|g| g.clone_from(&up));

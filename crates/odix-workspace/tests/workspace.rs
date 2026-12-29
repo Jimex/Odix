@@ -131,18 +131,50 @@ fn groups_and_order() {
     assert!(w.add_group("x", Some("none")).is_err());
     w.move_project(ids[2], Some(&inner), Some(ids[0])).unwrap();
     w.move_project(ids[0], Some(&outer), None).unwrap();
-    assert_eq!(names(&w), ["c", "b", "a"]);
+    // Shown and built in the order of the tree: outer (inner (c), a), b.
+    assert_eq!(names(&w), ["c", "a", "b"]);
     let before = w.solution().clone();
     assert!(w.move_project(ids[0], Some("none"), None).is_err());
     assert!(w.move_project(ids[0], None, Some(ids[0])).is_err());
     assert!(w.edit(|s| s.groups[0].parent = Some(inner.clone())).is_err(), "inside itself");
+    assert!(w.move_group(&outer, Some(&inner), None).is_err(), "inside itself");
+    assert!(w.move_group(&outer, None, Some(&outer)).is_err() && w.move_group("none", None, None).is_err());
+    assert_eq!(*w.solution(), before);
+    // Groups can be ordered and moved with all that is in them.
+    let last = w.add_group("last", None).unwrap();
+    w.move_project(ids[1], Some(&last), None).unwrap();
+    w.move_group(&last, None, Some(&outer)).unwrap();
+    assert_eq!(names(&w), ["b", "c", "a"]);
+    w.move_group(&inner, None, None).unwrap();
+    assert_eq!(names(&w), ["b", "a", "c"]);
+    w.move_group(&inner, Some(&outer), None).unwrap();
+    w.remove_group(&last).unwrap();
     assert_eq!(*w.solution(), before);
     // What was in a group moves up, and nothing is lost.
     w.remove_group(&inner).unwrap();
     assert_eq!(w.solution().projects[0].group.as_ref(), Some(&outer));
     w.remove_group(&outer).unwrap();
     assert!(w.solution().groups.is_empty() && w.solution().projects.iter().all(|p| p.group.is_none()));
-    assert_eq!(names(&w), ["c", "b", "a"]);
+    assert_eq!(names(&w), ["c", "a", "b"]);
+}
+
+#[test]
+fn a_project_that_moved_is_found_again() {
+    let dir = Dir::new();
+    let ((a, _), (_, pb)) = (project(&dir, "a"), project(&dir, "b"));
+    let mut w = Workspace::new("s");
+    w.save_as(&dir.join("s.odixsln")).unwrap();
+    w.add(&dir.join("a/a.odixproj"), None).unwrap();
+    std::fs::rename(dir.join("a"), dir.join("moved")).unwrap();
+    assert!(matches!(w.state(&w.solution().projects[0]), State::Missing));
+    assert!(matches!(w.locate(a, &pb), Err(Error::Invalid(_))), "another project");
+    w.locate(a, &dir.join("moved/a.odixproj")).unwrap();
+    assert_eq!(w.solution().projects[0].path, "moved/a.odixproj");
+    assert!(matches!(w.state(&w.solution().projects[0]), State::Available(_)));
+    w.save().unwrap();
+    assert!(w.is_current().unwrap());
+    std::fs::write(dir.join("s.odixsln"), "{}").unwrap();
+    assert!(!w.is_current().unwrap());
 }
 
 #[test]

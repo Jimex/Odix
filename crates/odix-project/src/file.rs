@@ -22,7 +22,7 @@ pub trait Document: Clone + PartialEq {
 }
 
 /// A document and the file it came from.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Stored<T> {
     pub path: PathBuf,
     value: T,
