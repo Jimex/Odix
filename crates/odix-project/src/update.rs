@@ -1285,7 +1285,7 @@ impl Project {
 
 /// Free bytes on the disk a folder is on, for this user.
 #[cfg(windows)]
-fn free_space(folder: &Path) -> Result<u64> {
+pub(crate) fn free_space(folder: &Path) -> Result<u64> {
     use std::os::windows::ffi::OsStrExt;
     let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0;
@@ -1295,7 +1295,7 @@ fn free_space(folder: &Path) -> Result<u64> {
 }
 
 #[cfg(unix)]
-fn free_space(folder: &Path) -> Result<u64> {
+pub(crate) fn free_space(folder: &Path) -> Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).map_err(std::io::Error::from).at(folder)?;
     let mut s = std::mem::MaybeUninit::<libc::statvfs>::zeroed();

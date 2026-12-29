@@ -84,7 +84,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli project update <x.odixproj> <x.mdx、x.odix 或 source.txt…> (--newer[=import] \| --other)` | 把项目来源的新版本或另一部词典导入项目，媒体文件也一并导入（除非使用 `--no-media`）。您修改或删除过的内容保持不变。`--dry-run` 只显示将有哪些变化，`--json` 输出全部内容。`--conflicts take`、`--conflicts beside` 和 `--gone delete` 改变处理方式，`--review` 会标记相关词条。 |
 | `odix-cli project update <x.odixproj> <edits.jsonl… 或 own.odix>` | 导入对项目自身词典的修改：[补丁](#odix-cli-merge-的补丁)，或已合并修改的构建文件。选项同上。 |
 | `odix-cli project build <x.odixproj> [--profile 名称] [-o folder]` | 把项目构建到新文件夹 `build/<配置>/<编号>`，或构建到 `-o` 指定的文件夹（该文件夹必须尚不存在）。 |
-| `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件、无法使用的共享库，以及任何查询都查不到的词头。 |
+| `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件、无法使用的共享库，以及任何查询都查不到的词头。指向没有词条的词的链接也会提及。 |
 | `odix-cli project info <x.odixproj> [--json]` | 项目的设置、词条数量、来源，以及共享库和最新构建的路径。 |
 | `odix-cli solution build <x.odixsln> [--profile 名称]` | 依次构建解决方案中的项目，每个项目的构建方式与 `project build` 相同。只要有项目未能构建，命令就会失败。 |
 | `odix-cli info <x.odix> [--json]` | 文件头、META、模板、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 还会列出作者数据条目。 |

@@ -449,6 +449,12 @@ impl Database {
         }
     }
 
+    /// How many entries are drafts, and how many need review.
+    pub(crate) fn unfinished(&self) -> Result<(usize, usize)> {
+        let count = |s: EntryStatus| self.conn.query_row("SELECT count(*) FROM entry WHERE deleted_at IS NULL AND status = ?1", [s as i64], |r| r.get::<_, i64>(0));
+        Ok((count(EntryStatus::Draft)? as usize, count(EntryStatus::NeedsReview)? as usize))
+    }
+
     /// How many entries and redirects there are, without deleted ones.
     pub fn counts(&self) -> Result<(u64, u64)> {
         let count = |t| self.conn.query_row(&format!("SELECT count(*) FROM {t} WHERE deleted_at IS NULL"), [], |r| r.get::<_, i64>(0));

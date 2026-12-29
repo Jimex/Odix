@@ -1,7 +1,7 @@
 //! What `project check` finds.
 
 use odix_core::{CaseFold, ContentType};
-use odix_project::check::{check, Check, MissingMedia};
+use odix_project::check::{check, Check, DeadLink, MissingMedia};
 use odix_project::manifest::{Resource, ResourceKind};
 use odix_project::{Document, Edit, Error, Target};
 use odix_tools::job::NoJob;
@@ -63,4 +63,34 @@ fn a_check_finds_what_an_author_must_repair() {
     assert_eq!(found.control_characters, ["a\n"]);
     assert!(matches!(check(&dir.join("p/example.odixproj"), &CancelAt::new(3)), Err(Error::Cancelled(_))));
     assert_eq!(Check::default().problems(), 0);
+}
+
+#[test]
+fn links_to_words_nobody_has_are_counted_but_are_no_problem() {
+    let dir = Dir::new();
+    let mut p = dir.project();
+    let [a, b, r1, r2] = ids();
+    let html = "<a href=\"entry://Two#x\"><a href='bword://ones'><a href=\"entry://#here\"><a href=\"entry://\"><a href=\"entry://C%23#top\"><a href=\"entry://gone#a\"><a href='entry://gone/'><a href=\"entry://R&amp;D\">";
+    let edits = [add(a, "one", html), add(b, "two", "<a href=\"entry://lost\"><a href=\"ENTRY://a%20b\">entry://not a link"), redirect(r1, "ones", Target::Headword("one".into())), redirect(r2, "lost", Target::Headword("nowhere".into()))];
+    p.db_mut().apply("add", &edits).unwrap();
+    write(&dir.join("p"), &[("templates/entry_header.html", "<a href=\"entry://{{headword}}\"><a href=\"entry://gone\">")]);
+    let run = || check(&dir.join("p/example.odixproj"), &NoJob).unwrap();
+    let dead = |word: &str, links, first: &str| DeadLink { word: word.into(), links, first: first.into() };
+    let found = run();
+    assert_eq!(found.dead_links, [dead("C#", 1, "one"), dead("R&D", 1, "one"), dead("a b", 1, "two"), dead("gone", 3, "templates/entry_header.html"), dead("lost", 1, "two")]);
+    assert_eq!(found.problems(), 1, "only the redirect");
+
+    let [c, d, e] = ids();
+    p.db_mut().apply("add", &[add(c, "c#", ""), add(d, "r&d", ""), add(e, "Gone", "")]).unwrap();
+    assert_eq!(run().dead_links, [dead("a b", 1, "two"), dead("lost", 1, "two")]);
+
+    // Markdown has links of its own; plain text has none.
+    let mut m = p.manifest().clone();
+    p.db_mut().apply("change", &[Edit::SetText { uid: b, text: "[x](entry://new) <entry://two> [y]: entry://y <a href=\"entry://z\">".into() }]).unwrap();
+    m.dictionary.content = ContentType::Markdown;
+    p.save_manifest(m.clone(), &NoJob).unwrap();
+    assert_eq!(run().dead_links, [dead("new", 1, "two"), dead("y", 1, "two"), dead("z", 1, "two")]);
+    m.dictionary.content = ContentType::Text;
+    p.save_manifest(m, &NoJob).unwrap();
+    assert_eq!(run().dead_links, []);
 }

@@ -546,6 +546,20 @@ The next build deletes a leftover `.new` and `.old-…`, which is safe because i
 
 `convert`, `odix-cli build` and `merge` write their files as before.
 
+### To a folder for readers
+
+An editor can check a project, build it and put the finished files in a folder outside it (`publish` in `odix-project`):
+
+1. **Check and build from one snapshot.** What `project check` looks for is looked for in exactly what is built, and the built file is always compared with the project, whatever the profile says. The result is an ordinary generation in `build/`.
+2. **The author decides** when there are problems. Editing can go on meanwhile. Some facts are only mentioned: no author, licence or language, entries marked draft or needs review, links to words that nothing has, no full-text index.
+3. **That generation is copied,** not a new one built. If another build has removed it, publishing stops and says so. The build lock is held during the copy.
+
+Each publication is a new folder in the chosen one, `example-english 2026-12-29`, then `example-english 2026-12-29 (2)`. The files are copied to `.odix-<project_id>.new` there, flushed, compared with the generation, and then the folder gets its name. So a publication appears completely or not at all, and nothing that was there is replaced.
+
+- **When it is stopped,** the unfinished folder is deleted, or by the next publication of the same project there.
+- **Refused:** a folder inside the project or inside a library it uses, because its files could become media.
+- **Limit:** the comparison may be answered from the system's memory, so it doesn't prove that a removable drive has stored the files.
+
 ## Commands
 
 ```text
@@ -569,7 +583,7 @@ odix-cli solution build <x.odixsln> [--profile release]
 - libraries that can't be used, and items of `only` that match nothing
 - blank headwords and keys, and ones with control characters
 
-Stale keys are only mentioned, because they don't change what is built.
+Two things are only mentioned: links to words that no entry and no redirect has, because many dictionaries have them, and stale keys, because they don't change what is built. Links in HTML and Markdown count, also those in templates and compact styles, unless a placeholder is in them.
 
 `solution build` is "Build All" of a [Solution](#solutions). `--profile` replaces the profile the Solution names, for this run. It names each project, prints what `project build` prints for it, and fails when a project was not built, or when none is marked.
 
@@ -681,6 +695,7 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 **The rest**
 - Redirects that lead nowhere survive an import and are reported.
 - Unknown manifest fields, and missing projects in a Solution, survive a save.
+- What is checked before publishing is what is built, also when the project is repaired at any point of the build. Publishing, cancelled at every check, leaves nothing in the chosen folder.
 - Import and build, cancelled at every check, leave the old files (as `tests/jobs.rs` does).
 - A database with another `project_id` is refused.
 - Adding a project to a Solution and removing it leaves every project file unchanged, and building it alone or through a Solution gives the same bytes.

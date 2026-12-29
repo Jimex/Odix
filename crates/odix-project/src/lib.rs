@@ -16,6 +16,7 @@ pub mod manifest;
 pub mod media;
 pub mod path;
 mod project;
+pub mod publish;
 pub mod snapshot;
 mod source;
 pub mod text;

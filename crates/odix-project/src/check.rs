@@ -4,16 +4,17 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use odix_core::resource::resource_path;
-use odix_core::ContentType;
+use odix_core::{ContentType, Templates};
 use odix_tools::convert::{resolve_links, Link, Source};
 use odix_tools::job::{Job, Meter, Phase};
 use odix_tools::{links, templates};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::build::read_templates;
+use crate::bulk::{entry_links, link_words};
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::manifest::{ManifestFile, ResourceKind};
+use crate::manifest::{Manifest, ManifestFile, ResourceKind};
 use crate::media;
 use crate::source::ProjectSource;
 use crate::text::BodyRules;
@@ -27,6 +28,27 @@ pub struct MissingMedia {
     pub links: usize,
     /// Where the first link is: a headword, or a template's or style's name.
     pub first: String,
+}
+
+/// A word that is linked, but that no entry and no redirect has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadLink {
+    pub word: String,
+    pub links: usize,
+    /// Where the first link is, as for [`MissingMedia`].
+    pub first: String,
+}
+
+/// What an author may want to know before publishing. Nothing of it is a problem.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Remarks {
+    /// Those of `author`, `licence` and `languages` that the manifest leaves empty.
+    pub unset: Vec<&'static str>,
+    /// How many entries have these statuses.
+    pub draft: usize,
+    pub needs_review: usize,
+    /// The profile makes no full-text index.
+    pub no_full_text: bool,
 }
 
 #[derive(Debug, Default)]
@@ -48,6 +70,9 @@ pub struct Check {
     pub missing_sources: Vec<String>,
     /// What is wrong with the libraries the project uses, a sentence each.
     pub library_problems: Vec<String>,
+    /// Links to words that nothing has, by word. Links lead nowhere in many dictionaries, so they
+    /// aren't counted as problems.
+    pub dead_links: Vec<DeadLink>,
     /// The keys or hashes were made by other rules than the manifest's. This doesn't change what
     /// is built, and opening the project for writing puts it right, so it isn't a problem.
     pub stale: bool,
@@ -66,12 +91,56 @@ pub fn check(manifest: &Path, job: &dyn Job) -> Result<Check> {
     let folder = path.parent().unwrap_or(&path);
     let file = ManifestFile::open(&path)?;
     let m = file.get();
-    let (d, rules) = (&m.dictionary, m.dictionary.key_rules());
-    let db = Database::open(&folder.join("data").join("project.db"), m.project_id, rules.clone(), BodyRules::new(d.content), false)?;
+    let d = &m.dictionary;
+    let db = Database::open(&folder.join("data").join("project.db"), m.project_id, d.key_rules(), BodyRules::new(d.content), false)?;
     db.freeze()?;
-    let mut out = Check { stale: db.is_stale()?, ..Default::default() };
-    let src = ProjectSource::new(db, m)?;
+    let stale = db.is_stale()?;
+    let media = MediaNames::read(folder, m)?;
+    run(m, &ProjectSource::new(db, m)?, &read_templates(folder)?, media, stale, job)
+}
 
+/// The names of a project's media, and what is wrong with where they come from.
+#[derive(Default)]
+pub(crate) struct MediaNames {
+    names: HashSet<String>,
+    missing_sources: Vec<String>,
+    library_problems: Vec<String>,
+}
+
+impl MediaNames {
+    pub fn read(folder: &Path, m: &Manifest) -> Result<MediaNames> {
+        let mut out = MediaNames::default();
+        for r in &m.resources {
+            let parts = match media::parts(folder, r) {
+                Err(e @ Error::Library(..)) => {
+                    out.library_problems.push(e.to_string());
+                    continue;
+                }
+                p => p?,
+            };
+            let mut taken = HashSet::new();
+            for p in &parts {
+                if !p.is_missing() {
+                    taken.extend(p.names()?);
+                } else if r.kind == ResourceKind::Library {
+                    out.library_problems.push(format!("the library {} has no {}, one of its media sources", r.path, p.name));
+                } else {
+                    out.missing_sources.push(p.name.clone());
+                }
+            }
+            let nothing = r.only.iter().flatten().map(|o| o.nfc().collect::<String>()).filter(|o| !taken.iter().any(|n| media::covers(o, n)));
+            out.library_problems.extend(nothing.map(|o| format!("the library {} has nothing at {o}", r.path)));
+            out.names.extend(taken);
+        }
+        Ok(out)
+    }
+}
+
+/// Checks what was read from a project.
+pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, media: MediaNames, stale: bool, job: &dyn Job) -> Result<Check> {
+    let (d, rules) = (&m.dictionary, m.dictionary.key_rules());
+    let mut out = Check { stale, missing_sources: media.missing_sources, library_problems: media.library_problems, ..Default::default() };
+    let names = media.names;
     let links = src.all_links();
     let found = resolve_links(&|i| src.key(i), &links, &rules, job)?;
     let name = |&i: &usize| match &links[i] {
@@ -86,43 +155,33 @@ pub fn check(manifest: &Path, job: &dyn Job) -> Result<Check> {
     out.without_key = src.without_key(&rules);
     out.control_characters = (0..src.len()).map(|i| src.key(i)).filter(|k| k.contains(char::is_control)).map(str::to_owned).collect();
 
-    let mut names = HashSet::new();
-    for r in &m.resources {
-        let parts = match media::parts(folder, r) {
-            Err(e @ Error::Library(..)) => {
-                out.library_problems.push(e.to_string());
-                continue;
-            }
-            p => p?,
-        };
-        let mut taken = HashSet::new();
-        for p in &parts {
-            if !p.is_missing() {
-                taken.extend(p.names()?);
-            } else if r.kind == ResourceKind::Library {
-                out.library_problems.push(format!("the library {} has no {}, one of its media sources", r.path, p.name));
-            } else {
-                out.missing_sources.push(p.name.clone());
-            }
-        }
-        let nothing = r.only.iter().flatten().map(|o| o.nfc().collect::<String>()).filter(|o| !taken.iter().any(|n| media::covers(o, n)));
-        out.library_problems.extend(nothing.map(|o| format!("the library {} has nothing at {o}", r.path)));
-        names.extend(taken);
-    }
     let mut missing: BTreeMap<String, MissingMedia> = BTreeMap::new();
-    if matches!(d.content, ContentType::Html | ContentType::HtmlCompact) {
-        let mut search = |html: &str, first: &dyn Fn() -> String| {
-            for u in links::urls(html).filter(|u| u.trim().get(..6).is_some_and(|s| s.eq_ignore_ascii_case("res://"))) {
+    let mut dead: BTreeMap<String, DeadLink> = BTreeMap::new();
+    let html = matches!(d.content, ContentType::Html | ContentType::HtmlCompact);
+    if html || d.content == ContentType::Markdown {
+        let lost: HashSet<usize> = found.nowhere.iter().chain(&found.loops).copied().collect();
+        let known: HashSet<String> = (0..src.len()).filter(|i| !lost.contains(i)).map(|i| rules.normalize(src.key(i))).collect();
+        let mut search = |text: &str, first: &dyn Fn() -> String| {
+            for u in links::urls(text).filter(|u| html && u.trim().get(..6).is_some_and(|s| s.eq_ignore_ascii_case("res://"))) {
                 // A path that leads out of the media is shown as it is written.
                 let path = resource_path(u).unwrap_or_else(|| u.trim().to_owned());
                 if !names.contains(&path) {
                     missing.entry(path.clone()).or_insert_with(|| MissingMedia { path, links: 0, first: first() }).links += 1;
                 }
             }
+            for link in entry_links(text) {
+                let words = link_words(&link);
+                // `#…` stays on the page, and a template's placeholder is another word in each entry.
+                if words.is_empty() || link.starts_with('#') || link.contains("{{") || words.iter().any(|w| known.contains(&rules.normalize(&w.0))) {
+                    continue;
+                }
+                let end = link.split('#').next().unwrap_or("").trim_end_matches('/').len();
+                let word = words.iter().find(|w| w.1 == end).unwrap_or(&words[0]).0.to_string();
+                dead.entry(word.clone()).or_insert_with(|| DeadLink { word, links: 0, first: first() }).links += 1;
+            }
         };
-        let shared = read_templates(folder)?;
         for p in templates::PARTS {
-            search(&links::rewrite(templates::part(&shared, p)), &|| format!("templates/{p}.html"));
+            search(&links::rewrite(templates::part(shared, p)), &|| format!("templates/{p}.html"));
         }
         for (n, style) in &d.compact_styles {
             for s in style {
@@ -137,6 +196,7 @@ pub fn check(manifest: &Path, job: &dyn Job) -> Result<Check> {
         })?;
         meter.finish();
     }
+    out.dead_links = dead.into_values().collect();
     out.missing_media = missing.into_values().collect();
     Ok(out)
 }

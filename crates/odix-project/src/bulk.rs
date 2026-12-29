@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use odix_core::NormProfile;
 use odix_tools::job::Job;
@@ -425,6 +425,22 @@ pub fn link_words(link: &str) -> Vec<(Cow<'_, str>, usize)> {
 fn has_links(text: &str) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new("(?i)(?:entry|bword)://").unwrap()).is_match(text)
+}
+
+/// What follows `entry://` in each link to a word, without HTML's escapes.
+pub(crate) fn entry_links(text: &str) -> Vec<String> {
+    let found = Mutex::new(Vec::new());
+    if has_links(text) {
+        map_links(text, &|url, place| {
+            let t = url.trim();
+            if t.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("entry://") || s.eq_ignore_ascii_case("bword://")) {
+                let link = if place == Place::Attribute { unescape(&t[8..]) } else { Cow::Borrowed(&t[8..]) };
+                found.lock().unwrap_or_else(|e| e.into_inner()).push(link.into_owned());
+            }
+            None
+        });
+    }
+    found.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Replaces the links that `f` gives another one for.

@@ -314,7 +314,7 @@ fn print_update(a: &UpdateArgs, relation: Relation, c: &Comparison, done: Option
 
 fn run_build(a: BuildArgs) -> Result<()> {
     let start = std::time::Instant::now();
-    let b = build(&a.project, &BuildOptions { profile: a.profile, out: a.out }, &NoJob)?;
+    let b = build(&a.project, &BuildOptions { profile: a.profile, out: a.out, check: false }, &NoJob)?;
     println!("Built {} ({})", a.project.display(), b.profile);
     print_built(&b);
     println!("  {:.2} s", start.elapsed().as_secs_f64());
@@ -364,6 +364,12 @@ fn run_check(project: PathBuf) -> Result<()> {
     }
     for k in c.control_characters.iter().take(20) {
         println!("  {k:?} contains a line break or another control character");
+    }
+    if !c.dead_links.is_empty() {
+        println!("  note: {} linked words have no entry:", c.dead_links.len());
+        for l in c.dead_links.iter().take(10) {
+            println!("    {}  (linked {} times, first in {:?})", l.word, l.links, l.first);
+        }
     }
     if c.stale {
         println!("  note: the lists are sorted by other key rules than the project's; opening it for writing puts that right");

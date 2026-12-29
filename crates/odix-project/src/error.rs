@@ -41,6 +41,8 @@ pub enum Error {
     Corrupt(String),
     #[error("files of the project keep changing while it is being built: {}", .0.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "))]
     KeepsChanging(Vec<PathBuf>),
+    #[error("the build that was to be published is gone, because the project was built again: {0}")]
+    BuildGone(PathBuf),
     #[error("the built file is not what the project says: {0}")]
     BuildCheck(String),
     /// From reading a source, packing media or building the dictionary.
@@ -72,6 +74,7 @@ impl Error {
             Error::NotFound(_) => "not-found",
             Error::Corrupt(_) => "corrupt",
             Error::KeepsChanging(_) => "keeps-changing",
+            Error::BuildGone(_) => "build-gone",
             Error::BuildCheck(_) => "build-check",
             Error::Tools(_) => "tools",
             Error::Cancelled(_) => "cancelled",

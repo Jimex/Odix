@@ -83,6 +83,11 @@ impl ProjectSource {
         (count(e), count(r))
     }
 
+    /// How many entries are drafts, and how many need review.
+    pub fn unfinished(&self) -> Result<(usize, usize)> {
+        self.db.lock().unwrap_or_else(|e| e.into_inner()).unfinished()
+    }
+
     pub fn for_each_text(&self, f: &mut dyn FnMut(usize, String) -> anyhow::Result<()>) -> anyhow::Result<()> {
         let (mut next, mut seen) = (self.records.iter(), 0);
         self.db.lock().unwrap_or_else(|e| e.into_inner()).for_each_built_text(&mut |id, text| {
