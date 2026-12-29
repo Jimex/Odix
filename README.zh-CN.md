@@ -81,7 +81,8 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli res extract <x.mdd or x.zip…> -o folder [--force]` | 解压到文件夹。名称中含 `..`、盘符或以斜杠开头的文件会被略过；已存在的文件也会跳过，除非指定 `--force`。 |
 | `odix-cli res verify <x.mdd or x.zip…> [--for x.odix]` | 读取每个文件（检查 ZIP 的 CRC），并检查 ZIP 的 UUID 注释。 |
 | `odix-cli project import <x.mdx 或 source.txt…> <folder>` | 从 MDX 文件或 MDict 源文本创建[词典项目](#词典项目)，放在新文件夹或空文件夹中。`--expand-compact` 会展开紧凑 HTML 标记。 |
-| `odix-cli project update <x.odixproj> <x.mdx 或 source.txt…> (--newer[=import] \| --other)` | 把项目来源的新版本或另一部词典导入项目。您修改或删除过的内容保持不变。`--dry-run` 只显示将有哪些变化，`--json` 输出全部内容。`--conflicts take`、`--conflicts beside` 和 `--gone delete` 改变处理方式，`--review` 会标记相关词条。 |
+| `odix-cli project update <x.odixproj> <x.mdx、x.odix 或 source.txt…> (--newer[=import] \| --other)` | 把项目来源的新版本或另一部词典导入项目，媒体文件也一并导入（除非使用 `--no-media`）。您修改或删除过的内容保持不变。`--dry-run` 只显示将有哪些变化，`--json` 输出全部内容。`--conflicts take`、`--conflicts beside` 和 `--gone delete` 改变处理方式，`--review` 会标记相关词条。 |
+| `odix-cli project update <x.odixproj> <edits.jsonl… 或 own.odix>` | 导入对项目自身词典的修改：[补丁](#odix-cli-merge-的补丁)，或已合并修改的构建文件。选项同上。 |
 | `odix-cli project build <x.odixproj> [--profile 名称] [-o folder]` | 把项目构建到新文件夹 `build/<配置>/<编号>`，或构建到 `-o` 指定的文件夹（该文件夹必须尚不存在）。 |
 | `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件、无法使用的共享库，以及任何查询都查不到的词头。 |
 | `odix-cli project info <x.odixproj> [--json]` | 项目的设置、词条数量、来源，以及共享库和最新构建的路径。 |
@@ -161,7 +162,7 @@ odix-cli project update example/example.odixproj example-2027.mdx --newer --dry-
 odix-cli project update example/example.odixproj example-2027.mdx --newer
 ```
 
-只在来源中有变化的词条会换成新文本，新词条会被添加。您修改、删除或重命名过的词条保持原样；双方都修改过的词条保留您的版本，并列为冲突。导入前会先创建快照，ODIX Studio 可以一步撤销整个导入。使用 `--other` 时，会添加另一部词典的词条。目前还不会导入媒体文件。见 [Importing into a project](docs/project-format.md#importing-into-a-project)。
+只在来源中有变化的词条会换成新文本，新词条会被添加。您修改、删除或重命名过的词条保持原样；双方都修改过的词条保留您的版本，并列为冲突。导入前会先创建快照，ODIX Studio 可以一步撤销整个导入。使用 `--other` 时，会添加另一部词典的词条。新的媒体文件放入单独的资源包：新版本的文件会取代旧文件，另一部词典的文件绝不会取代您的文件。DictTango 导出的 ODIX 补丁不需要这两个选项：`project update example/example.odixproj edits.jsonl`。见 [Importing into a project](docs/project-format.md#importing-into-a-project)。
 
 旧版本创建的项目在首次以写入方式打开时，会先在 `backups` 文件夹中保存一份副本，再转换为当前的数据库格式。此后旧版本将无法打开该项目。
 

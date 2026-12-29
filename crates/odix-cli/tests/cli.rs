@@ -770,6 +770,29 @@ fn project_update() {
     let out = ok(&["project", "info", s(&m)]);
     assert!(out.contains("import 2   v2.txt by odix") && out.contains("newer version of import 1") && out.contains("import 3   other.txt"), "{out}");
     assert!(fails(&["project", "update", s(&m), s(&v2), "--newer=7"]).contains("no import 7"));
+
+    // DictTango's edits, and a build of the project, say themselves what they are.
+    ok(&["project", "build", s(&m), "-o", s(&dir.path().join("a"))]);
+    let built = odix_core::Odix::open(dir.path().join("a/v1.odix")).unwrap();
+    let hash = odix_tools::merge::entry_hash(&built, built.lookup("yak").unwrap()[0].entry_id).unwrap();
+    let patch = dir.path().join("edits.jsonl");
+    std::fs::write(&patch, format!("{{\"op\": \"delete\", \"headword\": \"yak\", \"base_hash\": \"{}\"}}\n{{\"op\": \"replace\", \"headword\": \"dog\", \"html\": \"<p>five</p>\"}}\n{{\"op\": \"unlink\", \"key\": \"ants\"}}\n{{\"op\": \"unlink\", \"key\": \"nobody\"}}\n", hash)).unwrap();
+    let out = ok(&["project", "update", s(&m), s(&patch)]);
+    assert!(out.contains("changes to its own dictionary") && out.contains("1 not in the source: deleted") && out.contains("dog: different here") && out.contains("ants → bee: the patch deletes it") && out.contains("unlink \"nobody\"") && out.contains("Import 4:"), "{out}");
+    let j: serde_json::Value = serde_json::from_str(&ok(&["project", "update", s(&m), s(&patch), "--conflicts", "take", "--json"])).unwrap();
+    assert_eq!((j["done"]["changed"].as_u64(), j["done"]["redirects_deleted"].as_u64()), (Some(1), Some(1)), "{j}");
+    ok(&["project", "build", s(&m), "-o", s(&dir.path().join("b"))]);
+    let own = dir.path().join("b/v1.odix");
+    let out = ok(&["project", "update", s(&m), s(&own)]);
+    assert!(out.contains("There was nothing to change."), "{out}");
+    assert!(fails(&["project", "update", s(&m), s(&own), "--other"]).contains("own dictionary"));
+
+    // Media: this folder's stylesheet is the only one so far.
+    std::fs::write(dir.path().join("more.css"), "p{}").unwrap();
+    let out = ok(&["project", "update", s(&m), s(&other), "--other", "--no-media"]);
+    assert!(out.contains("--no-media"), "{out}");
+    let out = ok(&["project", "update", s(&m), s(&other), "--other"]);
+    assert!(out.contains("new media files: added") && p.join("packages/other.zip").is_file(), "{out}");
 }
 
 /// A dictionary goes from source text to a project, is checked, built twice and shown.

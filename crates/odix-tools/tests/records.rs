@@ -7,7 +7,9 @@ use odix_core::{Odix, Templates};
 use odix_tools::convert::{convert_source, prepare, source_casefold, Link, MdxSource, Options, Record, Report, ResourcePlan, Source};
 use odix_tools::export::SourceMeta;
 use odix_tools::job::NoJob;
-use odix_tools::merge::{entry_hash, merge, MergeOptions};
+use odix_tools::merge::{entry_hash, merge, read_changes, MergeOptions};
+use odix_tools::odix_source::OdixSource;
+use odix_tools::resources::{sum, sums, ZipPacker};
 
 type Header<'a> = &'a [(&'a str, &'a str)];
 
@@ -169,6 +171,53 @@ fn building_from_prepared_records_gives_the_same_dictionary() {
     ];
     for (name, header, [a, b, c]) in made_up {
         through_prepare(&Records::new(header, vec![("Word", text(a)), ("word", text(b)), ("word", text(c)), ("Words", text("@@@LINK=word")), ("other", Record::Alias(2)), ("lost", text("@@@LINK=nowhere"))]), &dir.path().join(name));
+    }
+}
+
+/// An `.odix` file gives its entries as they are stored, and its redirects by where they end.
+#[test]
+fn an_odix_file_as_a_source() {
+    let dir = tempdir::Dir::new();
+    let text = |t: &str| Record::MDict(t.into());
+    let src = Records::new(&[("Title", "Made up")], vec![("a", text("<p>one</p>")), ("b", text("<p>two</p>")), ("b", text("<p>three</p>")), ("c", text("@@@LINK=b")), ("d", text("@@@LINK=c")), ("e", Record::Alias(2))]);
+    convert_source(&src, "x", &ResourcePlan::Keep(Vec::new()), dir.path(), &Options::default()).unwrap();
+    let s = OdixSource::open(&dir.path().join("x.odix")).unwrap();
+    assert_eq!((s.pages, s.single, s.header()["Title"].as_str(), s.file_name().as_str()), (0, 1, "Made up", "x.odix"));
+    let t = s.odix.templates().unwrap();
+    let mut got = Vec::new();
+    s.for_each_record(&mut |i, r| {
+        got.push(match r {
+            Record::Finished(x) => format!("{} = {}{x}{}", s.key(i), t.entry_header, t.entry_footer),
+            Record::Redirect(to) => format!("{} → {to}", s.key(i)),
+            _ => panic!("{}", s.key(i)),
+        });
+        Ok(())
+    }).unwrap();
+    assert_eq!(got, ["a = <p>one</p>", "b = <p>two</p>", "b = <p>three</p>", "c → b", "d → b", "e → b"]);
+}
+
+#[test]
+fn patches_and_checksums() {
+    let dir = tempdir::Dir::new();
+    let p = |n: &str| dir.path().join(n);
+    std::fs::write(p("e.json"), "// a comment\n\n{\"op\": \"unlink\", \"key\": \"a\"}\n").unwrap();
+    assert_eq!(read_changes(&p("e.json")).unwrap().len(), 1);
+    std::fs::write(p("app.json"), "{\n\"format\": \"dicttango-entry-edits\",\n\"edits\": []}").unwrap();
+    assert!(read_changes(&p("app.json")).unwrap_err().to_string().contains("ODIX patch"));
+
+    // A ZIP and a folder give the same sums.
+    let files = [("a.css", "p{}"), ("img/b.png", "picture"), ("no.txt", "x")];
+    let mut z = ZipPacker::create(&p("x.zip")).unwrap();
+    std::fs::create_dir_all(p("f/img")).unwrap();
+    for (n, t) in files {
+        z.add(n, t.as_bytes()).unwrap();
+        std::fs::write(p("f").join(n), t).unwrap();
+    }
+    z.finish(None).unwrap();
+    let want = files[..2].iter().map(|(n, t)| (n.to_string(), sum(t.as_bytes()))).collect::<std::collections::HashMap<_, _>>();
+    for from in ["x.zip", "f"] {
+        let mut m = odix_tools::job::Meter::new(&NoJob, odix_tools::job::Phase::Resources, None).unwrap();
+        assert_eq!(sums(&p(from), &|n| n != "no.txt", &mut m).unwrap(), want, "{from}");
     }
 }
 

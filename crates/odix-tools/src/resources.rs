@@ -1,7 +1,7 @@
 //! MDD and loose files → resource ZIP. Already-compressed media is stored,
 //! everything else deflated. The archive comment pairs the ZIP with the ODIX file.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -338,12 +338,75 @@ pub fn member_names(path: &Path) -> Result<Vec<String>> {
             let za = zip::ZipArchive::new(std::io::BufReader::new(file)).with_context(|| format!("reading {}", path.display()))?;
             out.extend(za.file_names().filter(|n| !n.ends_with(['/', '\\'])).map(|n| clean_path(n).nfc().collect::<String>()));
         }
-        SourceKind::Mdd => for_each_member(path, |n, _| {
-            out.push(n.to_owned());
-            Ok(())
-        })?,
+        SourceKind::Mdd => {
+            let mdd = mdx::Mdx::open(path, mdx::Inflater::Libdeflate).with_context(|| format!("opening {}", path.display()))?;
+            out.extend(mdd.keys.iter().map(|k| clean_path(&k.key).nfc().collect::<String>()));
+        }
     }
     Ok(out)
+}
+
+/// The size and CRC-32 of a member.
+pub type Sum = (u64, u32);
+
+pub fn sum(data: &[u8]) -> Sum {
+    (data.len() as u64, crc32fast::hash(data))
+}
+
+/// The [`Sum`] of each member whose name `want` accepts; of several with one name the first one's.
+/// A ZIP says it without its files being read.
+pub fn sums(path: &Path, want: &dyn Fn(&str) -> bool, meter: &mut Meter) -> Result<HashMap<String, Sum>> {
+    let mut out = HashMap::new();
+    if source_kind(path)? != SourceKind::Zip {
+        for_each_member_if(path, want, |name, data| {
+            meter.add(1)?;
+            out.entry(name.to_owned()).or_insert_with(|| sum(data));
+            Ok(())
+        })?;
+        return Ok(out);
+    }
+    for_each_zip_member(path, want, |name, m| {
+        meter.add(1)?;
+        out.entry(name).or_insert((m.size(), m.crc32()));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// About how many bytes the members whose name `want` accepts take in a ZIP, at most.
+pub fn packed_size(path: &Path, want: &dyn Fn(&str) -> bool) -> Result<u64> {
+    let mut n = 0;
+    match source_kind(path)? {
+        SourceKind::Zip => for_each_zip_member(path, want, |_, m| {
+            n += m.compressed_size();
+            Ok(())
+        })?,
+        SourceKind::Mdd => {
+            let mdd = mdx::Mdx::open(path, mdx::Inflater::Libdeflate).with_context(|| format!("opening {}", path.display()))?;
+            let wanted = (0..mdd.keys.len()).filter(|&i| want(&clean_path(&mdd.keys[i].key).nfc().collect::<String>()));
+            n = wanted.map(|i| mdd.record_range(i)).map(|(a, b)| b.saturating_sub(a)).sum();
+        }
+        SourceKind::Folder => {
+            for name in member_names(path)?.iter().filter(|n| want(n)) {
+                n += std::fs::metadata(path.join(name)).map_or(0, |m| m.len());
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Calls `f` for the files of a ZIP whose name `want` accepts, without unpacking them.
+fn for_each_zip_member(path: &Path, want: &dyn Fn(&str) -> bool, mut f: impl FnMut(String, &zip::read::ZipFile<std::io::BufReader<File>>) -> Result<()>) -> Result<()> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut za = zip::ZipArchive::new(std::io::BufReader::new(file)).with_context(|| format!("reading {}", path.display()))?;
+    for i in 0..za.len() {
+        let m = za.by_index_raw(i)?;
+        let name: String = clean_path(m.name()).nfc().collect();
+        if !m.is_dir() && want(&name) {
+            f(name, &m)?;
+        }
+    }
+    Ok(())
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {

@@ -108,6 +108,12 @@ fn pack_all(parts: &[Part], out: &Path, uuid: &str, job: &dyn Job) -> Result<Res
     Ok(z.finish(Some(uuid))?)
 }
 
+/// The name of a new ZIP in `packages/`: `name.zip`, or `name 2.zip`, …
+pub(crate) fn free_name(packages: &Path, name: &str) -> String {
+    let nth = |n: usize| if n == 1 { format!("{name}.zip") } else { format!("{name} {n}.zip") };
+    (1..).map(nth).find(|n| !packages.join(n).exists()).expect("some name is free")
+}
+
 /// Packs what a project takes from a library into a new ZIP in the project's `packages/`, and
 /// returns the source to put in the library's place. A build is the same with either.
 pub fn own_copy(manifest: &Path, library_id: Uuid, job: &dyn Job) -> Result<Resource> {
@@ -125,8 +131,7 @@ pub fn own_copy(manifest: &Path, library_id: Uuid, job: &dyn Job) -> Result<Reso
     }
     let packages = folder.join("packages");
     std::fs::create_dir_all(&packages).at(&packages)?;
-    let free = |n: usize| if n == 1 { format!("{name}.zip") } else { format!("{name} {n}.zip") };
-    let name = (1..).map(free).find(|n| !packages.join(n).exists()).expect("some name is free");
+    let name = free_name(&packages, &name);
     pack_all(&parts, &packages.join(&name), &m.dictionary.uuid.to_string(), job).inspect_err(|_| {
         // Only goes when it is empty, as when it was made here.
         let _ = std::fs::remove_dir(&packages);

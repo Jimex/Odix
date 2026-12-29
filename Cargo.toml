@@ -36,6 +36,7 @@ libdeflater = "1"
 ripemd = "0.1"
 encoding_rs = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+crc32fast = "1"
 rand = "0.8"
 strsim = "0.11"
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }

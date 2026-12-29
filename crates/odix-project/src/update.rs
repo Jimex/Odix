@@ -1,5 +1,5 @@
-//! Importing into a project that already has entries: a newer version of its source, or another
-//! dictionary. [`compare`] says what is different and changes nothing; [`Project::update`] makes
+//! Importing into a project that already has entries: a newer version of its source, another
+//! dictionary, or edits made in the project's own dictionary. [`compare`] says what is different and changes nothing; [`Project::update`] makes
 //! the changes chosen, as one step that can be undone.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -8,20 +8,27 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use odix_core::render::{has_marker, Templates};
-use odix_core::ContentType;
-use odix_tools::convert::{self, head_tags, page_head_keys, prepare, source_content, HeadTags, Link, Options, Prepared, Report};
+use odix_core::{ContentType, NormProfile, Odix};
+use odix_tools::convert::{self, head_tags, page_head_keys, prepare, resolve_links, source_content, HeadTags, Link, Options, Prepared, Report};
 use odix_tools::job::{check, Job, Meter, Phase};
-use odix_tools::{links, resources};
+use odix_tools::{links, TempFile};
 use rayon::prelude::*;
 use uuid::Uuid;
 
-use crate::build::read_templates;
+use crate::build::{read_templates, rename_patiently};
 use crate::db::{line_of, newest_of, Compared, ComparedRedirect, Cut, EntryStatus, Import, ImportFile, ImportInfo, Importing, Ready, Target};
 use crate::error::{At, Error, Result};
-use crate::import::{cut_of, open_source, Opened};
+use crate::import::{cut_of, first_of, open_source, stem, Kind, Opened};
+use crate::manifest::{as_file_name, Resource, ResourceKind};
+use crate::media::free_name;
 use crate::project::Project;
 use crate::snapshot;
 use crate::text::BodyRules;
+
+mod media;
+mod patch;
+
+pub use media::Media;
 
 /// Texts held at a time, as they are in the temporary file, and the most records at a time.
 const BATCH_BYTES: u64 = 4 << 20;
@@ -35,6 +42,9 @@ pub enum Relation {
     Newer(Option<i64>),
     /// Another dictionary. The markup its entries share stays in them, unless `cut_markup`.
     Other { cut_markup: bool },
+    /// The project's own dictionary with changes: a patch, or an `.odix` file that was built from
+    /// the project. [`is_own`] says when it is this, which is never a choice.
+    Own,
 }
 
 /// How a record of the source and an entry of the project stand to each other.
@@ -68,6 +78,9 @@ pub enum Reason {
     BothChanged,
     /// What was imported can't be compared with the present texts, because the content type was changed.
     BaseUnknown,
+    /// A file built from this project, or a patch that doesn't say what it was made on, can't tell
+    /// who changed it.
+    NoBase,
     /// The headword has another number of entries than before, so this may be the wrong pair.
     Unsure,
     /// The text lacks the header or footer that the project puts around every entry.
@@ -84,7 +97,7 @@ pub enum Choice {
     Take,
     /// Adds the source's text as another entry of the headword.
     Beside,
-    /// Deletes an entry the source doesn't have any more.
+    /// Deletes what the source doesn't have any more, or a patch deletes.
     Delete,
 }
 
@@ -109,9 +122,8 @@ impl Item {
         match (c, self.group) {
             (Choice::Keep, _) => true,
             (_, Group::Same) => false,
-            (Choice::Delete, g) => g == Group::Gone,
-            (_, Group::Gone) => false,
-            (Choice::Take, _) => true,
+            (Choice::Delete, _) => self.record.is_none(),
+            (Choice::Take, _) => self.record.is_some(),
             (Choice::Beside, _) => self.record.is_some() && self.entry.is_some(),
         }
     }
@@ -122,9 +134,12 @@ impl Item {
 pub struct RedirectItem {
     pub key: String,
     pub target: String,
-    /// New, deleted here, or a conflict.
+    /// New, deleted here, a conflict, or gone when a patch deletes it with its headword.
     pub group: Group,
+    /// Keep, take or beside; keep or delete where it `deletes`.
     pub choice: Choice,
+    /// A patch takes this redirect away.
+    pub deletes: bool,
     /// The project's redirect with this key that taking the source's changes.
     mine: Option<usize>,
 }
@@ -146,8 +161,13 @@ pub struct Comparison {
     pub imported_before: Option<i64>,
     /// Styles and scripts another dictionary's entries need and the project's page head doesn't load.
     pub unloaded: Vec<String>,
-    /// There are media beside the source. They aren't imported.
+    /// There are media that belong to the source. They are only imported after
+    /// [`Comparison::compare_media`].
     pub has_media: bool,
+    /// What those media would change, once they were compared.
+    pub media: Option<Media>,
+    /// Changes of a patch that nothing in the project fits to.
+    pub not_found: Vec<String>,
     /// Things worth telling the author.
     pub warnings: Vec<String>,
     entries: Vec<Compared>,
@@ -160,6 +180,9 @@ pub struct Comparison {
     remember: bool,
     /// Only a part of the dictionary was taken before.
     partial: bool,
+    /// The source is the project's own dictionary.
+    own: bool,
+    files: Vec<PathBuf>,
     about: About,
     project: Uuid,
     body: BodyRules,
@@ -196,6 +219,9 @@ pub struct Updated {
     pub deleted: usize,
     pub redirects_added: usize,
     pub redirects_changed: usize,
+    pub redirects_deleted: usize,
+    /// Media files packed into a new ZIP in `packages/`.
+    pub media: usize,
 }
 
 /// What is taken off an entry of the source.
@@ -203,10 +229,12 @@ pub struct Updated {
 struct Cutter {
     header: String,
     footer: String,
+    /// The source's entries come without this header and footer already.
+    bare: bool,
+    /// Put around every text first, for a source whose entries come without their shared markup.
+    around: Option<(String, String)>,
     /// Head tags to take off; `None`: all.
     tags: Option<Arc<HashSet<String>>>,
-    /// Put around every text instead, for a dictionary that comes without its own markup.
-    wrap: Option<(String, String)>,
 }
 
 impl Cutter {
@@ -225,31 +253,51 @@ impl Cutter {
             kept = body[..tags.end].to_owned();
         }
         let rest = &body[tags.end..];
+        if self.bare {
+            return (kept + rest, false);
+        }
+        let whole = self.around.as_ref().map(|(header, footer)| format!("{header}{rest}{footer}"));
+        let rest = whole.as_deref().unwrap_or(rest);
         // Found one after the other: they may not overlap in a short text.
         let inner = rest.strip_prefix(self.header.as_str()).and_then(|r| r.strip_suffix(self.footer.as_str()));
-        let text = kept + inner.unwrap_or(rest);
-        match &self.wrap {
-            Some((header, footer)) => (format!("{header}{text}{footer}"), false),
-            None => (text, inner.is_none()),
-        }
+        (kept + inner.unwrap_or(rest), inner.is_none())
     }
 }
 
-/// Compares a source with a project. Media, settings and templates of the source aren't looked at.
-/// The project may be open for reading only.
+/// Whether a source is the project's own dictionary: a patch, or an `.odix` file with its UUID. It is
+/// then compared as [`Relation::Own`], and only then.
+pub fn is_own(p: &Project, files: &[PathBuf]) -> Result<bool> {
+    let (first, kind) = first_of(files)?;
+    Ok(match kind {
+        Kind::Patch => true,
+        Kind::Odix => Odix::open(first).map_err(|e| Error::Invalid(format!("{}: {e}", first.display())))?.header.uuid == *p.manifest().dictionary.uuid.as_bytes(),
+        Kind::Mdx | Kind::Text => false,
+    })
+}
+
+/// Compares a source with a project. Settings and templates of the source aren't looked at, and its
+/// media only by [`Comparison::compare_media`]. The project may be open for reading only.
 pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job) -> Result<Comparison> {
+    let own = is_own(p, files)?;
+    if own != (relation == Relation::Own) {
+        let name = files[0].display();
+        return Err(Error::Invalid(if own { format!("{name} holds changes to this project's own dictionary, so it is neither a newer version nor another dictionary") } else { format!("{name} isn't this project's own dictionary; say whether it is a newer version of an import or another dictionary") }));
+    }
+    if first_of(files)?.1 == Kind::Patch {
+        return patch::compare(p, files, job);
+    }
     let (db, d) = (p.db(), &p.manifest().dictionary);
     let imports = db.imports()?;
     let follows = match relation {
         Relation::Newer(n) => Some(followed(&imports, n, db.made_by()?)?),
-        Relation::Other { .. } => None,
+        Relation::Other { .. } | Relation::Own => None,
     };
     let partial = follows.is_some_and(|f| imports.iter().any(|i| i.number == f && i.partial));
 
-    let Opened { src, kind, files: hashed, given, mut warnings, .. } = open_source(files, job)?;
+    let Opened { src, kind, files: hashed, given, mut warnings, single, .. } = open_source(files, job)?;
     let imported_before = db.import_of(&hashed)?;
     let (content, styles) = source_content(src.header());
-    let expand_compact = content == ContentType::HtmlCompact && !(d.content == ContentType::HtmlCompact && same_styles(&styles, &d.compact_styles));
+    let expand_compact = content == ContentType::HtmlCompact && !own && !(d.content == ContentType::HtmlCompact && same_styles(&styles, &d.compact_styles));
     if expand_compact && d.content == ContentType::HtmlCompact && follows.is_some() {
         warnings.push("the source has other compact styles than the project, so its markers are expanded and most entries look changed; to avoid that, change the project's styles first and compare again".into());
     }
@@ -258,6 +306,9 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
         return Err(Error::Invalid(format!("the source holds {}, but the project's entries are {}; for source text, <name>.meta.json beside it says what it holds", content_name(content), content_name(d.content))));
     }
 
+    if single > 0 && !own {
+        warnings.push(format!("{single} redirects lead to only one of several entries with the same headword in the source; here they lead to all of them"));
+    }
     let was_given = given.is_some();
     let o = Options { expand_compact, given_templates: given, ..Default::default() };
     let prepared = prepare(&*src, &o, &temporary_file(p.folder())?, &mut Report::default(), job)?;
@@ -271,51 +322,42 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
 
     let line = follows.map_or(Vec::new(), |f| line_of(&imports, f));
     let (entries, project_redirects) = db.compared(&line, job)?;
-    let own = links_rewritten(&read_templates(p.folder())?);
-    let loaded = page_head_keys(&own.page_head);
-    let mut c = Comparison {
-        items: Vec::new(),
-        redirects: Vec::new(),
-        same_redirects: 0,
-        other_redirects: 0,
-        follows,
-        imported_before,
-        unloaded: Vec::new(),
-        has_media: !resources::mdx_resources(&files[0]).is_empty() || resources::has_loose_files(&files[0]),
-        warnings,
-        entries,
-        project_redirects,
-        source: SourceTexts { hashes: Vec::new(), cut: Cutter::default(), prepared, keys },
-        words: Vec::new(),
-        remember: follows.is_some() && !partial,
-        partial,
-        about: About { kind, files: hashed, note, noted: Cut::default() },
-        project: p.manifest().project_id,
-        body: db.rules().clone(),
-    };
+    let templates = links_rewritten(&read_templates(p.folder())?);
+    let loaded = page_head_keys(&templates.page_head);
+    let source = SourceTexts { hashes: Vec::new(), cut: Cutter::default(), prepared, keys };
+    let mut c = Comparison::new(p, files, (entries, project_redirects), source, About { kind, files: hashed, note, noted: Cut::default() });
+    (c.follows, c.imported_before, c.warnings, c.own) = (follows, imported_before, warnings, own);
+    (c.remember, c.partial) = (follows.is_some() && !partial, partial);
+    c.has_media = !own && media::has_any(files)?;
 
-    let words = Words::new(&c.source, &c.entries);
+    let words = Words::new(&c.source, &c.entries, own);
+    let theirs = &c.source.prepared.templates;
+    let (header, footer) = (theirs.entry_header.clone(), theirs.entry_footer.clone());
     let candidates = match relation {
-        Relation::Newer(_) => cutters(db.import_cut(follows.expect("it is newer"))?, &own, &c.source.prepared.templates, was_given, &loaded),
-        Relation::Other { cut_markup } => {
-            let t = &c.source.prepared.templates;
-            let (header, footer) = (t.entry_header.clone(), t.entry_footer.clone());
-            vec![match (was_given, cut_markup) {
-                (true, false) => Cutter { wrap: Some((header, footer)), ..Default::default() },
-                (false, true) => Cutter { header, footer, ..Default::default() },
-                _ => Cutter::default(),
-            }]
-        }
+        Relation::Newer(_) => cutters(db.import_cut(follows.expect("it is newer"))?, &templates, theirs, was_given, &loaded),
+        Relation::Other { cut_markup: true } => vec![Cutter { header, footer, bare: was_given, ..Default::default() }],
+        Relation::Other { .. } => vec![Cutter { around: was_given.then_some((header, footer)), ..Default::default() }],
+        Relation::Own => vec![Cutter { header, footer, bare: true, tags: Some(Arc::default()), ..Default::default() }],
     };
     let facts = c.source.read(candidates, &words, &c.entries, &c.body, d.content == ContentType::HtmlCompact && c.source.prepared.content == ContentType::Html, job)?;
     c.pair(&words, &facts);
-    c.compare_redirects();
+    c.compare_redirects(&d.key_rules(), job)?;
     c.about.noted = Cut { header: c.source.cut.header.clone(), footer: c.source.cut.footer.clone(), head_tags: Vec::new() };
 
     let known: HashSet<&String> = loaded.iter().collect();
-    if follows.is_some() {
-        c.about.noted.head_tags = c.source.cut.tags.iter().flat_map(|t| t.iter().cloned()).collect();
-        c.about.noted.head_tags.sort_unstable();
+    if own {
+        // Its markup is the project's.
+    } else if follows.is_some() {
+        let mut tags: Vec<String> = c.source.cut.tags.iter().flat_map(|t| t.iter().cloned()).collect();
+        if was_given {
+            // They were never in the entries, but the next version may have them there.
+            let more: Vec<String> = page_head_keys(&c.source.prepared.templates.page_head).into_iter().filter(|t| !tags.contains(t)).collect();
+            c.unloaded = more.iter().filter(|t| !known.contains(t)).cloned().collect();
+            tags.extend(more);
+        }
+        tags.sort_unstable();
+        tags.dedup();
+        c.about.noted.head_tags = tags;
         // Only where this version brought them.
         let mut stay = BTreeMap::new();
         for i in c.items.iter().filter(|i| matches!(i.group, Group::ChangedInSource | Group::New | Group::HeadwordExists | Group::Conflict)) {
@@ -343,6 +385,9 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
 /// The import a newer version follows.
 fn followed(imports: &[Import], n: Option<i64>, made_by: Option<i64>) -> Result<i64> {
     let n = n.or(made_by).ok_or_else(|| Error::Invalid("the project wasn't made by an import; name the import this source is a newer version of, or say that it is another dictionary".into()))?;
+    if imports.iter().any(|i| i.number == n && i.own) {
+        return Err(Error::Invalid(format!("import {n} brought changes to this project's own dictionary, so nothing can be a newer version of it")));
+    }
     newest_of(imports, n).ok_or_else(|| match imports.iter().any(|i| i.number == n) {
         true => Error::Invalid(format!("import {n} was undone")),
         false => Error::Invalid(format!("the project has no import {n}")),
@@ -387,7 +432,7 @@ fn temporary_file(folder: &Path) -> Result<PathBuf> {
 fn cutters(noted: Option<Cut>, own: &Templates, theirs: &Templates, was_given: bool, loaded: &[String]) -> Vec<Cutter> {
     let noted_tags: HashSet<String> = noted.iter().flat_map(|n| n.head_tags.iter().cloned()).collect();
     let all: HashSet<String> = noted_tags.iter().chain(loaded).cloned().collect();
-    let found = (!was_given).then(|| cut_of(theirs));
+    let found = cut_of(theirs);
     let mut tags = vec![Arc::new(all)];
     // Entries whose tags stayed in them at the first import, though the page head has the same.
     for t in [noted_tags, HashSet::new()] {
@@ -396,18 +441,19 @@ fn cutters(noted: Option<Cut>, own: &Templates, theirs: &Templates, was_given: b
         }
     }
     let mut around: Vec<(&str, &str)> = Vec::new();
-    for m in [noted.as_ref().map(|n| (&n.header, &n.footer)), Some((&own.entry_header, &own.entry_footer)), found.as_ref().map(|f| (&f.header, &f.footer))].into_iter().flatten() {
+    for m in [noted.as_ref().map(|n| (&n.header, &n.footer)), Some((&own.entry_header, &own.entry_footer)), Some((&found.header, &found.footer))].into_iter().flatten() {
         around.push((m.0, m.1));
     }
     around.push(("", ""));
     let mut seen = HashSet::new();
     around.retain(|a| seen.insert(*a));
-    let mut out: Vec<Cutter> = around.iter().flat_map(|(h, f)| tags.iter().map(move |t| Cutter { header: h.to_string(), footer: f.to_string(), tags: Some(t.clone()), wrap: None })).collect();
-    // Another dictionary that came without its own markup got it back in its entries.
-    if was_given && !(theirs.entry_header.is_empty() && theirs.entry_footer.is_empty()) {
-        out.push(Cutter { tags: Some(tags[0].clone()), wrap: Some((theirs.entry_header.clone(), theirs.entry_footer.clone())), ..Default::default() });
-    }
-    out
+    let cutter = |h: &str, f: &str, t: &Arc<HashSet<String>>| {
+        // What comes without its markup needs it back for any other cut.
+        let bare = was_given && (h, f) == (&found.header, &found.footer);
+        let around = (was_given && !bare).then(|| (found.header.clone(), found.footer.clone()));
+        Cutter { header: h.into(), footer: f.into(), bare, around, tags: Some(t.clone()) }
+    };
+    around.iter().flat_map(|(h, f)| tags.iter().map(|t| cutter(h, f, t))).collect()
 }
 
 /// What the comparison needs to know about a record besides its hash.
@@ -432,14 +478,14 @@ struct Words {
     /// Word and record, sorted. Redirects aren't in it.
     records: Vec<(u32, u32)>,
     /// Word and entry, likewise: an entry with an origin under the headword it had then, one
-    /// without only when the source has its headword.
+    /// without only when the source has its headword. All of them for the project's own dictionary.
     entries: Vec<(u32, u32)>,
     /// By word: whether a live entry has this headword now.
     live: Vec<bool>,
 }
 
 impl Words {
-    fn new(source: &SourceTexts, entries: &[Compared]) -> Words {
+    fn new(source: &SourceTexts, entries: &[Compared], own: bool) -> Words {
         let mut ids: HashMap<&str, u32> = HashMap::new();
         let mut records = Vec::new();
         for r in source.records() {
@@ -451,6 +497,7 @@ impl Words {
             let n = ids.len() as u32;
             match &e.origin {
                 Some(o) => of.push((*ids.entry(&o.headword).or_insert(n), i as u32)),
+                None if own => of.push((*ids.entry(&e.headword).or_insert(n), i as u32)),
                 None if !e.deleted => of.extend(ids.get(e.headword.as_str()).map(|&w| (w, i as u32))),
                 None => {}
             }
@@ -568,6 +615,48 @@ type HashOf<'a> = &'a dyn Fn(&u32) -> Option<[u8; 8]>;
 /// A record and an entry that belong together, as far as there are both, and whether that is unsure.
 type Pair = (Option<u32>, Option<u32>, bool);
 
+/// Pairs records with entries of the same text, as `hash` gives it, and removes them from the lists.
+fn pair_same(left: &mut Vec<u32>, hashes: &[[u8; 8]], ours: &mut Vec<u32>, hash: HashOf, out: &mut Vec<Pair>) {
+    let mut by_hash: HashMap<[u8; 8], VecDeque<u32>> = HashMap::new();
+    ours.iter().filter_map(|e| Some((hash(e)?, *e))).for_each(|(h, e)| by_hash.entry(h).or_default().push_back(e));
+    if by_hash.is_empty() || left.is_empty() {
+        return;
+    }
+    let mut found = HashSet::new();
+    left.retain(|&r| match by_hash.get_mut(&hashes[r as usize]).and_then(VecDeque::pop_front) {
+        Some(e) => {
+            out.push((Some(r), Some(e), false));
+            found.insert(e);
+            false
+        }
+        None => true,
+    });
+    ours.retain(|e| !found.contains(e));
+}
+
+/// [`pairs`] for the project's own dictionary, where only the present texts and places are known.
+fn own_pairs(records: &[u32], hashes: &[[u8; 8]], ours: &[u32], entries: &[Compared]) -> Vec<Pair> {
+    let entry = |e: &u32| &entries[*e as usize];
+    let (mut deleted, mut live): (Vec<u32>, Vec<u32>) = ours.iter().partition(|e| entry(e).deleted);
+    live.sort_by_key(|e| entry(e).seq);
+    let (mut left, mut out) = (records.to_vec(), Vec::new());
+    pair_same(&mut left, hashes, &mut live, &|e| Some(entry(e).hash), &mut out);
+    pair_same(&mut left, hashes, &mut deleted, &|e| Some(entry(e).hash), &mut out);
+    if live.is_empty() {
+        // The author changed and then deleted them.
+        let n = left.len().min(deleted.len());
+        out.extend(left.drain(..n).zip(deleted).map(|(r, e)| (Some(r), Some(e), false)));
+        out.extend(left.into_iter().map(|r| (Some(r), None, false)));
+    } else {
+        let (n, unsure) = (left.len().min(live.len()), left.len() != live.len());
+        out.extend(left.iter().zip(&live).map(|(&r, &e)| (Some(r), Some(e), unsure)));
+        out.extend(left[n..].iter().map(|&r| (Some(r), None, true)));
+        out.extend(live[n..].iter().map(|&e| (None, Some(e), false)));
+    }
+    out.sort_by_key(|p| (p.0.is_none(), p.0));
+    out
+}
+
 /// Finds out which records and entries of one headword belong together. `entries` with an origin
 /// were imported under this headword.
 fn pairs(records: &[u32], hashes: &[[u8; 8]], ours: &[u32], entries: &[Compared]) -> Vec<Pair> {
@@ -592,21 +681,7 @@ fn pairs(records: &[u32], hashes: &[[u8; 8]], ours: &[u32], entries: &[Compared]
         &|e| (live(e) && origin(e).is_none()).then(|| entry(e).hash),
     ];
     for hash in same {
-        let mut by_hash: HashMap<[u8; 8], VecDeque<u32>> = HashMap::new();
-        ours.iter().filter_map(|e| Some((hash(e)?, *e))).for_each(|(h, e)| by_hash.entry(h).or_default().push_back(e));
-        if by_hash.is_empty() || left.is_empty() {
-            continue;
-        }
-        let mut found = HashSet::new();
-        left.retain(|&r| match by_hash.get_mut(&hashes[r as usize]).and_then(VecDeque::pop_front) {
-            Some(e) => {
-                out.push((Some(r), Some(e), false));
-                found.insert(e);
-                false
-            }
-            None => true,
-        });
-        ours.retain(|e| !found.contains(e));
+        pair_same(&mut left, hashes, &mut ours, hash, &mut out);
     }
 
     // What has another text. An entry without an origin isn't paired by its place.
@@ -622,6 +697,33 @@ fn pairs(records: &[u32], hashes: &[[u8; 8]], ours: &[u32], entries: &[Compared]
 }
 
 impl Comparison {
+    fn new(p: &Project, files: &[PathBuf], (entries, project_redirects): (Vec<Compared>, Vec<ComparedRedirect>), source: SourceTexts, about: About) -> Comparison {
+        Comparison {
+            items: Vec::new(),
+            redirects: Vec::new(),
+            same_redirects: 0,
+            other_redirects: 0,
+            follows: None,
+            imported_before: None,
+            unloaded: Vec::new(),
+            has_media: false,
+            media: None,
+            not_found: Vec::new(),
+            warnings: Vec::new(),
+            entries,
+            project_redirects,
+            source,
+            words: Vec::new(),
+            remember: false,
+            partial: false,
+            own: false,
+            files: files.to_vec(),
+            about,
+            project: p.manifest().project_id,
+            body: p.db().rules().clone(),
+        }
+    }
+
     /// Puts every record and every entry that came from this source into its group.
     fn pair(&mut self, words: &Words, facts: &Facts) {
         let newer = self.follows.is_some();
@@ -633,6 +735,7 @@ impl Comparison {
             let newest = ours.iter().filter_map(|&e| self.entries[e as usize].origin.as_ref()).map(|o| o.import).max();
             let mut given_up = false;
             let list = if records.is_empty() { &mut gone } else { &mut self.items };
+            let pairs = if self.own { own_pairs } else { pairs };
             for (record, entry, unsure) in pairs(&records, &self.source.hashes, &ours, &self.entries) {
                 let e = entry.map(|e| &self.entries[e as usize]);
                 let theirs = record.map(|r| self.source.hashes[r as usize]);
@@ -640,6 +743,7 @@ impl Comparison {
                 let base = e.and_then(|e| e.origin.as_ref()).and_then(|o| o.hash);
                 let conflict = |r| (Group::Conflict, Some(r), Choice::Keep);
                 let (group, reason, choice) = match (e, theirs) {
+                    (None, _) if unsure => conflict(Reason::Unsure),
                     (None, _) if bad.is_some() => conflict(bad.unwrap_or(Reason::Markup)),
                     (None, _) if exists => (Group::HeadwordExists, None, if newer { Choice::Keep } else { Choice::Take }),
                     (None, _) => (Group::New, None, if self.partial { Choice::Keep } else { Choice::Take }),
@@ -657,6 +761,7 @@ impl Comparison {
                         Some(r) => conflict(r),
                         None => (Group::ChangedInSource, None, Choice::Take),
                     },
+                    _ if self.own => conflict(Reason::NoBase),
                     _ => conflict(if base.is_none() { Reason::BaseUnknown } else { Reason::BothChanged }),
                 };
                 list.push(Item { group, reason, choice, record, entry });
@@ -669,9 +774,53 @@ impl Comparison {
             self.items.append(&mut gone);
             self.words.push((self.items.len(), false));
         }
+        if self.own {
+            self.find_renamed();
+        }
     }
 
-    fn compare_redirects(&mut self) {
+    /// An entry of the project's own dictionary that the author has given another headword since shows
+    /// as one that is gone and one that is new, with the same text.
+    fn find_renamed(&mut self) {
+        let mut gone: HashMap<[u8; 8], Vec<u32>> = HashMap::new();
+        for e in self.items.iter().filter(|i| i.group == Group::Gone).filter_map(|i| i.entry) {
+            gone.entry(self.entries[e as usize].hash).or_default().push(e);
+        }
+        let mut found = HashSet::new();
+        for i in self.items.iter_mut().filter(|i| i.entry.is_none()) {
+            if let Some(e) = i.record.and_then(|r| gone.get_mut(&self.source.hashes[r as usize])).and_then(Vec::pop) {
+                *i = Item { group: Group::ChangedHere, reason: None, choice: Choice::Keep, entry: Some(e), ..*i };
+                found.insert(e);
+            }
+        }
+        self.items.retain(|i| i.group != Group::Gone || i.entry.is_none_or(|e| !found.contains(&e)));
+        self.words = vec![(self.items.len(), false)];
+    }
+
+    /// The headwords each redirect of the project ends at, by the rules a build uses.
+    fn ends(&self, rules: &NormProfile, job: &dyn Job) -> Result<Vec<Vec<&str>>> {
+        // No target is this, so nothing leads through what is deleted.
+        const NOTHING: &str = "\0";
+        let n = self.entries.len();
+        let of: HashMap<Uuid, usize> = self.entries.iter().enumerate().map(|(i, e)| (e.uid, i)).collect();
+        let key = |i: usize| match i.checked_sub(n) {
+            None if !self.entries[i].deleted => self.entries[i].headword.as_str(),
+            Some(r) if !self.project_redirects[r].deleted => &self.project_redirects[r].key,
+            _ => NOTHING,
+        };
+        let link = |r: &ComparedRedirect| match &r.target {
+            Target::Headword(h) => Link::Headword(h.clone()),
+            Target::Entry(u) => of.get(u).map_or(Link::Headword(NOTHING.into()), |i| Link::Record(*i)),
+        };
+        let links: Vec<Option<Link>> = std::iter::repeat_with(|| None).take(n).chain(self.project_redirects.iter().map(|r| Some(link(r)))).collect();
+        let mut out = vec![Vec::new(); self.project_redirects.len()];
+        for (r, found) in resolve_links(&key, &links, rules, job)?.targets {
+            out[r - n] = found.into_iter().map(|e| self.entries[e].headword.as_str()).collect();
+        }
+        Ok(out)
+    }
+
+    fn compare_redirects(&mut self, rules: &NormProfile, job: &dyn Job) -> Result<()> {
         let mut uids: HashMap<Uuid, &Compared> = HashMap::new();
         if self.project_redirects.iter().any(|r| matches!(r.target, Target::Entry(_))) {
             uids.extend(self.entries.iter().map(|e| (e.uid, e)));
@@ -684,8 +833,12 @@ impl Comparison {
             }
         };
         let mut here: HashMap<&str, Vec<(usize, Vec<String>)>> = HashMap::new();
+        // An `.odix` file only has where a redirect ends.
+        let ends = if self.about.kind == "odix" { self.ends(rules, job)? } else { Vec::new() };
         for (i, r) in self.project_redirects.iter().enumerate() {
-            here.entry(&r.key).or_default().push((i, targets(r)));
+            let mut t = targets(r);
+            t.extend(ends.get(i).into_iter().flatten().map(|h| h.to_string()));
+            here.entry(&r.key).or_default().push((i, t));
         }
         let mut theirs: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut order = Vec::new();
@@ -726,11 +879,12 @@ impl Comparison {
                 } else {
                     (Group::New, if self.partial && !words.contains(target) { Choice::Keep } else { Choice::Take }, None)
                 };
-                out.push(RedirectItem { key: key.into(), target: target.into(), group, choice, mine });
+                out.push(RedirectItem { key: key.into(), target: target.into(), group, choice, deletes: false, mine });
             }
         }
         self.other_redirects = self.project_redirects.iter().enumerate().filter(|(i, r)| !r.deleted && !same.contains(i)).count();
         self.redirects = out;
+        Ok(())
     }
 
     pub fn items(&self) -> &[Item] {
@@ -785,6 +939,8 @@ impl Comparison {
         }
         for (i, r) in self.redirects.iter().enumerate() {
             match (r.choice, r.group) {
+                (Choice::Take | Choice::Delete, _) if r.deletes => p.redirects.push((i, false)),
+                _ if r.deletes => {}
                 (Choice::Take | Choice::Beside, _) => p.redirects.push((i, false)),
                 (_, Group::DeletedHere) => {}
                 _ if self.remember => p.redirects.push((i, true)),
@@ -904,6 +1060,11 @@ impl Comparison {
         for &(n, left_out) in &plan.redirects {
             meter.add(1)?;
             let r = &self.redirects[n];
+            if let Some(mine) = r.mine.filter(|_| r.deletes) {
+                i.delete_redirect(&self.project_redirects[mine])?;
+                done.redirects_deleted += 1;
+                continue;
+            }
             match r.mine.filter(|_| r.choice == Choice::Take) {
                 Some(mine) => {
                     i.take_redirect(&self.project_redirects[mine], &r.target)?;
@@ -971,19 +1132,36 @@ impl Project {
             return Err(Error::Outdated("there is a newer import, or the last one was undone".into()));
         }
         let plan = c.plan();
-        if plan.changes.is_empty() && plan.redirects.is_empty() {
+        let media = c.media.as_ref().filter(|m| m.has_new());
+        if plan.changes.is_empty() && plan.redirects.is_empty() && media.is_none() {
             return Ok(Updated::default());
         }
+        if media.is_some() && !self.is_manifest_current()? {
+            return Err(Error::ChangedOnDisk(self.manifest_path().into()));
+        }
         check(job)?;
-        let (needed, free) = (self.db().size()? + c.space(&plan), free_space(self.folder())?);
+        let (needed, free) = (self.db().size()? + c.space(&plan) + media.map_or(0, |m| m.size), free_space(self.folder())?);
         if needed > free {
             return Err(Error::DiskSpace(self.folder().into(), needed, free));
         }
+        // The ZIP is whole before anything else is done, and gets its place at the very end.
+        let packed = media.map(|m| -> Result<_> {
+            let (dir, tmp) = (self.folder().join("packages"), TempFile(self.folder().join(".work").join("import-media.zip")));
+            let work = self.folder().join(".work");
+            std::fs::create_dir_all(&work).at(&work)?;
+            let files = m.pack(&tmp.0, &self.manifest().dictionary.uuid.to_string(), job)?;
+            Ok((free_name(&dir, &as_file_name(&stem(&c.files[0]))), dir, tmp, files))
+        }).transpose()?;
         snapshot::take(self.manifest_path(), false)?;
 
         let mut options = serde_json::Map::new();
-        if plan.left_out {
+        if c.own {
+            options.insert("own".into(), true.into());
+        } else if plan.left_out {
             options.insert("partial".into(), true.into());
+        }
+        if let Some((name, ..)) = &packed {
+            options.insert("package".into(), format!("packages/{name}").into());
         }
         let label = format!("Import {}", c.about.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "));
         let info = ImportInfo { kind: c.about.kind, options, source_note: &c.about.note, files: &c.about.files, follows: c.follows, cut: &c.about.noted };
@@ -992,6 +1170,15 @@ impl Project {
             done = c.write(&plan, i, review, job)?;
             Ok(())
         })?;
+        if let (Some((name, dir, tmp, files)), Some(m)) = (packed, media) {
+            std::fs::create_dir_all(&dir).at(&dir)?;
+            rename_patiently(&tmp.0, &dir.join(&name))?;
+            let mut manifest = self.manifest().clone();
+            let at = m.place(&manifest);
+            manifest.resources.insert(at, Resource::new(ResourceKind::Zip, &format!("packages/{name}")));
+            self.save_manifest(manifest, job)?;
+            done.media = files;
+        }
         Ok(Updated { number: Some(number), ..done })
     }
 }

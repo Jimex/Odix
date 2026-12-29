@@ -739,6 +739,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cc",
+ "crc32fast",
  "mdx",
  "odix-build",
  "odix-core",

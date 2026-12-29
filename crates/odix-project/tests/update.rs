@@ -4,9 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use odix_project::import::{import, ImportOptions};
-use odix_project::update::{compare, Choice, Comparison, Group, Reason, Relation, Updated};
+use odix_project::update::{compare, is_own, Choice, Comparison, Group, Reason, Relation, Updated};
 use odix_project::{snapshot, Database, Edit, Error, Mode, Project, Target, Uuid};
+use odix_core::Odix;
+use odix_tools::convert::{convert_source, Options, ResourcePlan};
 use odix_tools::job::{Job, NoJob};
+use odix_tools::merge::{entry_hash, merge, MergeOptions};
+use odix_tools::resources::{for_each_member, ZipPacker};
+use odix_tools::source_text::TextSource;
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
 mod common;
@@ -169,7 +174,7 @@ fn each_group_and_each_choice() {
     choose(&mut c, Group::Gone, Choice::Delete);
     c.redirects.iter_mut().for_each(|r| r.choice = Choice::Take);
     let done = p.update(&c, false, &NoJob).unwrap();
-    assert_eq!(done, Updated { number: Some(2), added: 2, changed: 3, brought_back: 1, deleted: 1, redirects_added: 1, redirects_changed: 1 });
+    assert_eq!(done, Updated { number: Some(2), added: 2, changed: 3, brought_back: 1, deleted: 1, redirects_added: 1, redirects_changed: 1, ..Default::default() });
     assert_eq!((texts(p.db(), "bee"), texts(p.db(), "cat"), texts(p.db(), "dog"), texts(p.db(), "emu"), texts(p.db(), "fox")), (vec!["small".into(), "large".into(), "a letter".into()], vec!["pet, better".into()], vec!["barks".into()], vec!["bird, better".into()], vec![]));
     assert_eq!((uid(&p, "cat", 0), uid(&p, "emu", 0)), (cat, emu), "they stay the same entries");
     assert_eq!(listed(&comparison(&p, &dir, "v2.txt", NEWER)), Vec::<String>::new());
@@ -643,4 +648,437 @@ fn the_source_note_is_the_first_dictionarys() {
     assert_eq!(source(), "v2.txt");
     p.db_mut().undo().unwrap();
     assert_eq!(source(), "v1.txt");
+}
+
+/// Converts a source text to `<stem>.odix`, as an MDX file is converted.
+fn to_odix(dir: &Path, stem: &str) {
+    let src = TextSource::open(&[dir.join(format!("{stem}.txt"))], [("Title".to_owned(), stem.to_owned())].into()).unwrap();
+    convert_source(&src, stem, &ResourcePlan::Keep(Vec::new()), dir, &Options::default()).unwrap();
+}
+
+/// All a comparison says, without the order.
+fn sorted(c: &Comparison) -> (Vec<String>, Vec<String>) {
+    let mut items: Vec<String> = c.items().iter().map(|i| format!("{} {:?} {:?} {:?} {:?}", c.headword(i), i.group, i.reason, i.choice(), c.text(i).unwrap())).collect();
+    let mut redirects: Vec<String> = c.redirects.iter().map(|r| format!("{r:?}")).collect();
+    items.sort();
+    redirects.sort();
+    (items, redirects)
+}
+
+/// An `.odix` file says the same as the source it was converted from.
+#[test]
+fn an_odix_file_as_the_source() {
+    for seed in 200..212 {
+        let (dir, mut rng) = (Dir::new(), StdRng::seed_from_u64(seed));
+        let mut source = random_source(&mut rng, 60);
+        // Every redirect leads to an entry: the file has no others.
+        let words: BTreeSet<String> = source.iter().filter(|(_, t)| !t.starts_with('@')).map(|(k, _)| k.clone()).collect();
+        source.retain(|(_, t)| t.strip_prefix('@').is_none_or(|t| words.contains(t)));
+        shared(&dir, "v1.txt", &as_refs(&source));
+        to_odix(&dir, "v1");
+        let mut p = new_project(&dir, "v1.txt");
+        let c = comparison(&p, &dir, "v1.odix", NEWER);
+        assert_eq!((listed(&c), c.redirects.len(), c.unloaded.len(), &c.warnings), (vec![], 0, 0, &vec![]), "seed {seed}");
+        assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated::default());
+
+        let mut edits = Vec::new();
+        p.db().for_each_entry(&mut |e| {
+            match rng.gen_range(0..8) {
+                0 => edits.push(set(e.uid, "mine")),
+                1 => edits.push(Edit::DeleteEntry { uid: e.uid }),
+                _ => {}
+            }
+            Ok(())
+        }).unwrap();
+        p.db_mut().apply("mine", &edits).unwrap();
+        let mut v2: Vec<_> = changed_source(&mut rng, &source).into_iter().filter(|(_, t)| !t.starts_with('@')).collect();
+        if seed % 2 == 0 {
+            // All entries then share less than before.
+            v2.push(("odd".into(), String::new()));
+        }
+        shared(&dir, "v2.txt", &as_refs(&v2));
+        if seed % 4 == 0 {
+            let text = std::fs::read_to_string(dir.join("v2.txt")).unwrap() + "zebu\n<p>odd</p>\n</>\n";
+            write(&dir, &[("v2.txt", &text)]);
+        }
+        to_odix(&dir, "v2");
+        for r in [NEWER, OTHER, Relation::Other { cut_markup: true }] {
+            assert_eq!(sorted(&comparison(&p, &dir, "v2.odix", r)), sorted(&comparison(&p, &dir, "v2.txt", r)), "seed {seed}, {r:?}");
+        }
+        // One after the other, whichever kind they are.
+        run(&mut p, &dir, "v2.odix", NEWER);
+        assert_eq!(p.db().imports().unwrap()[1].kind, "odix");
+        assert_eq!(run(&mut p, &dir, "v2.txt", NEWER).number, None, "seed {seed}");
+        assert_eq!(run(&mut p, &dir, "v2.odix", NEWER).number, None, "seed {seed}");
+    }
+}
+
+/// The file only has where a redirect ends, as the key rules find it.
+#[test]
+fn redirects_of_an_odix_file() {
+    let dir = Dir::new();
+    shared(&dir, "v1.txt", &[("Cat", "pet"), ("dog", "barks"), ("dog", "follows"), ("cats", "@CAT"), ("kitties", "@cats"), ("hound", "@dog"), ("lost", "@nowhere")]);
+    to_odix(&dir, "v1");
+    let mut p = new_project(&dir, "v1.txt");
+    let c = comparison(&p, &dir, "v1.odix", NEWER);
+    assert_eq!((listed(&c), c.redirects.len(), c.same_redirects, c.other_redirects), (vec![], 0, 3, 1));
+    drop(c);
+    let mut redirects = Vec::new();
+    p.db().for_each_redirect(&mut |r| { redirects.push(r); Ok(()) }).unwrap();
+    let of = |key: &str| redirects.iter().find(|r| r.key == key).unwrap().uid;
+    p.db_mut().apply("mine", &[Edit::DeleteRedirect { uid: of("kitties") }, Edit::SetRedirect { uid: of("cats"), key: "cats".into(), target: Target::Headword("dog".into()) }]).unwrap();
+    let c = comparison(&p, &dir, "v1.odix", NEWER);
+    let r: Vec<_> = c.redirects.iter().map(|r| (r.key.as_str(), r.target.as_str(), r.group, r.choice)).collect();
+    assert_eq!(r, [("cats", "Cat", Group::Conflict, Choice::Keep), ("kitties", "Cat", Group::New, Choice::Take)], "deleted here, but it led elsewhere by now");
+    drop(c);
+
+    // A redirect to one of two entries, which only a project can hold.
+    let dog = uid(&p, "dog", 1);
+    p.db_mut().apply("mine", &[Edit::SetRedirect { uid: of("hound"), key: "hound".into(), target: Target::Entry(dog) }]).unwrap();
+    let file = build(&p, &dir, "b1");
+    let c = compare(&p, std::slice::from_ref(&file), Relation::Own, &NoJob).unwrap();
+    assert_eq!((c.redirects.len(), c.warnings.len()), (0, 0));
+    let mut q = import(&[dir.join("v1.txt")], &dir.join("q"), &ImportOptions::default(), &NoJob).unwrap().0;
+    let c = compare(&q, &[file], OTHER, &NoJob).unwrap();
+    assert!(c.warnings.iter().any(|w| w.starts_with("1 redirects lead to only one")), "{:?}", c.warnings);
+    q.update(&c, false, &NoJob).unwrap();
+}
+
+fn build(p: &Project, dir: &Path, name: &str) -> PathBuf {
+    let o = odix_project::build::BuildOptions { out: Some(dir.join(name)), ..Default::default() };
+    odix_project::build::build(p.manifest_path(), &o, &NoJob).unwrap().generation.odix
+}
+
+/// Headword and stored text of every entry, and where each redirect leads.
+type Stored = (Vec<(String, Vec<u8>)>, BTreeSet<(String, String)>);
+
+fn stored(file: &Path) -> Stored {
+    let o = Odix::open(file).unwrap();
+    let mut redirects = BTreeSet::new();
+    o.for_each_variant(|k, id| { redirects.insert((k.to_owned(), o.headword(id).unwrap())); }).unwrap();
+    ((0..o.entry_count()).map(|i| (o.headword(i).unwrap(), o.entry_raw(i).unwrap())).collect(), redirects)
+}
+
+/// A build of the project, into which DictTango merged edits. Nobody knows who changed what.
+#[test]
+fn the_projects_own_file() {
+    let dir = Dir::new();
+    shared(&dir, "v1.txt", V1);
+    let mut p = new_project(&dir, "v1.txt");
+    let file = build(&p, &dir, "b1");
+    assert!(is_own(&p, std::slice::from_ref(&file)).unwrap() && !is_own(&p, &[dir.join("v1.txt")]).unwrap());
+    let own = |p: &Project| compare(p, std::slice::from_ref(&file), Relation::Own, &NoJob).unwrap();
+    let c = own(&p);
+    assert_eq!((listed(&c), c.redirects.len(), c.same_redirects, c.has_media), (vec![], 0, 3, false));
+    drop(c);
+    for (f, r) in [(&file, NEWER), (&file, OTHER), (&dir.join("v1.txt"), Relation::Own)] {
+        assert!(matches!(compare(&p, std::slice::from_ref(f), r, &NoJob), Err(Error::Invalid(_))));
+    }
+
+    write(&dir, &[("e.jsonl", concat!(
+        r#"{"op": "replace", "headword": "ant", "html": "one!"}"#, "\n", r#"{"op": "add", "headword": "yak", "html": "hairy"}"#, "\n",
+        r#"{"op": "add", "headword": "cat", "html": "a whip"}"#, "\n", r#"{"op": "delete", "headword": "fox"}"#, "\n"))]);
+    merge(&file, &[dir.join("e.jsonl")], &MergeOptions::default(), &mut |_| {}).unwrap();
+    // Meanwhile the author goes on.
+    let id = |w: &str, n| uid(&p, w, n);
+    let edits = [set(id("dog", 0), "my dog"), Edit::DeleteEntry { uid: id("emu", 0) }, Edit::Rename { uid: id("gnu", 0), headword: "wildebeest".into() }, set(id("bee", 1), "queen"), Edit::DeleteEntry { uid: id("bee", 0) }, add(Uuid::now_v7(), "hen", "lays")];
+    p.db_mut().apply("mine", &edits).unwrap();
+    let c = own(&p);
+    let mut got = listed(&c);
+    got.sort();
+    assert_eq!(got, ["ant Conflict Keep", "bee Conflict Keep", "bee DeletedHere Keep", "cat HeadwordExists Take", "dog Conflict Keep", "emu DeletedHere Keep", "fox Gone Keep", "hen Gone Keep", "wildebeest ChangedHere Keep", "yak New Take"]);
+    assert!(c.items().iter().filter(|i| i.group == Group::Conflict).all(|i| i.reason == Some(Reason::NoBase)));
+    let done = p.update(&c, false, &NoJob).unwrap();
+    assert_eq!(done, Updated { number: Some(2), added: 2, ..Default::default() });
+    assert_eq!((texts(p.db(), "dog"), texts(p.db(), "ant"), texts(p.db(), "cat")), (vec!["my dog".into()], vec!["one".into()], vec!["pet".into(), "a whip".into()]));
+    let i = &p.db().imports().unwrap()[1];
+    assert!(i.own && !i.partial && i.follows.is_none());
+    let e = compare(&p, &[dir.join("v1.txt")], Relation::Newer(Some(2)), &NoJob).err().unwrap();
+    assert!(e.to_string().contains("own dictionary"), "{e}");
+    let mut c = own(&p);
+    choose(&mut c, Group::Conflict, Choice::Take);
+    p.update(&c, false, &NoJob).unwrap();
+    assert_eq!((texts(p.db(), "ant"), texts(p.db(), "bee")), (vec!["one!".into()], vec!["large".into()]));
+}
+
+/// A patch gives the entries that `odix-cli merge` makes of the built file.
+#[test]
+fn a_patch_does_what_merge_does() {
+    for seed in (300..312).chain([471]) {
+        let (dir, mut rng) = (Dir::new(), StdRng::seed_from_u64(seed));
+        let compact = seed % 3 == 0;
+        let mut source = random_source(&mut rng, 60);
+        let words: BTreeSet<String> = source.iter().filter(|(_, t)| !t.starts_with('@')).map(|(k, _)| k.clone()).collect();
+        source.retain(|(_, t)| t.strip_prefix('@').is_none_or(|t| words.contains(t)));
+        if compact {
+            source.iter_mut().filter(|(_, t)| !t.starts_with('@')).for_each(|(_, t)| *t = format!("a `1`{t}`2`<img src=\"x.png\">"));
+            plain(&dir, "v1.txt", &as_refs(&source));
+            write(&dir, &[("v1.meta.json", r#"{"title": "x", "content": "html-compact", "casefold": "full", "compact_styles": {"1": ["<b>", "</b>"], "2": ["<a href='y.html'>", "</a>"]}}"#)]);
+        } else {
+            shared(&dir, "v1.txt", &as_refs(&source));
+        }
+        let mut p = new_project(&dir, "v1.txt");
+        let file = build(&p, &dir, "b1");
+        let o = Odix::open(&file).unwrap();
+        // One change for some of the entries, later ones of a headword first, as DictTango writes them.
+        let mut lines: Vec<(String, std::cmp::Reverse<usize>, String)> = Vec::new();
+        let mut place: BTreeMap<String, usize> = BTreeMap::new();
+        for id in 0..o.entry_count() {
+            let w = o.headword(id).unwrap();
+            let n = place.entry(w.clone()).and_modify(|n| *n += 1).or_insert(0);
+            let new = format!("<img src='n{id}.png'>new {id} ");
+            let op = match rng.gen_range(0..12) {
+                0 | 1 => serde_json::json!({ "op": "replace", "html": new }),
+                2 => serde_json::json!({ "op": "delete" }),
+                3 => serde_json::json!({ "op": "hide" }),
+                4 => serde_json::json!({ "op": "note-before", "html": new }),
+                5 => serde_json::json!({ "op": "note-after", "html": new }),
+                _ => continue,
+            };
+            let mut op = op;
+            (op["headword"], op["index"], op["base_hash"]) = (w.clone().into(), (*n).into(), entry_hash(&o, id).unwrap().into());
+            lines.push((w, std::cmp::Reverse(*n), op.to_string()));
+        }
+        lines.sort();
+        let mut patch: String = lines.into_iter().map(|l| l.2 + "\n").collect();
+        for n in 0..5 {
+            patch += &format!("{{\"op\": \"add\", \"headword\": \"w{}\", \"html\": \"added {n}\"}}\n// a comment\n\n", rng.gen_range(0..40));
+        }
+        write(&dir, &[("e.jsonl", &patch)]);
+        drop(o);
+
+        let r = merge(&file, &[dir.join("e.jsonl")], &MergeOptions { out: Some(dir.join("merged.odix")), strict: true, ..Default::default() }, &mut |w| panic!("{w}")).unwrap();
+        let c = comparison(&p, &dir, "e.jsonl", Relation::Own);
+        assert_eq!((c.count(Group::Conflict), c.not_found.len()), (0, 0), "seed {seed}: {:?}", listed(&c));
+        let done = p.update(&c, false, &NoJob).unwrap();
+        assert_eq!((done.added, done.changed, done.deleted), (r.added, r.replaced + r.noted, r.deleted), "seed {seed}");
+        assert!(stored(&build(&p, &dir, "b2")) == stored(&dir.join("merged.odix")), "seed {seed}");
+        // Again: nothing of it is new.
+        let c = comparison(&p, &dir, "e.jsonl", Relation::Own);
+        assert_eq!(c.imported_before, Some(2));
+        assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated::default(), "seed {seed}: {:?}", listed(&c));
+        p.db_mut().undo().unwrap();
+        assert!(stored(&build(&p, &dir, "b3")) == stored(&file), "seed {seed}");
+    }
+}
+
+/// What a patch says is only taken when it is known to fit.
+#[test]
+fn a_patch_in_doubt() {
+    let dir = Dir::new();
+    shared(&dir, "v1.txt", V1);
+    let mut p = new_project(&dir, "v1.txt");
+    let o = Odix::open(build(&p, &dir, "b1")).unwrap();
+    let hash = |w: &str, n: usize| entry_hash(&o, o.lookup(w).unwrap()[n].entry_id).unwrap();
+    let (ant, small, large, cat, dog, emu) = (hash("ant", 0), hash("bee", 0), hash("bee", 1), hash("cat", 0), hash("dog", 0), hash("emu", 0));
+    let (b0, b1, c, e) = (uid(&p, "bee", 0), uid(&p, "bee", 1), uid(&p, "cat", 0), uid(&p, "emu", 0));
+    p.db_mut().apply("mine", &[Edit::Reorder { headword: "bee".into(), order: vec![b1, b0] }, set(c, "my cat"), Edit::DeleteEntry { uid: e }]).unwrap();
+    let patch = [
+        format!(r#"{{"op": "replace", "headword": "bee", "index": 0, "html": "tiny", "base_hash": "{small}"}}"#),
+        format!(r#"{{"op": "delete", "headword": "bee", "index": 1, "base_hash": "{}"}}"#, large.to_uppercase()),
+        format!(r#"{{"op": "replace", "headword": "cat", "index": 0, "html": "their cat", "base_hash": "{cat}"}}"#),
+        format!(r#"{{"op": "delete", "headword": "DOG", "base_hash": "{dog}"}}"#),
+        format!(r#"{{"op": "replace", "headword": "emu", "index": 0, "html": "big bird", "base_hash": "{emu}"}}"#),
+        // As DictTango writes the edits of an MDX file: with its markup, but without a hash.
+        format!(r#"{{"op": "replace", "headword": "gnu", "index": 0, "html": {}}}"#, serde_json::json!(format!("{HEAD}big horns</div>\r\n"))),
+        format!(r#"{{"op": "replace", "headword": "fox", "index": 0, "html": {}}}"#, serde_json::json!(format!("{HEAD}red</div>"))),
+        r#"{"op": "note-after", "headword": "fox", "html": "<i>sly</i>"}"#.into(),
+        r#"{"op": "delete", "headword": "zebra"}"#.into(),
+        r#"{"op": "redirect", "key": "insect", "target": "ant"}"#.into(),
+        r#"{"op": "redirect", "key": "cats", "target": "cat"}"#.into(),
+        r#"{"op": "redirect", "key": "x", "target": "nowhere"}"#.into(),
+        r#"{"op": "unlink", "key": "reynard"}"#.into(),
+        r#"{"op": "unlink", "key": "nobody"}"#.into(),
+        format!(r#"{{"op": "note-before", "headword": "ant", "html": "<b>!</b>", "base_hash": "{ant}"}}"#),
+        r#"{"op": "add", "headword": "ant", "html": "uno"}"#.into(),
+    ].join("\n");
+    write(&dir, &[("e.jsonl", &patch)]);
+    let mut c = comparison(&p, &dir, "e.jsonl", Relation::Own);
+    let got: Vec<String> = c.items().iter().map(|i| format!("{} {:?} {:?} {:?}", c.headword(i), i.group, i.choice(), i.reason)).collect();
+    assert_eq!(got, [
+        "bee ChangedInSource Take None", "bee Gone Delete None", "cat Conflict Keep Some(BothChanged)", "dog Gone Delete None", "gnu Conflict Keep Some(NoBase)", "fox ChangedInSource Take None",
+        "ant ChangedInSource Take None", "ant HeadwordExists Take None", "emu DeletedHere Keep None",
+    ]);
+    assert_eq!(c.text(&c.items()[4]).unwrap().unwrap(), "big horns", "without the shared markup");
+    assert_eq!(c.not_found, ["delete \"zebra\"", "redirect \"x\" → \"nowhere\"", "unlink \"nobody\""]);
+    let r: Vec<_> = c.redirects.iter().map(|r| (r.key.as_str(), r.target.as_str(), r.group, r.choice, r.deletes)).collect();
+    assert_eq!(r, [("insect", "ant", Group::New, Choice::Take, false), ("reynard", "fox", Group::Conflict, Choice::Keep, true)]);
+    assert_eq!((c.same_redirects, c.other_redirects), (1, 0), "a patch says nothing about the others");
+    for (n, got) in got.iter().enumerate() {
+        let allowed = [Choice::Keep, Choice::Take, Choice::Beside, Choice::Delete].map(|x| c.items()[n].allows(x));
+        let want = match n { 1 | 3 => [true, false, false, true], 7 => [true, true, false, false], _ => [true, true, true, false] };
+        assert_eq!(allowed, want, "{got}");
+    }
+
+    c.redirects[1].choice = Choice::Delete;
+    let done = p.update(&c, true, &NoJob).unwrap();
+    assert_eq!(done, Updated { number: Some(2), added: 1, changed: 3, deleted: 2, redirects_added: 1, redirects_deleted: 1, ..Default::default() });
+    assert_eq!((texts(p.db(), "bee"), texts(p.db(), "cat"), texts(p.db(), "ant"), texts(p.db(), "fox")), (vec!["tiny".into()], vec!["my cat".into()], vec!["<b>!</b>one".into(), "uno".into()], vec!["red<i>sly</i>".into()]));
+
+    // Once more: only what is still in doubt.
+    let c = comparison(&p, &dir, "e.jsonl", Relation::Own);
+    assert_eq!(listed(&c), ["cat Conflict Keep", "gnu Conflict Keep", "emu DeletedHere Keep"]);
+    assert!(c.redirects.iter().all(|r| r.choice == Choice::Keep));
+    assert_eq!(p.update(&c, false, &NoJob).unwrap().number, None);
+
+    write(&dir, &[("app.json", "{\n  \"format\": \"dicttango-entry-edits\",\n  \"edits\": []\n}\n"), ("bad.jsonl", "{\"op\": \"add\", \"headword\": \"a\", \"html\": \"b\"}\n{\"op\": \"jump\"}\n"), ("md.txt", "a\nb\n</>\nc\nd\n</>\n"), ("md.meta.json", r#"{"title": "x", "content": "markdown", "casefold": "full"}"#)]);
+    let e = compare(&p, &[dir.join("app.json")], Relation::Own, &NoJob).err().unwrap();
+    assert!(e.to_string().contains("ODIX patch"), "{e}");
+    assert!(compare(&p, &[dir.join("bad.jsonl")], Relation::Own, &NoJob).err().unwrap().to_string().contains("line 2"));
+    assert!(compare(&p, &[dir.join("e.jsonl"), dir.join("md.txt")], Relation::Own, &NoJob).is_err());
+    let q = import(&[dir.join("md.txt")], &dir.join("q"), &ImportOptions::default(), &NoJob).unwrap().0;
+    assert!(compare(&q, &[dir.join("e.jsonl")], Relation::Own, &NoJob).err().unwrap().to_string().contains("Markdown"));
+    assert!(import(&[dir.join("e.jsonl")], &dir.join("r"), &ImportOptions::default(), &NoJob).err().unwrap().to_string().contains("source text"));
+}
+
+fn zip(path: &Path, files: &[(&str, &str)]) {
+    let mut z = ZipPacker::create(path).unwrap();
+    files.iter().for_each(|(n, t)| { z.add(n, t.as_bytes()).unwrap(); });
+    z.finish(None).unwrap();
+}
+
+fn unzip(path: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for_each_member(path, |n, d| { out.insert(n.to_owned(), String::from_utf8(d.to_vec()).unwrap()); Ok(()) }).unwrap();
+    out
+}
+
+fn with_media(p: &Project, dir: &Path, source: &str, r: Relation) -> Comparison {
+    let mut c = comparison(p, dir, source, r);
+    c.compare_media(p, &NoJob).unwrap();
+    c
+}
+
+fn media_of(p: &Project, dir: &Path, name: &str) -> BTreeMap<String, String> {
+    unzip(&build(p, dir, name).with_extension("res.zip"))
+}
+
+#[test]
+fn media_of_a_newer_version() {
+    let dir = Dir::new();
+    let (v1, v2) = (dir.join("1"), dir.join("2"));
+    for (d, css) in [(&v1, "old"), (&v2, "new")] {
+        std::fs::create_dir(d).unwrap();
+        shared(d, "x.txt", V1);
+        write(d, &[("s.css", css), ("own.css", css)]);
+    }
+    zip(&v1.join("x.res.zip"), &[("a.png", "a"), ("b.png", "b"), ("gone.png", "g"), ("s.css", "not this one")]);
+    zip(&v2.join("x.res.zip"), &[("a.png", "a"), ("b.png", "B"), ("c.png", "c"), ("../bad", "x"), ("s.css", "nor this")]);
+    let mut p = new_project(&v1, "x.txt");
+    // The author's own file, before the package.
+    write(&v1, &[("p/resources/own.css", "mine")]);
+    let paths = |p: &Project| p.manifest().resources.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
+    assert_eq!(paths(&p), ["resources", "packages/x.res.zip"]);
+    assert_eq!(p.db().imports().unwrap()[0].package.as_deref(), Some("packages/x.res.zip"));
+
+    assert!(!with_media(&p, &v1, "x.txt", NEWER).media.unwrap().replaced.iter().any(|_| true));
+    let c = with_media(&p, &v2, "x.txt", NEWER);
+    let m = c.media.as_ref().unwrap();
+    assert_eq!((&m.added[..], &m.replaced[..], &m.kept[..]), (&["c.png".to_owned()][..], &["b.png".to_owned(), "s.css".into()][..], &["own.css".to_owned()][..]));
+    // The entries are the same: only media are imported.
+    let done = p.update(&c, false, &NoJob).unwrap();
+    assert_eq!(done, Updated { number: Some(2), media: 4, ..Default::default() });
+    assert_eq!(paths(&p), ["resources", "packages/x.zip", "packages/x.res.zip"]);
+    let want: BTreeMap<String, String> = [("a.png", "a"), ("b.png", "B"), ("c.png", "c"), ("gone.png", "g"), ("own.css", "mine"), ("s.css", "new")].map(|(a, b)| (a.into(), b.into())).into();
+    assert_eq!(media_of(&p, &dir, "b1"), want);
+    assert_eq!(unzip(&v1.join("p/packages/x.zip")).len(), 4, "only what is different");
+    assert!(std::fs::read_dir(v1.join("p/.work")).unwrap().all(|f| !f.unwrap().file_name().to_string_lossy().contains("media")));
+
+    // Again, and after undoing, which doesn't take media back: nothing more is packed.
+    let c = with_media(&p, &v2, "x.txt", NEWER);
+    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated::default());
+    p.db_mut().undo().unwrap();
+    let c = with_media(&p, &v2, "x.txt", NEWER);
+    // Only the author's own file is in doubt: what it hides isn't known to be the new one any more.
+    assert!(c.media.as_ref().unwrap().added.is_empty() && c.media.as_ref().unwrap().replaced.is_empty());
+    drop(c);
+    p.db_mut().redo().unwrap();
+
+    // The next version goes before both; without media wanted, there are none.
+    write(&v2, &[("s.css", "newest")]);
+    let c = comparison(&p, &v2, "x.txt", NEWER);
+    assert!(c.has_media && c.media.is_none());
+    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated::default());
+    drop(c);
+    let c = with_media(&p, &v2, "x.txt", NEWER);
+    assert_eq!(p.update(&c, false, &NoJob).unwrap().media, 1);
+    assert_eq!(paths(&p), ["resources", "packages/x 2.zip", "packages/x.zip", "packages/x.res.zip"]);
+    assert_eq!(media_of(&p, &dir, "b2")["s.css"], "newest");
+
+    // Settings that were changed outside aren't overwritten.
+    write(&v2, &[("s.css", "the very newest")]);
+    let c = with_media(&p, &v2, "x.txt", NEWER);
+    let path = p.manifest_path().to_owned();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("\"title\": \"x\"", "\"title\": \"y\"")).unwrap();
+    assert_eq!(p.update(&c, false, &NoJob).unwrap_err().code(), "changed-on-disk");
+    assert_eq!((p.db().imports().unwrap().len(), std::fs::read_dir(v1.join("p/packages")).unwrap().count()), (3, 3));
+}
+
+#[test]
+fn media_of_another_dictionary() {
+    let dir = Dir::new();
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    shared(&a, "x.txt", V1);
+    write(&a, &[("s.css", "mine")]);
+    shared(&b, "o.txt", &[("yak", "<img src='y.png'>hairy"), ("zebu", "ox")]);
+    write(&b, &[("s.css", "theirs"), ("y.png", "picture")]);
+    let mut p = new_project(&a, "x.txt");
+    let c = with_media(&p, &b, "o.txt", OTHER);
+    let m = c.media.as_ref().unwrap();
+    assert_eq!((&m.added[..], &m.replaced[..], &m.kept[..]), (&["y.png".to_owned()][..], &[][..], &["s.css".to_owned()][..]));
+    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated { number: Some(2), added: 2, media: 1, ..Default::default() });
+    assert_eq!(p.manifest().resources.last().unwrap().path, "packages/o.zip");
+    assert_eq!(media_of(&p, &dir, "b1"), [("s.css", "mine"), ("y.png", "picture")].map(|(a, b)| (a.to_owned(), b.to_owned())).into());
+
+    // Its next version, as an .odix file with a resource ZIP, before its own package only.
+    shared(&b, "o2.txt", &[("yak", "<img src='y.png'>very hairy"), ("zebu", "ox")]);
+    to_odix(&b, "o2");
+    zip(&b.join("o2.res.zip"), &[("s.css", "theirs"), ("y.png", "better picture")]);
+    let c = with_media(&p, &b, "o2.odix", Relation::Newer(Some(2)));
+    let m = c.media.as_ref().unwrap();
+    assert_eq!((&m.added[..], &m.replaced[..], &m.kept[..]), (&[][..], &["y.png".to_owned()][..], &["s.css".to_owned()][..]));
+    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated { number: Some(3), changed: 1, media: 2, ..Default::default() });
+    assert_eq!(p.manifest().resources.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["resources", "packages/x.res.zip", "packages/o2.zip", "packages/o.zip"]);
+    assert_eq!(media_of(&p, &dir, "b2")["s.css"], "mine", "it never wins over the project's own");
+    let c = with_media(&p, &b, "o2.odix", Relation::Newer(Some(3)));
+    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated::default());
+
+    // After a crash that left the entries without their media, the same import brings them.
+    let mut m = p.manifest().clone();
+    m.resources.truncate(2);
+    p.save_manifest(m, &NoJob).unwrap();
+    let c = with_media(&p, &b, "o2.odix", Relation::Newer(Some(3)));
+    assert_eq!(p.update(&c, false, &NoJob).unwrap().media, 2);
+}
+
+#[test]
+fn media_and_patches_cancelled_at_every_check() {
+    let dir = Dir::new();
+    shared(&dir, "v1.txt", V1);
+    let mut p = new_project(&dir, "v1.txt");
+    shared(&dir, "v2.txt", &[("ant", "one, better"), ("cat", "pet"), ("yak", "hairy")]);
+    write(&dir, &[("a.png", "a"), ("b.png", "b"), ("e.jsonl", "{\"op\": \"add\", \"headword\": \"rat\", \"html\": \"x\"}\n{\"op\": \"add\", \"headword\": \"rat\", \"html\": \"y\"}\n")]);
+    for (source, r, media) in [("v2.txt", NEWER, 2), ("e.jsonl", Relation::Own, 0)] {
+        let before = (files(&dir.join("p")).keys().filter(|f| !f.starts_with("data/") && !f.starts_with("backups")).cloned().collect::<Vec<_>>(), content(&p, false));
+        let mut n = 0;
+        let done = loop {
+            let job = CancelAt::new(n);
+            let r = compare(&p, &[dir.join(source)], r, &job).and_then(|mut c| {
+                c.compare_media(&p, &job)?;
+                p.update(&c, false, &job)
+            });
+            match r {
+                Ok(done) => break done,
+                Err(Error::Cancelled(_)) => {}
+                Err(e) => panic!("check {n}: {e}"),
+            }
+            let now = (files(&dir.join("p")).keys().filter(|f| !f.starts_with("data/") && !f.starts_with("backups")).cloned().collect::<Vec<_>>(), content(&p, false));
+            assert_eq!(now, before, "{source}, check {n}");
+            n += 1;
+        };
+        assert!(n > 10 && done.media == media && done.added > 0, "{n} {done:?}");
+    }
 }

@@ -10,7 +10,7 @@ use odix_project::import::{import, ImportOptions};
 use odix_project::library::LibraryFile;
 use odix_project::manifest::ResourceKind;
 use odix_project::path::resolve;
-use odix_project::update::{compare, Choice, Comparison, Group, Item, Reason, Relation, Updated};
+use odix_project::update::{compare, is_own, Choice, Comparison, Group, Item, Reason, Relation, Updated};
 use odix_project::{media, Mode, Project, Target};
 use odix_tools::job::NoJob;
 
@@ -26,7 +26,10 @@ pub struct Args {
 enum Command {
     /// Make a project from an MDX file or MDict source text, with the media beside it.
     Import(ImportArgs),
-    /// Import a newer version of a project's source, or another dictionary, into the project.
+    /// Import a newer version of a project's source, another dictionary, or a patch into the project.
+    ///
+    /// A patch (.jsonl, as DictTango exports edits) and an .odix file built from this project are
+    /// changes to the project's own dictionary. For everything else say --newer or --other.
     ///
     /// Entries you changed or deleted stay as they are unless you say otherwise. The import is one
     /// step that ODIX Studio can undo, and a snapshot is made first.
@@ -62,11 +65,11 @@ struct ImportArgs {
 }
 
 #[derive(clap::Args)]
-#[command(group = clap::ArgGroup::new("relation").required(true))]
+#[command(group = clap::ArgGroup::new("relation"))]
 struct UpdateArgs {
     /// The project's .odixproj file.
     project: PathBuf,
-    /// One .mdx file, or source text files, read in order.
+    /// One .mdx or .odix file, or source text files or .jsonl patches, read in order.
     #[arg(required = true, num_args = 1..)]
     sources: Vec<PathBuf>,
     /// The source is a newer version of what the project was made from, or of the import with this
@@ -89,6 +92,9 @@ struct UpdateArgs {
     /// What to do with entries the source doesn't have any more.
     #[arg(long, value_enum, default_value_t = Gone::Keep)]
     gone: Gone,
+    /// Don't import the pictures, sounds and other files that belong to the source.
+    #[arg(long)]
+    no_media: bool,
     /// Mark every entry that gets a text from the source as "needs review".
     #[arg(long)]
     review: bool,
@@ -153,12 +159,22 @@ fn run_import(a: ImportArgs) -> Result<()> {
 
 fn run_update(a: UpdateArgs) -> Result<()> {
     let mut p = Project::open(&a.project, if a.dry_run { Mode::Read } else { Mode::Write })?;
-    let relation = a.newer.map_or(Relation::Other { cut_markup: false }, Relation::Newer);
+    let relation = match (a.newer, a.other) {
+        (Some(n), _) => Relation::Newer(n),
+        (_, true) => Relation::Other { cut_markup: false },
+        _ if is_own(&p, &a.sources)? => Relation::Own,
+        _ => bail!("say what the source is: --newer for a newer version of what is in the project, or --other for another dictionary"),
+    };
     let mut c = compare(&p, &a.sources, relation, &NoJob)?;
+    if !a.no_media {
+        c.compare_media(&p, &NoJob)?;
+    }
     for n in 0..c.items().len() {
         let i = &c.items()[n];
         let choice = match (i.group, a.conflicts) {
-            (Group::Conflict, Conflicts::Take) => Choice::Take,
+            // What a patch deletes has no text to take or to put beside.
+            (Group::Conflict, Conflicts::Take) => if i.allows(Choice::Take) { Choice::Take } else { Choice::Delete },
+            (Group::Conflict, Conflicts::Beside) if i.allows(Choice::Delete) => Choice::Keep,
             // A new record has nothing to be put beside.
             (Group::Conflict, Conflicts::Beside) => if i.allows(Choice::Beside) { Choice::Beside } else { Choice::Take },
             (Group::Gone, _) if a.gone == Gone::Delete => Choice::Delete,
@@ -168,6 +184,8 @@ fn run_update(a: UpdateArgs) -> Result<()> {
     }
     for r in c.redirects.iter_mut().filter(|r| r.group == Group::Conflict) {
         r.choice = match a.conflicts {
+            Conflicts::Take if r.deletes => Choice::Delete,
+            Conflicts::Beside if r.deletes => Choice::Keep,
             Conflicts::Keep => Choice::Keep,
             Conflicts::Take => Choice::Take,
             Conflicts::Beside => Choice::Beside,
@@ -177,15 +195,17 @@ fn run_update(a: UpdateArgs) -> Result<()> {
     if a.json {
         println!("{}", serde_json::to_string_pretty(&update_json(&c, done.as_ref()))?);
     } else {
-        print_update(&a, &c, done.as_ref());
+        print_update(&a, relation, &c, done.as_ref());
     }
     Ok(())
 }
 
 /// Why this is a conflict, in words.
-fn reason(r: Option<Reason>) -> &'static str {
+fn reason(r: Option<Reason>, own: bool) -> &'static str {
     match r {
+        Some(Reason::BothChanged) if own => "changed here since the edit was made",
         Some(Reason::BothChanged) => "changed here and in the source",
+        Some(Reason::NoBase) => "different here, and the file doesn't say who changed it",
         Some(Reason::BaseUnknown) => "different, and the text imported before can't be compared any more",
         Some(Reason::Unsure) => "the headword has another number of entries in the source, so this may be the wrong one",
         Some(Reason::Markup) => "lacks the header or footer the project puts around entries",
@@ -205,17 +225,23 @@ fn target(t: Option<&Target>) -> String {
 fn update_json(c: &Comparison, done: Option<&Updated>) -> serde_json::Value {
     let counts: serde_json::Map<String, serde_json::Value> = Group::ALL.iter().map(|g| (serde_json::json!(g).as_str().unwrap_or_default().to_owned(), c.count(*g).into())).collect();
     let conflicts: Vec<_> = c.items().iter().filter(|i| i.group == Group::Conflict).map(|i| serde_json::json!({ "headword": c.headword(i), "uid": c.entry(i), "reason": i.reason })).collect();
-    let redirect_conflicts: Vec<_> = c.redirects.iter().filter(|r| r.group == Group::Conflict).map(|r| serde_json::json!({ "key": r.key, "target": r.target, "here": target(c.redirect(r)) })).collect();
+    let redirect_conflicts: Vec<_> = c.redirects.iter().filter(|r| r.group == Group::Conflict).map(|r| serde_json::json!({ "key": r.key, "target": r.target, "here": target(c.redirect(r)), "deletes": r.deletes })).collect();
     let redirects = |g| c.redirects.iter().filter(|r| r.group == g).count();
+    let media = c.media.as_ref().map(|m| serde_json::json!({ "new": m.added.len(), "replaced": m.replaced, "kept": m.kept }));
     serde_json::json!({
         "follows": c.follows, "imported_before": c.imported_before, "entries": counts, "conflicts": conflicts,
-        "redirects": { "new": redirects(Group::New), "conflict": redirect_conflicts.len(), "deleted-here": redirects(Group::DeletedHere), "same": c.same_redirects, "only-here": c.other_redirects },
-        "redirect_conflicts": redirect_conflicts, "unloaded": c.unloaded, "warnings": c.warnings, "done": done,
+        "redirects": { "new": redirects(Group::New), "conflict": redirect_conflicts.len(), "deleted-here": redirects(Group::DeletedHere), "gone": redirects(Group::Gone), "same": c.same_redirects, "only-here": c.other_redirects },
+        "redirect_conflicts": redirect_conflicts, "unloaded": c.unloaded, "not_found": c.not_found, "media": media, "warnings": c.warnings, "done": done,
     })
 }
 
-fn print_update(a: &UpdateArgs, c: &Comparison, done: Option<&Updated>) {
-    let what = c.follows.map_or("another dictionary".into(), |f| format!("a newer version of import {f}"));
+fn print_update(a: &UpdateArgs, relation: Relation, c: &Comparison, done: Option<&Updated>) {
+    let own = relation == Relation::Own;
+    let what = match c.follows {
+        Some(f) => format!("a newer version of import {f}"),
+        None if own => "changes to its own dictionary".into(),
+        None => "another dictionary".into(),
+    };
     println!("Compared {} with {} as {what}", a.sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "), a.project.display());
     let all = |g, choice| c.items().iter().filter(|i: &&Item| i.group == g).all(|i| i.choice() == choice);
     let line = |n: usize, what: &str, then: &str| {
@@ -230,7 +256,8 @@ fn print_update(a: &UpdateArgs, c: &Comparison, done: Option<&Updated>) {
     line(c.count(Group::HeadwordExists), "new, for headwords that are already here", or(Group::HeadwordExists, Choice::Take, ": added beside them", ": left out"));
     line(c.count(Group::ChangedHere), "changed only here", ": kept");
     line(c.count(Group::DeletedHere), "deleted here", ": stay deleted");
-    line(c.count(Group::Gone), "not in the source any more", or(Group::Gone, Choice::Delete, ": deleted", ": kept"));
+    // A patch deletes by itself; an .odix file built from the project may be older than the entry.
+    line(c.count(Group::Gone), if own { "not in the source" } else { "not in the source any more" }, or(Group::Gone, Choice::Delete, ": deleted", ": kept"));
     let settled = match a.conflicts {
         Conflicts::Keep => ": yours kept, or left out where you have none",
         Conflicts::Take => ": the source's taken",
@@ -241,10 +268,12 @@ fn print_update(a: &UpdateArgs, c: &Comparison, done: Option<&Updated>) {
     line(redirects(Group::New).filter(|r| r.choice == Choice::Take).count(), "new redirects", ": added");
     line(redirects(Group::New).filter(|r| r.choice == Choice::Keep).count(), "new redirects to headwords that aren't here", ": left out");
     line(redirects(Group::DeletedHere).count(), "redirects deleted here", ": stay deleted");
-    line(redirects(Group::Conflict).count(), "redirects that lead elsewhere here", settled);
+    line(redirects(Group::Gone).count(), "redirects of deleted headwords", ": deleted");
+    line(redirects(Group::Conflict).filter(|r| !r.deletes).count(), "redirects that lead elsewhere here", settled);
+    line(redirects(Group::Conflict).filter(|r| r.deletes).count(), "redirects that the patch deletes", if a.conflicts == Conflicts::Take { ": deleted" } else { ": kept" });
     line(c.other_redirects, "redirects only here", ": kept");
-    let conflicts = c.items().iter().filter(|i| i.group == Group::Conflict).map(|i| format!("{}: {}", c.headword(i), reason(i.reason)));
-    let conflicts: Vec<String> = conflicts.chain(redirects(Group::Conflict).map(|r| format!("{} → {}: leads to {} here", r.key, r.target, c.redirect(r).map_or("another place".into(), |t| target(Some(t)))))).collect();
+    let conflicts = c.items().iter().filter(|i| i.group == Group::Conflict).map(|i| format!("{}: {}", c.headword(i), reason(i.reason, own)));
+    let conflicts: Vec<String> = conflicts.chain(redirects(Group::Conflict).map(|r| if r.deletes { format!("{} → {}: the patch deletes it", r.key, r.target) } else { format!("{} → {}: leads to {} here", r.key, r.target, c.redirect(r).map_or("another place".into(), |t| target(Some(t)))) })).collect();
     if !conflicts.is_empty() {
         println!("  conflicts:");
         conflicts.iter().take(20).for_each(|l| println!("    {l}"));
@@ -253,14 +282,23 @@ fn print_update(a: &UpdateArgs, c: &Comparison, done: Option<&Updated>) {
         }
     }
     if !c.unloaded.is_empty() {
-        println!("  its entries need these styles and scripts, which the project's page head doesn't load:");
+        println!("  the source's entries need these styles and scripts, which the project's page head doesn't load:");
         c.unloaded.iter().take(20).for_each(|t| println!("    {}", t.chars().take(80).collect::<String>()));
     }
     if let Some(n) = c.imported_before {
         println!("  note: the same files were imported before, as import {n}");
     }
-    if c.has_media {
-        println!("  note: the media beside the source weren't imported; add them to the project's resources folder if you need them");
+    list("changes of the patch fit to nothing here", &c.not_found);
+    if let Some(m) = &c.media {
+        line(m.added.len(), "new media files", ": added");
+        line(m.replaced.len(), "media files with other content", ": the source's used");
+        line(m.kept.len(), "media files with other content", ": yours stay in use");
+        m.kept.iter().take(20).for_each(|n| println!("    {n}"));
+        if m.kept.len() > 20 {
+            println!("    … and {} more (--json lists all)", m.kept.len() - 20);
+        }
+    } else if c.has_media {
+        println!("  note: the media that belong to the source are left out (--no-media)");
     }
     for w in &c.warnings {
         eprintln!("warning: {w}");
@@ -269,7 +307,7 @@ fn print_update(a: &UpdateArgs, c: &Comparison, done: Option<&Updated>) {
         None => println!("Nothing was changed (--dry-run)."),
         Some(Updated { number: None, .. }) => println!("There was nothing to change."),
         Some(d @ Updated { number: Some(n), .. }) => {
-            println!("Import {n}: {} added, {} changed, {} brought back, {} deleted; {} redirects added, {} changed", d.added, d.changed, d.brought_back, d.deleted, d.redirects_added, d.redirects_changed);
+            println!("Import {n}: {} added, {} changed, {} brought back, {} deleted; {} redirects added, {} changed, {} deleted; {} media files", d.added, d.changed, d.brought_back, d.deleted, d.redirects_added, d.redirects_changed, d.redirects_deleted, d.media);
         }
     }
 }
@@ -286,8 +324,8 @@ fn run_build(a: BuildArgs) -> Result<()> {
 /// What is in a finished build, and its files.
 pub fn print_built(b: &Built) {
     println!("  {} entries, {} redirects", b.report.entries, b.report.redirects);
-    list("lead nowhere and were left out", &b.report.dangling_redirects);
-    list("only lead to each other and were left out", &b.report.redirect_loops);
+    list("redirects lead nowhere and were left out", &b.report.dangling_redirects);
+    list("redirects only lead to each other and were left out", &b.report.redirect_loops);
     if let Some(v) = &b.report.verify {
         println!("  checked {} entries and {} redirects", v.checked, v.redirects_checked);
     }
@@ -296,19 +334,19 @@ pub fn print_built(b: &Built) {
     }
 }
 
-/// The number of redirects with a problem, and the first of them.
-fn list(what: &str, redirects: &[String]) {
-    if !redirects.is_empty() {
-        println!("  {} redirects {what}:", redirects.len());
-        redirects.iter().take(10).for_each(|r| println!("    {r}"));
+/// How many things have a problem, and the first of them.
+fn list(what: &str, things: &[String]) {
+    if !things.is_empty() {
+        println!("  {} {what}:", things.len());
+        things.iter().take(10).for_each(|t| println!("    {t}"));
     }
 }
 
 fn run_check(project: PathBuf) -> Result<()> {
     let c = check(&project, &NoJob)?;
     println!("{}: {} entries, {} redirects", project.display(), c.entries, c.redirects);
-    list("lead nowhere", &c.nowhere);
-    list("only lead to each other", &c.circles);
+    list("redirects lead nowhere", &c.nowhere);
+    list("redirects only lead to each other", &c.circles);
     if !c.missing_media.is_empty() {
         println!("  {} linked media files are missing:", c.missing_media.len());
         for m in c.missing_media.iter().take(20) {
@@ -370,6 +408,7 @@ fn run_info(project: PathBuf, json: bool) -> Result<()> {
     println!("  dictionary {}", d.uuid);
     for i in &imports {
         let follows = i.follows.map_or(String::new(), |f| format!(", newer version of import {f}"));
+        let follows = if i.own { ", changes to this dictionary".into() } else { follows };
         let part = if i.partial { ", only a part taken" } else { "" };
         let undone = if i.undone { ", undone" } else { "" };
         println!("  import {:<4}{} by {}{follows}{part}{undone}", i.number, i.files.join(", "), i.tool);

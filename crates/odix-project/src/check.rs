@@ -73,7 +73,7 @@ pub fn check(manifest: &Path, job: &dyn Job) -> Result<Check> {
     let src = ProjectSource::new(db, m)?;
 
     let links = src.all_links();
-    let found = resolve_links(&src, &links, &rules, job)?;
+    let found = resolve_links(&|i| src.key(i), &links, &rules, job)?;
     let name = |&i: &usize| match &links[i] {
         Some(Link::Record(r)) => format!("{} → {}", src.key(i), src.key(*r)),
         Some(Link::Headword(h)) => format!("{} → {h}", src.key(i)),

@@ -1,6 +1,6 @@
 # Importing into an existing project
 
-**The plan for this phase.** Step 1 of the [steps](#steps) is built: newer versions and other dictionaries, from MDX and source text. Its rules are in [project-format.md](project-format.md#importing-into-a-project), which counts where the two differ. The other steps aren't built yet. When they are, this page goes.
+**The plan for this phase.** Steps 1 and 2 of the [steps](#steps) are built: everything but Studio's part. Their rules are in [project-format.md](project-format.md#importing-into-a-project), which counts where the two differ. When the last step is built, this page goes.
 
 This phase brings entries and redirects from a file into a project that already has some, for three purposes:
 
@@ -245,7 +245,7 @@ odix-cli project update <x.odixproj> <source…> (--newer[=import] | --other) [-
 ## Steps
 
 1. *Built.* **Newer versions and other dictionaries, from MDX and source text:** the comparison, database format 2, writing and undo, and `project update`.
-2. **`.odix` files, patches and media.**
+2. *Built.* **`.odix` files, patches and media.** Measured with 330,000 made-up entries and 30,000 media files: comparing an `.odix` file took 7 s and 200 MB of memory, importing it with 6,500 changed entries and 3,000 changed files 13 s, and a patch with 20,000 changes 3 s.
 3. **Studio:** the comparison tab.
 
 ## Not in this phase

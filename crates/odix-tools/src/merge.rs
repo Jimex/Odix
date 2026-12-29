@@ -84,6 +84,28 @@ pub enum Change {
     Unlink { key: String },
 }
 
+/// Whether a patch file holds JSON Lines, by its name.
+pub fn is_json_patch(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jsonl") || e.eq_ignore_ascii_case("json"))
+}
+
+/// The changes of a JSON Lines patch, in order.
+pub fn read_changes(path: &Path) -> Result<Vec<Change>> {
+    let text = crate::source_text::read_text(path)?;
+    // DictTango's other export of edits is one JSON object over many lines.
+    if text.trim_start().starts_with('{') && serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|v| v["format"] == "dicttango-entry-edits") {
+        bail!("{} is DictTango's JSON export, which can't be matched with entries; export the edits as an ODIX patch (.jsonl) instead", path.display());
+    }
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if !line.is_empty() && !line.starts_with("//") {
+            out.push(serde_json::from_str(line).with_context(|| format!("{} line {}", path.display(), n + 1))?);
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug)]
 enum Body {
     /// An entry of the file, by id.
@@ -358,19 +380,10 @@ impl<'a> Model<'a> {
     /// A patch file: JSON Lines (`.jsonl`, `.json`) or MDict source text (anything else).
     /// Returns warnings about the file.
     pub fn apply_file(&mut self, path: &Path) -> Result<Vec<String>> {
-        let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        if ext != "jsonl" && ext != "json" {
+        if !is_json_patch(path) {
             return self.apply_text(path);
         }
-        let text = crate::source_text::read_text(path)?;
-        for (n, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with("//") {
-                continue;
-            }
-            let c: Change = serde_json::from_str(line).with_context(|| format!("{} line {}", path.display(), n + 1))?;
-            self.apply(&c)?;
-        }
+        read_changes(path)?.iter().try_for_each(|c| self.apply(c))?;
         Ok(Vec::new())
     }
 

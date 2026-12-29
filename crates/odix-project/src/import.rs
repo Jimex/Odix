@@ -8,6 +8,8 @@ use odix_core::render::Templates;
 use odix_tools::convert::{page_head_keys, prepare, source_casefold, source_note, Link, MdxSource, Options, Report, Source};
 use odix_tools::export::{sidecar, SourceMeta};
 use odix_tools::job::{self, Job, Meter, Phase};
+use odix_tools::merge::is_json_patch;
+use odix_tools::odix_source::OdixSource;
 use odix_tools::resources::{self, ResReport};
 use odix_tools::source_text::TextSource;
 use odix_tools::{templates, user_data};
@@ -50,7 +52,10 @@ pub struct ImportReport {
 /// Media are taken from beside the first file as `convert` does. So is a `<name>.user` folder and,
 /// for source text, what `export` writes: `<name>.meta.json` and `<name>.templates`.
 pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn Job) -> Result<(Project, ImportReport)> {
-    let Opened { src, kind, files: origins, settings, given, mut found, warnings } = open_source(files, job)?;
+    if let Some(f) = files.iter().find(|f| matches!(kind_of(f), Kind::Odix | Kind::Patch)) {
+        return Err(Error::Invalid(format!("a new project can't be made from {}; `odix-cli export` writes an .odix file as source text, which can be imported", f.display())));
+    }
+    let Opened { src, kind, files: origins, settings, given, mut found, warnings, .. } = open_source(files, job)?;
     let first = &files[0];
     let stem = stem(first);
     let mut rep = ImportReport { warnings, ..Default::default() };
@@ -80,13 +85,16 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
             }
         }
         let body = BodyRules::new(m.dictionary.content);
+        let packed = resources::mdx_resources(first);
+        let package = (!packed.is_empty() || resources::has_loose_files(first)).then(|| format!("packages/{}", resources::res_zip_name(&m.file_name)));
 
         let data = folder.join("data");
         std::fs::create_dir_all(&data).at(&data)?;
         let db = Database::create_filled(&data.join("project.db"), m.project_id, m.dictionary.key_rules(), body.clone(), |bulk| {
             rep.redirects = prepared.links.iter().flatten().count();
             let cut = if was_given { Cut::default() } else { cut_of(&prepared.templates) };
-            let options = [("expand_compact".to_owned(), opts.expand_compact.into())].into_iter().collect();
+            let mut options: serde_json::Map<_, _> = [("expand_compact".to_owned(), opts.expand_compact.into())].into_iter().collect();
+            options.extend(package.iter().map(|p| ("package".to_owned(), p.clone().into())));
             let id = bulk.import(&ImportInfo { kind, options, source_note: &source_note(src, rep.redirects), files: &origins, follows: None, cut: &cut })?;
             let mut meter = Meter::new(job, Phase::Write, Some(src.len() as u64))?;
             let mut last: HashMap<&str, i64> = HashMap::new();
@@ -137,9 +145,7 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
         }
         let loose = folder.join("resources");
         std::fs::create_dir_all(&loose).at(&loose)?;
-        let packed = resources::mdx_resources(first);
-        if !packed.is_empty() || resources::has_loose_files(first) {
-            let path = format!("packages/{}", resources::res_zip_name(&m.file_name));
+        if let Some(path) = package {
             let packages = folder.join("packages");
             std::fs::create_dir_all(&packages).at(&packages)?;
             rep.media = Some(resources::write_zip(first, &packed, &folder.join(&path), &m.dictionary.uuid.to_string(), job)?);
@@ -154,7 +160,7 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
 /// A source and what comes with it.
 pub(crate) struct Opened {
     pub src: Box<dyn Source>,
-    /// `mdx` or `text`.
+    /// `mdx`, `text` or `odix`.
     pub kind: &'static str,
     pub files: Vec<ImportFile>,
     /// For source text: its settings, or the usual ones.
@@ -163,20 +169,56 @@ pub(crate) struct Opened {
     pub given: Option<Templates>,
     pub found: Vec<PathBuf>,
     pub warnings: Vec<String>,
+    /// Redirects of an `.odix` file that lead to only one of several entries, which here lead to
+    /// the headword.
+    pub single: usize,
 }
 
-/// Opens one MDX file, or source texts with what `export` writes beside the first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Mdx,
+    Text,
+    Odix,
+    /// JSON Lines with changes.
+    Patch,
+}
+
+pub(crate) fn kind_of(file: &Path) -> Kind {
+    let is = |ext| file.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    match () {
+        _ if is("mdx") => Kind::Mdx,
+        _ if is("odix") => Kind::Odix,
+        _ if is_json_patch(file) => Kind::Patch,
+        _ => Kind::Text,
+    }
+}
+
+/// The first of the files and what they are. Several can only be source texts, or patches.
+pub(crate) fn first_of(files: &[PathBuf]) -> Result<(&PathBuf, Kind)> {
+    let Some(first) = files.first() else { return Err(Error::Invalid("there is nothing to import".into())) };
+    let kind = kind_of(first);
+    if files.len() > 1 && (matches!(kind, Kind::Mdx | Kind::Odix) || files.iter().any(|f| kind_of(f) != kind)) {
+        return Err(Error::Invalid("several files can be imported together only when all are source texts, or all are patches".into()));
+    }
+    Ok((first, kind))
+}
+
+/// Opens one MDX or `.odix` file, or source texts with what `export` writes beside the first.
 pub(crate) fn open_source(files: &[PathBuf], job: &dyn Job) -> Result<Opened> {
-    let is_mdx = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mdx"));
-    let first = match files {
-        [] => return Err(Error::Invalid("there is nothing to import".into())),
-        [f] => f,
-        [f, ..] if !files.iter().any(is_mdx) => f,
-        _ => return Err(Error::Invalid("an MDX file is imported alone".into())),
-    };
+    let (first, kind) = first_of(files)?;
     let hashes = files.iter().map(|f| hash_file(f, job)).collect::<Result<Vec<_>>>()?;
-    if is_mdx(first) {
-        return Ok(Opened { src: Box::new(MdxSource::open(first)?), kind: "mdx", files: hashes, settings: None, given: None, found: Vec::new(), warnings: Vec::new() });
+    if kind == Kind::Odix {
+        let src = OdixSource::open(first)?;
+        let mut warnings = Vec::new();
+        if src.pages > 0 {
+            warnings.push(format!("{} pages were left out; a project can't hold them", src.pages));
+        }
+        let single = src.single;
+        let given = Some(src.odix.templates().map_err(anyhow::Error::from)?.clone());
+        return Ok(Opened { src: Box::new(src), kind: "odix", files: hashes, settings: None, given, found: Vec::new(), warnings, single });
+    }
+    if kind == Kind::Mdx {
+        return Ok(Opened { src: Box::new(MdxSource::open(first)?), kind: "mdx", files: hashes, settings: None, given: None, found: Vec::new(), warnings: Vec::new(), single: 0 });
     }
     let mut found = Vec::new();
     let mut take = |ext, exists: fn(&Path) -> bool| Some(sidecar(first, ext)).filter(|p| exists(p)).inspect(|p| found.push(p.clone()));
@@ -187,10 +229,10 @@ pub(crate) fn open_source(files: &[PathBuf], job: &dyn Job) -> Result<Opened> {
     let given = take("templates", Path::is_dir).map(|d| templates::read_dir(&d)).transpose()?;
     let src = TextSource::open(files, meta.to_header())?;
     let warnings = src.warnings.clone();
-    Ok(Opened { src: Box::new(src), kind: "text", files: hashes, settings: Some(meta), given, found, warnings })
+    Ok(Opened { src: Box::new(src), kind: "text", files: hashes, settings: Some(meta), given, found, warnings, single: 0 })
 }
 
-fn stem(p: &Path) -> String {
+pub(crate) fn stem(p: &Path) -> String {
     p.file_stem().unwrap_or_default().to_string_lossy().into_owned()
 }
 
@@ -217,7 +259,7 @@ fn plain_settings() -> SourceMeta {
     }
 }
 
-fn hash_file(path: &Path, job: &dyn Job) -> Result<ImportFile> {
+pub(crate) fn hash_file(path: &Path, job: &dyn Job) -> Result<ImportFile> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).at(path)?;
     let (mut h, mut size, mut buf) = (Sha256::new(), 0, vec![0; 1 << 20]);

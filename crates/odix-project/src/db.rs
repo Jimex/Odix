@@ -88,7 +88,11 @@ pub struct Import {
     pub undone: bool,
     /// It left out records of its source that aren't remembered.
     pub partial: bool,
-    /// `mdx` or `text`.
+    /// It brought changes to this project's own dictionary, not another state of a source.
+    pub own: bool,
+    /// The package its media are in, by its path in the manifest, as far as that was noted.
+    pub package: Option<String>,
+    /// `mdx`, `text`, `odix` or `patch`.
     pub kind: String,
     /// The names of the files the records were read from.
     pub files: Vec<String>,
@@ -319,8 +323,8 @@ impl Database {
     /// The imports the entries came from, oldest first.
     pub fn imports(&self) -> Result<Vec<Import>> {
         let new = if self.version()? < 2 { "NULL, 0" } else { "follows, set_id IN (SELECT id FROM change_set WHERE undone = 1)" };
-        let mut s = self.conn.prepare(&format!("SELECT id, kind, tool, at, ifnull(options ->> 'partial', 0), {new} FROM import ORDER BY id"))?;
-        let rows = s.query_map([], |r| Ok(Import { number: r.get(0)?, kind: r.get(1)?, tool: r.get(2)?, at: r.get(3)?, partial: r.get(4)?, follows: r.get(5)?, undone: r.get::<_, Option<bool>>(6)?.unwrap_or(false), files: Vec::new() }))?;
+        let mut s = self.conn.prepare(&format!("SELECT id, kind, tool, at, ifnull(options ->> 'partial', 0), {new}, ifnull(options ->> 'own', 0), options ->> 'package' FROM import ORDER BY id"))?;
+        let rows = s.query_map([], |r| Ok(Import { number: r.get(0)?, kind: r.get(1)?, tool: r.get(2)?, at: r.get(3)?, partial: r.get(4)?, follows: r.get(5)?, undone: r.get::<_, Option<bool>>(6)?.unwrap_or(false), own: r.get(7)?, package: r.get(8)?, files: Vec::new() }))?;
         let mut out = Vec::new();
         for row in rows {
             let mut i = row?;
@@ -367,7 +371,7 @@ impl Database {
         // Which imports count is decided here: with a condition on them SQLite may read all origins
         // for each entry.
         let mut s = tx.prepare(
-            "SELECT e.id, e.uid, e.headword, e.body_hash, e.deleted_at IS NOT NULL, o.import_id, o.record, o.headword, o.body_hash
+            "SELECT e.id, e.uid, e.headword, e.body_hash, e.deleted_at IS NOT NULL, o.import_id, o.record, o.headword, o.body_hash, e.seq
              FROM entry e LEFT JOIN entry_origin o ON o.entry_id = e.id ORDER BY e.id, o.import_id, o.record",
         )?;
         let mut rows = s.query([])?;
@@ -389,7 +393,7 @@ impl Database {
             }
             check(job)?;
             last = id;
-            out.push(Compared { uid: uid_at(r, 1)?, headword: r.get(2)?, hash: r.get(3)?, deleted: r.get(4)?, origin });
+            out.push(Compared { uid: uid_at(r, 1)?, headword: r.get(2)?, hash: r.get(3)?, seq: r.get(9)?, deleted: r.get(4)?, origin });
         }
         let mut redirects = Vec::new();
         let mut s = tx.prepare("SELECT uid, key, target, target_uid, deleted_at IS NOT NULL FROM redirect ORDER BY id")?;
@@ -648,6 +652,8 @@ pub(crate) struct Compared {
     pub uid: Uuid,
     pub headword: String,
     pub hash: [u8; 8],
+    /// Its place among the entries of its headword.
+    pub seq: i64,
     pub deleted: bool,
     pub origin: Option<Origin>,
 }
@@ -782,17 +788,27 @@ impl Importing<'_> {
         Ok(())
     }
 
-    /// Leads a redirect to the source's target.
-    pub fn take_redirect(&mut self, r: &ComparedRedirect, target: &str) -> Result<()> {
-        let c = &mut self.changes;
-        let old = RedirectRow::load(c.tx, r.uid)?.filter(|o| {
+    /// The redirect's row, if it still is what the comparison saw.
+    fn redirect_row(&self, r: &ComparedRedirect) -> Result<RedirectRow> {
+        let old = RedirectRow::load(self.changes.tx, r.uid)?.filter(|o| {
             let same_target = match &r.target {
                 Target::Headword(h) => o.target.as_ref() == Some(h),
                 Target::Entry(u) => o.target_uid == Some(u.simple()),
             };
             o.deleted_at.is_none() && o.key == r.key && same_target
         });
-        let mut row = old.ok_or_else(|| Error::Outdated(format!("the redirect {:?} was changed", r.key)))?;
+        old.ok_or_else(|| Error::Outdated(format!("the redirect {:?} was changed", r.key)))
+    }
+
+    pub fn delete_redirect(&mut self, r: &ComparedRedirect) -> Result<()> {
+        self.redirect_row(r)?;
+        self.changes.edit(&Edit::DeleteRedirect { uid: r.uid })
+    }
+
+    /// Leads a redirect to the source's target.
+    pub fn take_redirect(&mut self, r: &ComparedRedirect, target: &str) -> Result<()> {
+        let mut row = self.redirect_row(r)?;
+        let c = &mut self.changes;
         c.remember(Kind::Redirect, r.uid, Some(json(&row)))?;
         row.set_target(&Target::Headword(target.into()));
         row.updated_at = c.now;

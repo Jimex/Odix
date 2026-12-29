@@ -139,7 +139,7 @@ CREATE INDEX redirect_target_uid ON redirect (target_uid) WHERE target_uid IS NO
 -- Where entries came from.
 CREATE TABLE import (
   id          INTEGER PRIMARY KEY,
-  kind        TEXT NOT NULL,             -- mdx, text
+  kind        TEXT NOT NULL,             -- mdx, text, odix, patch
   options     TEXT NOT NULL,             -- JSON
   source_note TEXT NOT NULL,             -- JSON for META "source"
   body_rules  TEXT NOT NULL,             -- the rules of the hashes in entry_origin
@@ -271,7 +271,7 @@ A row that undoing removes takes its origins with it. They are kept in the item 
 - **`record` -1** means that from this import on the entry isn't compared with the source any more, because the source's text was added beside it.
 - **A record left out** of a newer version is a deleted entry without text that has an origin, and a redirect left out is a deleted redirect. So they aren't offered again.
 - **Hashes made by other body rules** (`import.body_rules`) say nothing about the present texts. The base is then unknown.
-- `header`, `footer` and `head_tags` in `options` say what was cut from the entries. They are empty when nothing was, and `header` and `footer` are NULL in imports of format 1. `"partial": true` in `options` says that only a part of the source was taken, without remembering the rest.
+- `header`, `footer` and `head_tags` in `options` say what was cut from the entries. They are empty when nothing was, and `header` and `footer` are NULL in imports of format 1. `"partial": true` in `options` says that only a part of the source was taken, without remembering the rest. `"own": true` marks changes to the project's own dictionary, which no later import can follow. `package` is the path of the package its media are in.
 
 ### Not in the database
 
@@ -373,7 +373,10 @@ A failed or cancelled import leaves no project behind.
 
 ## Importing into a project
 
-`project update` brings entries and redirects from an MDX file or source text into a project that already has some. The author says what the source is: **a newer version** of an earlier import, or **another dictionary**. `.odix` files, patches and media follow later; [import-into-project.md](import-into-project.md) is the plan for them.
+`project update` brings entries, redirects and media into a project that already has some. The source is one of three things:
+
+- **a newer version** of an earlier import, or **another dictionary**: an MDX file, source text or an `.odix` file. The author says which.
+- **changes to the project's own dictionary**: a [patch](#patches), or an `.odix` file with the project's own UUID, such as a build into which DictTango merged edits. These are recognised.
 
 First the source is compared, which changes nothing. Then the differences are taken as chosen, all in one step.
 
@@ -407,6 +410,25 @@ An entry without an origin in this source is only looked at in step 1, by its pr
 
 Redirects have no origins. The source's are compared as pairs of key and target: one the project has is the same, one the author deleted stays deleted, and one whose key leads elsewhere here is a conflict. Others are added; after a part of a dictionary was taken, only those that lead to an entry the project has.
 
+### `.odix` files
+
+An `.odix` file holds its entries without the shared markup, and says what that is; so it compares like the source it was converted from.
+
+- It knows only where a redirect ends. A redirect of the project that goes there by way of others is the same.
+- A redirect to one of several entries with the same headword leads to the headword here, with a warning. Pages are left out, with a warning.
+- **The project's own file** has no base: it doesn't say from which build it comes, or who changed what. So every text that differs is a conflict, and an entry it doesn't have is kept. One that the author only renamed is recognised by its text. Its media aren't looked at, since they came from the project.
+
+### Patches
+
+A patch is JSON Lines, as `odix-cli merge` reads and DictTango exports it. Its changes are made one after another to a list of the project's entries, as `merge` does, and the result is compared. Several files are read in order.
+
+- **With `base_hash`**, the entry is the one that has this text: at `index`, or else elsewhere under the headword. The change is then preselected, a deletion too. If no entry has the text, one that already has the change is the same, and one that the author deleted stays deleted. Otherwise the entry at `index` is a conflict.
+- **Without it,** as for edits of an MDX file, a text that differs is a conflict. Notes are added, since they overwrite nothing.
+- A new text loses the project's header and footer when it has them.
+- `redirect` adds a redirect. `unlink` is a conflict, because nothing says what the redirect was. Deleting a headword deletes its redirects too.
+- A change whose headword isn't in the project is listed and left out.
+- Patches hold HTML, so they don't fit a project in Markdown or text. DictTango's other export of edits, `.json`, is refused.
+
 ### The shared markup
 
 A new version must lose exactly what the first import cut off, or every entry looks changed. What was noted at the import, the project's `templates/`, what all entries of the new source share, and nothing are tried on up to about 20,000 entries. The way that makes the most of them equal to their base is used for all.
@@ -419,11 +441,25 @@ A new version must lose exactly what the first import cut off, or every entry lo
 
 Compact HTML keeps its markers when the project has the same styles; otherwise they are expanded with the source's styles. HTML in a compact project is a conflict where it holds something that reads as a marker. HTML, Markdown and text can't be mixed.
 
+### Media
+
+The media of a source are those beside it, as for a new project. Those that the project doesn't have, or has with other content, go into a new ZIP in `packages/`; the program can leave them out.
+
+| | Place in `resources` | Same path, other content |
+|---|---|---|
+| Newer version | Before the newest package of the import it follows | The new file is used, unless a source before that place has the path |
+| Another dictionary | Last | The project's file stays in use, and the path is listed |
+
+Files are compared by size and CRC-32. Older packages stay, because entries that were kept may need them.
+
 ### Writing
 
-1. If the disk hasn't enough space for a snapshot and the new texts, the import stops.
-2. A snapshot is made.
+1. If the disk hasn't enough space for a snapshot, the new texts and the media, the import stops.
+2. The new package is made in `.work/`, then a snapshot.
 3. All changes are made in one transaction, as the undo step "Import *file*". An entry that isn't what the comparison saw stops it, and nothing is written.
+4. The package is moved into place and added to the manifest.
+
+A crash between the last two leaves the entries without their media; importing the file again brings them. **Undoing an import doesn't take its media back:** the package stays in `resources`, where the author can remove it.
 
 If there is nothing to change, nothing is written, not even the import. Comparing keeps the source's texts in `.work/compare-<id>.tmp`.
 
@@ -489,8 +525,9 @@ The next build deletes a leftover `.new` and `.old-…`, which is safe because i
 
 ```text
 odix-cli project import <x.mdx | source.txt…> <folder> [--expand-compact]
-odix-cli project update <x.odixproj> <x.mdx | source.txt…> (--newer[=import] | --other) [--dry-run] [--json]
-    [--conflicts keep|take|beside] [--gone keep|delete] [--review]
+odix-cli project update <x.odixproj> <x.mdx | x.odix | source.txt…> (--newer[=import] | --other) [--dry-run] [--json]
+    [--conflicts keep|take|beside] [--gone keep|delete] [--no-media] [--review]
+odix-cli project update <x.odixproj> <patch.jsonl… | own.odix> [the same options]
 odix-cli project build <x.odixproj> [--profile release] [-o folder]
 odix-cli project check <x.odixproj>
 odix-cli project info <x.odixproj> [--json]
@@ -610,6 +647,9 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - A project nobody edited, with everything taken, has the same texts for each headword as a new import of that source.
 - After a part of another dictionary was taken, its next version preselects nothing that was left out.
 - Comparing, importing, undoing and redoing, cancelled at every check, leave the database as it was.
+- An `.odix` file compares exactly like the source text it was converted from.
+- A patch gives the entries that `odix-cli merge` makes of the built file, and importing it again changes nothing.
+- New media win or lose as their place says, and importing them again packs nothing.
 - A project of format 1 is read, compared, built, changed, and brought back from its old snapshot.
 
 **The rest**
@@ -628,7 +668,7 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 
 ## Left for later
 
-- `.odix` files and DictTango edits as import sources, and media when importing into a project ([the plan](import-into-project.md)).
+- Importing into a project in ODIX Studio ([the plan](import-into-project.md#in-studio)).
 - Page entries: the format has them, but the pipeline doesn't write them yet.
 - A text form of the entries for Git, project packages.
 - Shared templates and numbered styles, libraries that use others, and commands that make or link a library.

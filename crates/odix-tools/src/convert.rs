@@ -415,6 +415,14 @@ fn prepare_body(b: String, is_html: bool, expand: Option<&render::Styles>) -> St
     }
 }
 
+/// A [`Record::Finished`] as stored.
+fn finished_body(b: String, expand: Option<&render::Styles>) -> String {
+    match expand {
+        Some(st) => render::expand_compact(&b, st),
+        None => b,
+    }
+}
+
 /// What one record of a [`Source`] holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Record {
@@ -423,7 +431,8 @@ pub enum Record {
     /// An entry's body, whatever it starts with.
     Body(String),
     /// An entry's body stored exactly as it is: links and trailing space stay, and no templates
-    /// are looked for in it, so the options must give the templates or turn them off.
+    /// are looked for in it, so the options must give the templates or turn them off. Only compact
+    /// markers are expanded if that is asked for.
     Finished(String),
     /// A redirect to every entry of a headword, as `@@@LINK=` text is.
     Redirect(String),
@@ -624,7 +633,7 @@ impl Prepared {
     /// A record's text once more, as it was before the shared header and footer were left out.
     fn again(&self, (raw, finished): Text) -> String {
         if finished {
-            return raw;
+            return finished_body(raw, self.expand.as_ref());
         }
         let mut b = prepare_body(raw, self.is_html, self.expand.as_ref());
         if self.moved {
@@ -690,7 +699,7 @@ pub fn prepare(src: &dyn Source, opts: &Options, spill_path: &Path, rep: &mut Re
                     .map_init(
                         || zstd::bulk::Compressor::new(SPILL_LEVEL).expect("zstd"),
                         |c, (i, (raw, finished))| -> Result<_> {
-                            let body = if finished { raw } else { prepare_body(raw, is_html, expand.as_ref()) };
+                            let body = if finished { finished_body(raw, expand.as_ref()) } else { prepare_body(raw, is_html, expand.as_ref()) };
                             let (tags, consumed) = take_head_tags(&body);
                             let movable = !tags.is_empty() && !tags.iter().any(|t| t.contains("{{"));
                             let stored = c.compress(body.as_bytes()).context("compressing a body for the spill file")?;
@@ -858,16 +867,17 @@ fn equal_range<'a, K: std::borrow::Borrow<str>>(v: &'a [(K, u32)], key: &'a str)
     v[a..].iter().take_while(move |x| x.0.borrow() == key).map(|x| x.1 as usize)
 }
 
-/// Follows every redirect in `link` (by record, None for an entry) to its entries. A target is
-/// looked for as it is written and then, if there is none, by the key rules lookups use.
-pub fn resolve_links(src: &dyn Source, link: &[Option<Link>], norm: &NormProfile, job: &dyn Job) -> Result<Resolved> {
-    let n_keys = src.len();
+/// Follows every redirect in `link` (by record, None for an entry) to its entries. `key` gives the
+/// key of a record. A target is looked for as it is written and then, if there is none, by the key
+/// rules lookups use.
+pub fn resolve_links<'a>(key: &(dyn Fn(usize) -> &'a str + Sync), link: &[Option<Link>], norm: &NormProfile, job: &dyn Job) -> Result<Resolved> {
+    let n_keys = link.len();
     let mut out = Resolved::default();
     // Key indexes sorted by key and by normalized key (ascending index within
     // equal keys): flat lists rather than maps with a list per key.
-    let mut by_key: Vec<(&str, u32)> = (0..n_keys).map(|i| (src.key(i), i as u32)).collect();
+    let mut by_key: Vec<(&str, u32)> = (0..n_keys).map(|i| (key(i), i as u32)).collect();
     by_key.par_sort_unstable();
-    let mut by_norm: Vec<(Box<str>, u32)> = (0..n_keys).into_par_iter().map(|i| (norm.normalize(src.key(i)).into_boxed_str(), i as u32)).collect();
+    let mut by_norm: Vec<(Box<str>, u32)> = (0..n_keys).into_par_iter().map(|i| (norm.normalize(key(i)).into_boxed_str(), i as u32)).collect();
     by_norm.par_sort_unstable();
     let candidates = |target: &str, from: usize| -> Vec<usize> {
         let c: Vec<usize> = equal_range(&by_key, target).filter(|&c| c != from).collect();
@@ -966,7 +976,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
     rep.normalization = Some(norm.clone());
     rep.source_strip_key = src.header().get("StripKey").cloned();
     rep.source_key_case_sensitive = src.header().get("KeyCaseSensitive").cloned();
-    let resolved = resolve_links(src, &link, &norm, job)?;
+    let resolved = resolve_links(&|i| src.key(i), &link, &norm, job)?;
     rep.redirects = resolved.targets.len() + resolved.nowhere.len() + resolved.loops.len();
     // What redirect `i` leads to, for the report.
     let target_name = |i: usize| -> &str {

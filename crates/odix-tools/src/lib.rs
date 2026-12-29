@@ -3,6 +3,7 @@ pub mod export;
 pub mod links;
 pub mod mdxfast;
 pub mod merge;
+pub mod odix_source;
 pub mod plain;
 pub mod resources;
 pub mod sortcheck;
@@ -10,7 +11,7 @@ pub mod source_text;
 pub mod templates;
 pub mod user_data;
 
-pub use odix_build::job;
+pub use odix_build::{job, TempFile};
 
 /// "YYYY-MM-DDTHH:MM:SSZ" for the current time, without a date crate.
 pub fn now_iso8601() -> String {

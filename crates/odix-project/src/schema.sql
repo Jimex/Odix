@@ -46,7 +46,7 @@ CREATE INDEX redirect_target_uid ON redirect (target_uid) WHERE target_uid IS NO
 -- Where entries came from.
 CREATE TABLE import (
   id          INTEGER PRIMARY KEY,
-  kind        TEXT NOT NULL,             -- mdx, text
+  kind        TEXT NOT NULL,             -- mdx, text, odix, patch
   options     TEXT NOT NULL,             -- JSON
   source_note TEXT NOT NULL,             -- JSON for META "source"
   body_rules  TEXT NOT NULL,             -- the rules of the hashes in entry_origin
