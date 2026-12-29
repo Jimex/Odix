@@ -295,7 +295,12 @@ impl BodySource for SpillBodies {
         self.ranges[i].len as usize
     }
     fn read_body(&self, i: usize, out: &mut Vec<u8>) -> Result<()> {
-        let r = self.ranges[i];
+        self.read_range(self.ranges[i], out)
+    }
+}
+
+impl SpillBodies {
+    fn read_range(&self, r: SpillRange, out: &mut Vec<u8>) -> Result<()> {
         let mut stored = vec![0u8; r.stored as usize];
         read_at(self.spill.file.as_ref().unwrap(), &mut stored, r.offset).context("reading the body spill file")?;
         let body = zstd::bulk::decompress(&stored, r.raw as usize).context("decompressing a spilled body")?;
@@ -311,14 +316,11 @@ impl BodySource for SpillBodies {
 /// batch is being prepared while the next is gathered.
 const BATCH_BYTES: usize = 16 << 20;
 
+const HEAD_TAG: &str = r#"(?:<link\b[^>]*>|<script\b[^>]*\bsrc\s*=[^>]*>\s*</script\s*>|<style\b[^>]*>.*?</style\s*>)"#;
+
 fn head_tag_re() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?is)^\s*(?:<link\b[^>]*>|<script\b[^>]*\bsrc\s*=[^>]*>\s*</script\s*>|<style\b[^>]*>.*?</style\s*>)"#,
-        )
-        .unwrap()
-    })
+    RE.get_or_init(|| regex::Regex::new(&format!(r"(?is)^\s*{HEAD_TAG}")).unwrap())
 }
 
 /// The leading `<link>`, `<script src>` and `<style>` tags of a body, and how
@@ -343,6 +345,42 @@ fn head_key(tag: &str) -> String {
         Some(c) => c[1].to_owned(),
         None => tag.split_whitespace().collect::<Vec<_>>().join(" "),
     }
+}
+
+/// The tags at the start of a prepared body that [`prepare`] moves to the page head.
+#[derive(Debug, Default)]
+pub struct HeadTags {
+    /// What each loads, or its text for a `<style>`, which is what makes two tags the same; and
+    /// where it is.
+    pub tags: Vec<(String, std::ops::Range<usize>)>,
+    /// Where the rest of the body starts, after the white space that follows them.
+    pub end: usize,
+}
+
+/// Finds the leading `<link>`, `<script src>` and `<style>` tags of a body. There are none when one
+/// of them has a template placeholder.
+pub fn head_tags(body: &str) -> HeadTags {
+    let mut out = HeadTags::default();
+    while let Some(m) = head_tag_re().find(&body[out.end..]) {
+        let tag = m.as_str().trim_start();
+        if tag.contains("{{") {
+            return HeadTags::default();
+        }
+        let end = out.end + m.end();
+        out.tags.push((head_key(tag), end - tag.len()..end));
+        out.end = end;
+    }
+    if !out.tags.is_empty() {
+        out.end = body.len() - body[out.end..].trim_start().len();
+    }
+    out
+}
+
+/// The same names for all such tags of a page head, wherever they are in it.
+pub fn page_head_keys(page_head: &str) -> Vec<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(&format!("(?is){HEAD_TAG}")).unwrap());
+    re.find_iter(page_head).map(|m| head_key(m.as_str())).collect()
 }
 
 /// Moves a body's leading head tags out unless they use template
@@ -526,6 +564,20 @@ pub fn source_casefold(h: &BTreeMap<String, String>) -> CaseFold {
     }
 }
 
+/// The content type an MDict header asks for, and its compact HTML style table. The type is compact
+/// HTML only when there is a table.
+pub fn source_content(h: &BTreeMap<String, String>) -> (ContentType, BTreeMap<String, [String; 2]>) {
+    let compact = header_flag(h, "Compact") || header_flag(h, "Compat");
+    let styles = if compact { parse_stylesheet(h.get("StyleSheet").map_or("", String::as_str)) } else { BTreeMap::new() };
+    let content = match h.get("Format").map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("text") => ContentType::Text,
+        Some("markdown") => ContentType::Markdown,
+        _ if !styles.is_empty() => ContentType::HtmlCompact,
+        _ => ContentType::Html,
+    };
+    (content, styles)
+}
+
 /// The records of a [`Source`], prepared for storing: links taken apart, bodies rewritten and in a
 /// temporary file, and the templates found in them (or given) left out. [`prepare`] makes it.
 pub struct Prepared {
@@ -553,6 +605,20 @@ impl Prepared {
     /// The text of entry record `i` as it is stored, appended to `out`.
     pub fn read_body(&self, i: usize, out: &mut Vec<u8>) -> Result<()> {
         self.bodies.read_body(i, out)
+    }
+
+    /// The whole text of entry record `i`: as [`Prepared::read_body`] gives it, but with the head
+    /// tags, header and footer that were found in the entries and left out.
+    pub fn read_whole(&self, i: usize) -> Result<String> {
+        let r = self.bodies.ranges[i];
+        let mut out = Vec::new();
+        self.bodies.read_range(SpillRange { skip: 0, len: r.raw, ..r }, &mut out)?;
+        String::from_utf8(out).context("a spilled body is not UTF-8")
+    }
+
+    /// Bytes entry record `i` takes in the temporary file: about what its text takes compressed.
+    pub fn stored_len(&self, i: usize) -> u64 {
+        self.bodies.ranges[i].stored.into()
     }
 
     /// A record's text once more, as it was before the shared header and footer were left out.
@@ -585,19 +651,10 @@ pub fn prepare(src: &dyn Source, opts: &Options, spill_path: &Path, rep: &mut Re
     let given = opts.given_templates.as_ref();
 
     // Content type, from the header: compact HTML, plain text or HTML.
-    let compact = header_flag(src.header(), "Compact") || header_flag(src.header(), "Compat");
-    let stylesheet = src.header().get("StyleSheet").cloned().unwrap_or_default();
-    let mut styles = if compact { parse_stylesheet(&stylesheet) } else { BTreeMap::new() };
-    let format_attr = src.header().get("Format").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-    let mut content = if format_attr == "text" {
-        ContentType::Text
-    } else if format_attr == "markdown" {
-        ContentType::Markdown
-    } else if !styles.is_empty() && !opts.expand_compact {
-        ContentType::HtmlCompact
-    } else {
-        ContentType::Html
-    };
+    let (mut content, mut styles) = source_content(src.header());
+    if content == ContentType::HtmlCompact && opts.expand_compact {
+        content = ContentType::Html;
+    }
     let style_map = render::styles_from_meta(&styles);
     let is_html = matches!(content, ContentType::Html | ContentType::HtmlCompact);
     let expand = (!styles.is_empty() && opts.expand_compact).then_some(style_map);

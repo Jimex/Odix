@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use odix_core::NormProfile;
-use odix_tools::job::{check, Job, Meter, Phase};
+use odix_tools::job::{check, Job, Meter, NoJob, Phase};
 use rayon::prelude::*;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
@@ -17,7 +17,14 @@ use crate::text::BodyRules;
 
 const SCHEMA: &str = include_str!("schema.sql");
 const APPLICATION_ID: i64 = 0x4F445850;
-const USER_VERSION: u32 = 1;
+const USER_VERSION: u32 = 2;
+/// From format 1 to format 2.
+const TO_2: &str = "
+ALTER TABLE import ADD COLUMN follows INTEGER REFERENCES import (id);
+ALTER TABLE import ADD COLUMN set_id  INTEGER REFERENCES change_set (id);
+ALTER TABLE import ADD COLUMN header  TEXT;
+ALTER TABLE import ADD COLUMN footer  TEXT;
+PRAGMA user_version = 2;";
 
 /// Added to `seq` while several rows move, so that no two are ever the same (see "Order").
 const LIFT: i64 = 1 << 40;
@@ -73,6 +80,14 @@ pub struct Redirect {
 /// Where entries came from.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct Import {
+    /// Its number in the project.
+    pub number: i64,
+    /// The import whose source this one's is a newer version of.
+    pub follows: Option<i64>,
+    /// Its step in the history is undone, so its entries aren't there.
+    pub undone: bool,
+    /// It left out records of its source that aren't remembered.
+    pub partial: bool,
     /// `mdx` or `text`.
     pub kind: String,
     /// The names of the files the records were read from.
@@ -160,7 +175,8 @@ impl Database {
         }
         match pragma("user_version")? {
             v if v > USER_VERSION as i64 => return Err(Error::Newer(path.into(), v as u32, USER_VERSION)),
-            v if v < USER_VERSION as i64 => return Err(Error::Corrupt(format!("unknown format version {v}"))),
+            // An older one can be read as it is; `migrate` changes it.
+            v if v < 1 => return Err(Error::Corrupt(format!("unknown format version {v}"))),
             _ => {}
         }
         conn.pragma_update(None, "foreign_keys", true)?;
@@ -170,6 +186,27 @@ impl Database {
             return Err(Error::OtherProject(path.into(), id, project_id));
         }
         Ok(db)
+    }
+
+    /// The database's format.
+    fn version(&self) -> Result<u32> {
+        Ok(self.conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
+    }
+
+    pub(crate) fn is_older(&self) -> Result<bool> {
+        Ok(self.version()? < USER_VERSION)
+    }
+
+    /// Changes an older database to the present format. What it holds stays the same, and so does
+    /// its revision.
+    pub(crate) fn migrate(&mut self) -> Result<()> {
+        let tx = write(&mut self.conn, self.writable)?;
+        // Again, now that nobody else can write.
+        if tx.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? < USER_VERSION {
+            tx.execute_batch(TO_2)?;
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     fn info(&self, key: &str) -> Result<String> {
@@ -254,7 +291,8 @@ impl Database {
             }
         }
         drop(backup);
-        set_info(&self.conn, "revision", &revision.to_string())
+        set_info(&self.conn, "revision", &revision.to_string())?;
+        self.migrate()
     }
 
     /// Fails when SQLite finds damage. This reads the whole file.
@@ -263,23 +301,115 @@ impl Database {
         if r == "ok" { Ok(()) } else { Err(Error::Corrupt(r)) }
     }
 
-    /// META `source` as the import noted it; `None` for a project that wasn't imported.
+    /// META `source` as the import that made the project noted it, or the newest version of its
+    /// source; `None` for a project that wasn't imported.
     pub(crate) fn source_note(&self) -> Result<Option<serde_json::Value>> {
-        let note: Option<String> = self.conn.query_row("SELECT source_note FROM import ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).optional()?;
+        let imports = self.imports()?;
+        let Some(id) = self.made_by()?.and_then(|made| newest_of(&imports, made)) else { return Ok(None) };
+        let note: Option<String> = self.conn.query_row("SELECT source_note FROM import WHERE id = ?1", [id], |r| r.get(0)).optional()?;
         note.map(|n| serde_json::from_str(&n).map_err(|e| Error::Corrupt(format!("source_note: {e}")))).transpose()
+    }
+
+    /// The import that made the project; `None` for one that was made without entries.
+    pub(crate) fn made_by(&self) -> Result<Option<i64>> {
+        let sql = if self.version()? < 2 { "SELECT min(id) FROM import" } else { "SELECT min(id) FROM import WHERE set_id IS NULL" };
+        Ok(self.conn.query_row(sql, [], |r| r.get(0))?)
     }
 
     /// The imports the entries came from, oldest first.
     pub fn imports(&self) -> Result<Vec<Import>> {
-        let mut s = self.conn.prepare("SELECT id, kind, tool, at FROM import ORDER BY id")?;
-        let rows = s.query_map([], |r| Ok((r.get::<_, i64>(0)?, Import { kind: r.get(1)?, tool: r.get(2)?, at: r.get(3)?, files: Vec::new() })))?;
+        let new = if self.version()? < 2 { "NULL, 0" } else { "follows, set_id IN (SELECT id FROM change_set WHERE undone = 1)" };
+        let mut s = self.conn.prepare(&format!("SELECT id, kind, tool, at, ifnull(options ->> 'partial', 0), {new} FROM import ORDER BY id"))?;
+        let rows = s.query_map([], |r| Ok(Import { number: r.get(0)?, kind: r.get(1)?, tool: r.get(2)?, at: r.get(3)?, partial: r.get(4)?, follows: r.get(5)?, undone: r.get::<_, Option<bool>>(6)?.unwrap_or(false), files: Vec::new() }))?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, mut i) = row?;
-            i.files = self.conn.prepare("SELECT name FROM import_file WHERE import_id = ?1 ORDER BY ord")?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let mut i = row?;
+            i.files = self.conn.prepare("SELECT name FROM import_file WHERE import_id = ?1 ORDER BY ord")?.query_map([i.number], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             out.push(i);
         }
         Ok(out)
+    }
+
+    /// What was cut from the entries of an import, as far as that was noted.
+    pub(crate) fn import_cut(&self, id: i64) -> Result<Option<Cut>> {
+        if self.version()? < 2 {
+            return Ok(None);
+        }
+        let row = self.conn.query_row("SELECT header, footer, options ->> 'head_tags' FROM import WHERE id = ?1", [id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)))?;
+        let (Some(header), Some(footer)) = (row.0, row.1) else { return Ok(None) };
+        Ok(Some(Cut { header, footer, head_tags: history(row.2)?.unwrap_or_default() }))
+    }
+
+    /// The newest import that isn't undone and read exactly these files.
+    pub(crate) fn import_of(&self, files: &[ImportFile]) -> Result<Option<i64>> {
+        for i in self.imports()?.iter().rev().filter(|i| !i.undone) {
+            let known: Vec<[u8; 32]> = self.conn.prepare("SELECT sha256 FROM import_file WHERE import_id = ?1 ORDER BY ord")?.query_map([i.number], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            if known.iter().eq(files.iter().map(|f| &f.sha256)) {
+                return Ok(Some(i.number));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every entry, deleted ones too, in the order they were made, with its newest origin among
+    /// `imports`; and every redirect. All of it as it is at one moment.
+    pub(crate) fn compared(&self, imports: &[i64], job: &dyn Job) -> Result<(Vec<Compared>, Vec<ComparedRedirect>)> {
+        let tx = self.conn.unchecked_transaction()?;
+        // Hashes made by other rules say nothing about the present ones.
+        let mut same_rules = HashSet::new();
+        for &i in imports {
+            if serde_json::from_str::<BodyRules>(&tx.query_row("SELECT body_rules FROM import WHERE id = ?1", [i], |r| r.get::<_, String>(0))?).is_ok_and(|b| b == self.body) {
+                same_rules.insert(i);
+            }
+        }
+        let mut out: Vec<Compared> = Vec::new();
+        let mut last = i64::MIN;
+        // Which imports count is decided here: with a condition on them SQLite may read all origins
+        // for each entry.
+        let mut s = tx.prepare(
+            "SELECT e.id, e.uid, e.headword, e.body_hash, e.deleted_at IS NOT NULL, o.import_id, o.record, o.headword, o.body_hash
+             FROM entry e LEFT JOIN entry_origin o ON o.entry_id = e.id ORDER BY e.id, o.import_id, o.record",
+        )?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let import = r.get::<_, Option<i64>>(5)?.filter(|i| imports.contains(i));
+            let origin = match import {
+                Some(import) if r.get::<_, i64>(6)? != DETACHED => {
+                    let hash: [u8; 8] = r.get(8)?;
+                    Some(Origin { import, record: r.get(6)?, headword: r.get(7)?, hash: same_rules.contains(&import).then_some(hash) })
+                }
+                _ => None,
+            };
+            if id == last {
+                if import.is_some() {
+                    out.last_mut().expect("it has this row").origin = origin;
+                }
+                continue;
+            }
+            check(job)?;
+            last = id;
+            out.push(Compared { uid: uid_at(r, 1)?, headword: r.get(2)?, hash: r.get(3)?, deleted: r.get(4)?, origin });
+        }
+        let mut redirects = Vec::new();
+        let mut s = tx.prepare("SELECT uid, key, target, target_uid, deleted_at IS NOT NULL FROM redirect ORDER BY id")?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            check(job)?;
+            let target = r.get::<_, Option<String>>(2)?.map_or_else(|| uid_at(r, 3).map(Target::Entry), |h| Ok(Target::Headword(h)))?;
+            redirects.push(ComparedRedirect { uid: uid_at(r, 0)?, key: r.get(1)?, target, deleted: r.get(4)? });
+        }
+        Ok((out, redirects))
+    }
+
+    pub(crate) fn rules(&self) -> &BodyRules {
+        &self.body
+    }
+
+    /// Bytes of the database and what is still to be written into it.
+    pub(crate) fn size(&self) -> Result<u64> {
+        let pragma = |name| self.conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+        Ok((pragma("page_count")? * pragma("page_size")?) as u64)
     }
 
     /// The rows behind [`Database::for_each_entry`]: their ids and headwords.
@@ -362,11 +492,7 @@ impl Database {
     /// under `label`. Returns whether anything changed.
     pub fn apply(&mut self, label: &str, edits: &[Edit]) -> Result<bool> {
         let tx = write(&mut self.conn, self.writable)?;
-        // A new change ends what could be redone.
-        tx.execute("DELETE FROM change_set WHERE undone = 1", [])?;
-        let now = now_ms();
-        tx.execute("INSERT INTO change_set (label, at) VALUES (?1, ?2)", params![label, now])?;
-        let mut c = Changes { set: tx.last_insert_rowid(), tx: &tx, keys: &self.keys, body: &self.body, now, seen: HashMap::new(), built: false };
+        let mut c = Changes::begin(&tx, label, &self.keys, &self.body)?;
         for e in edits {
             c.edit(e)?;
         }
@@ -377,6 +503,29 @@ impl Database {
         let built = c.built;
         finish(tx, built)?;
         Ok(true)
+    }
+
+    /// Makes an import and all changes `f` makes with it, as one step like [`Database::apply`], or
+    /// nothing at all.
+    pub(crate) fn import(&mut self, label: &str, about: &ImportInfo, f: impl FnOnce(&mut Importing) -> Result<()>) -> Result<i64> {
+        self.with_large_cache(|db| {
+            let tx = write(&mut db.conn, db.writable)?;
+            let changes = Changes::begin(&tx, label, &db.keys, &db.body)?;
+            let import = about.insert(&tx, Some(changes.set), &db.body, changes.now)?;
+            let mut i = Importing { changes, import };
+            f(&mut i)?;
+            let built = i.changes.built;
+            finish(tx, built)?;
+            Ok(import)
+        })
+    }
+
+    /// SQLite's usual 2 MB make a large step read and write the same pages again and again.
+    fn with_large_cache<T>(&mut self, f: impl FnOnce(&mut Database) -> Result<T>) -> Result<T> {
+        self.conn.pragma_update(None, "cache_size", -(64 << 10))?;
+        let r = f(self);
+        self.conn.pragma_update(None, "cache_size", -2000)?;
+        r
     }
 
     /// The label of the step [`Database::undo`] would undo.
@@ -400,21 +549,33 @@ impl Database {
 
     /// Undoes the newest step that isn't undone; false when there is none.
     pub fn undo(&mut self) -> Result<bool> {
-        self.swap(false)
+        self.undo_with(&NoJob)
+    }
+
+    /// [`Database::undo`], reporting to `job`. When it is cancelled, nothing has changed.
+    pub fn undo_with(&mut self, job: &dyn Job) -> Result<bool> {
+        self.swap(false, job)
     }
 
     /// Makes the step undone last again; false when there is none.
     pub fn redo(&mut self) -> Result<bool> {
-        self.swap(true)
+        self.redo_with(&NoJob)
     }
 
-    fn swap(&mut self, undone: bool) -> Result<bool> {
-        let tx = write(&mut self.conn, self.writable)?;
-        let Some((set, _)) = next_set(&tx, undone)? else { return Ok(false) };
-        let built = swap_set(&tx, set, &self.keys, &self.body)?;
-        tx.execute("UPDATE change_set SET undone = ?2 WHERE id = ?1", params![set, !undone])?;
-        finish(tx, built)?;
-        Ok(true)
+    /// [`Database::redo`], reporting to `job`. When it is cancelled, nothing has changed.
+    pub fn redo_with(&mut self, job: &dyn Job) -> Result<bool> {
+        self.swap(true, job)
+    }
+
+    fn swap(&mut self, undone: bool, job: &dyn Job) -> Result<bool> {
+        self.with_large_cache(|db| {
+            let tx = write(&mut db.conn, db.writable)?;
+            let Some((set, _)) = next_set(&tx, undone)? else { return Ok(false) };
+            let built = swap_set(&tx, set, &db.keys, &db.body, job)?;
+            tx.execute("UPDATE change_set SET undone = ?2 WHERE id = ?1", params![set, !undone])?;
+            finish(tx, built)?;
+            Ok(true)
+        })
     }
 }
 
@@ -442,16 +603,209 @@ pub(crate) struct ImportFile {
     pub sha256: [u8; 32],
 }
 
-impl Bulk<'_> {
-    /// Records an import and returns its id.
-    pub fn import(&self, kind: &str, options: &serde_json::Value, source_note: &serde_json::Value, files: &[ImportFile]) -> Result<i64> {
+/// What was cut from the entries of an import.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cut {
+    pub header: String,
+    pub footer: String,
+    /// The leading style and script tags, by the names `odix_tools::convert::head_tags` gives them.
+    pub head_tags: Vec<String>,
+}
+
+/// What is noted about an import.
+pub(crate) struct ImportInfo<'a> {
+    pub kind: &'a str,
+    pub options: serde_json::Map<String, serde_json::Value>,
+    pub source_note: &'a serde_json::Value,
+    pub files: &'a [ImportFile],
+    pub follows: Option<i64>,
+    pub cut: &'a Cut,
+}
+
+impl ImportInfo<'_> {
+    fn insert(&self, tx: &Transaction, set: Option<i64>, body: &BodyRules, now: i64) -> Result<i64> {
         let tool = concat!("odix ", env!("CARGO_PKG_VERSION"));
-        self.tx.execute("INSERT INTO import (kind, options, source_note, body_rules, tool, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![kind, options.to_string(), source_note.to_string(), json(self.body), tool, self.now])?;
-        let id = self.tx.last_insert_rowid();
-        for (i, f) in files.iter().enumerate() {
-            self.tx.execute("INSERT INTO import_file (import_id, ord, name, size, sha256) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, i as i64, f.name, f.size as i64, f.sha256])?;
+        let mut options = self.options.clone();
+        options.insert("head_tags".into(), self.cut.head_tags.clone().into());
+        tx.execute(
+            "INSERT INTO import (kind, options, source_note, body_rules, tool, at, follows, set_id, header, footer) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![self.kind, json(&options), self.source_note.to_string(), json(body), tool, now, self.follows, set, self.cut.header, self.cut.footer],
+        )?;
+        let id = tx.last_insert_rowid();
+        for (i, f) in self.files.iter().enumerate() {
+            tx.execute("INSERT INTO import_file (import_id, ord, name, size, sha256) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, i as i64, f.name, f.size as i64, f.sha256])?;
         }
         Ok(id)
+    }
+}
+
+/// The `record` of an origin that says: from this import on, the entry is the author's own. The
+/// source's text was added beside it.
+const DETACHED: i64 = -1;
+
+/// An entry as a comparison sees it.
+pub(crate) struct Compared {
+    pub uid: Uuid,
+    pub headword: String,
+    pub hash: [u8; 8],
+    pub deleted: bool,
+    pub origin: Option<Origin>,
+}
+
+/// What an entry was when it was last imported.
+pub(crate) struct Origin {
+    pub import: i64,
+    pub record: i64,
+    pub headword: String,
+    /// `None` when it was made by other rules than the present ones.
+    pub hash: Option<[u8; 8]>,
+}
+
+pub(crate) struct ComparedRedirect {
+    pub uid: Uuid,
+    pub key: String,
+    pub target: Target,
+    pub deleted: bool,
+}
+
+/// The newest version of import `n`'s source that isn't undone; `None` when `n` itself is undone or
+/// isn't there.
+pub(crate) fn newest_of(imports: &[Import], n: i64) -> Option<i64> {
+    let live = |i: &&Import| !i.undone;
+    let mut at = imports.iter().filter(live).find(|i| i.number == n)?.number;
+    // Later imports have higher numbers.
+    while let Some(next) = imports.iter().filter(live).filter(|i| i.number > at).find(|i| i.follows == Some(at)) {
+        at = next.number;
+    }
+    Some(at)
+}
+
+/// Import `n` and those before it that it is a newer version of.
+pub(crate) fn line_of(imports: &[Import], n: i64) -> Vec<i64> {
+    let mut out = vec![n];
+    while let Some(before) = imports.iter().find(|i| i.number == out[out.len() - 1]).and_then(|i| i.follows).filter(|f| *f < out[out.len() - 1]) {
+        out.push(before);
+    }
+    out
+}
+
+/// A text made ready for storing, which is most of the work.
+pub(crate) struct Ready {
+    text: Text,
+    pub hash: [u8; 8],
+}
+
+impl Ready {
+    pub fn new(text: &str, rules: &BodyRules) -> Ready {
+        Ready { text: Text::encode(text), hash: rules.hash(text) }
+    }
+}
+
+/// An import into a database that already has entries.
+pub(crate) struct Importing<'a> {
+    changes: Changes<'a>,
+    import: i64,
+}
+
+impl Importing<'_> {
+    /// The entry's row, if it still is what the comparison saw.
+    fn row(&self, e: &Compared) -> Result<EntryRow> {
+        EntryRow::load(self.changes.tx, e.uid)?
+            .filter(|r| r.headword == e.headword && r.deleted_at.is_some() == e.deleted && (e.deleted || r.body_hash == e.hash))
+            .ok_or_else(|| Error::Outdated(format!("the entry {:?} was changed", e.headword)))
+    }
+
+    fn put_origin(&self, entry: i64, record: i64, headword: &str, hash: &[u8; 8]) -> Result<()> {
+        self.changes.tx.prepare_cached("INSERT INTO entry_origin (entry_id, import_id, record, headword, body_hash) VALUES (?1, ?2, ?3, ?4, ?5)")?.execute(params![entry, self.import, record, headword, hash])?;
+        Ok(())
+    }
+
+    /// Notes that an entry's text in the source now has this hash.
+    pub fn origin(&self, e: &Compared, record: usize, headword: &str, hash: &[u8; 8]) -> Result<()> {
+        self.put_origin(self.row(e)?.id, record as i64, headword, hash)
+    }
+
+    /// From now on the entry isn't compared with this source any more.
+    pub fn detach(&self, e: &Compared) -> Result<()> {
+        self.put_origin(self.row(e)?.id, DETACHED, &e.headword, &e.hash)
+    }
+
+    /// Adds a record as the last entry of `headword`. `source_headword` is the one it has in the source.
+    pub fn add(&mut self, headword: &str, t: Ready, status: EntryStatus, record: usize, source_headword: &str) -> Result<()> {
+        let (hash, c) = (t.hash, &mut self.changes);
+        let id = c.add(Uuid::now_v7(), headword, t, status)?;
+        self.put_origin(id, record as i64, source_headword, &hash)
+    }
+
+    /// Remembers a record that wasn't added, as an entry that was deleted.
+    pub fn leave_out(&mut self, headword: &str, hash: &[u8; 8], record: usize) -> Result<()> {
+        let (uid, c) = (Uuid::now_v7(), &mut self.changes);
+        c.remember(Kind::Entry, uid, None)?;
+        let row = EntryRow { id: c.next_id("entry")?, headword: headword.into(), seq: 0, status: 0, body_hash: *hash, updated_at: c.now, deleted_at: Some(c.now), origins: Vec::new() };
+        row.store(c.tx, uid, c.keys)?;
+        self.put_origin(row.id, record as i64, headword, hash)
+    }
+
+    /// Gives an entry the text of the source. A deleted one comes back, as the last of its headword.
+    pub fn take(&mut self, e: &Compared, t: Ready, review: bool) -> Result<()> {
+        let mut row = self.row(e)?;
+        let c = &mut self.changes;
+        c.remember_entry(e.uid, &row)?;
+        if row.deleted_at.take().is_some() {
+            row.seq = c.last_seq(&row.headword)?;
+        } else {
+            let old = Text::load(c.tx, row.id)?.ok_or_else(|| Error::Corrupt(format!("entry {} has no text", e.uid)))?;
+            c.remember_text(e.uid, &old)?;
+        }
+        if review {
+            row.status = EntryStatus::NeedsReview as i64;
+        }
+        (row.body_hash, row.updated_at) = (t.hash, c.now);
+        row.store(c.tx, e.uid, c.keys)?;
+        t.text.store(c.tx, row.id)?;
+        c.built = true;
+        Ok(())
+    }
+
+    pub fn delete(&mut self, e: &Compared) -> Result<()> {
+        self.row(e)?;
+        self.changes.edit(&Edit::DeleteEntry { uid: e.uid })
+    }
+
+    /// Adds a redirect, or with `left_out` only remembers it as one that was deleted.
+    pub fn add_redirect(&mut self, key: &str, target: &str, left_out: bool) -> Result<()> {
+        let (uid, c) = (Uuid::now_v7(), &mut self.changes);
+        c.remember(Kind::Redirect, uid, None)?;
+        let row = RedirectRow { id: c.next_id("redirect")?, key: key.into(), target: Some(target.into()), target_uid: None, updated_at: c.now, deleted_at: left_out.then_some(c.now) };
+        row.store(c.tx, uid, c.keys)?;
+        c.built |= !left_out;
+        Ok(())
+    }
+
+    /// Leads a redirect to the source's target.
+    pub fn take_redirect(&mut self, r: &ComparedRedirect, target: &str) -> Result<()> {
+        let c = &mut self.changes;
+        let old = RedirectRow::load(c.tx, r.uid)?.filter(|o| {
+            let same_target = match &r.target {
+                Target::Headword(h) => o.target.as_ref() == Some(h),
+                Target::Entry(u) => o.target_uid == Some(u.simple()),
+            };
+            o.deleted_at.is_none() && o.key == r.key && same_target
+        });
+        let mut row = old.ok_or_else(|| Error::Outdated(format!("the redirect {:?} was changed", r.key)))?;
+        c.remember(Kind::Redirect, r.uid, Some(json(&row)))?;
+        row.set_target(&Target::Headword(target.into()));
+        row.updated_at = c.now;
+        row.store(c.tx, r.uid, c.keys)?;
+        c.built = true;
+        Ok(())
+    }
+}
+
+impl Bulk<'_> {
+    /// Records the import that makes the project and returns its id.
+    pub fn import(&self, about: &ImportInfo) -> Result<i64> {
+        about.insert(self.tx, None, self.body, self.now)
     }
 
     /// Adds entries of an import.
@@ -560,7 +914,14 @@ struct EntryRow {
     body_hash: [u8; 8],
     updated_at: i64,
     deleted_at: Option<i64>,
+    /// Only for a row that undoing removed, because its origins go with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    origins: Vec<OriginRow>,
 }
+
+/// A row of `entry_origin`, without the entry: import, record, headword and hash.
+#[derive(Serialize, Deserialize, Clone)]
+struct OriginRow(i64, i64, String, #[serde(with = "hash_hex")] [u8; 8]);
 
 /// A row of `redirect`, likewise.
 #[derive(Serialize, Deserialize, Clone)]
@@ -587,7 +948,7 @@ mod hash_hex {
 
 impl EntryRow {
     fn load(c: &Connection, uid: Uuid) -> Result<Option<EntryRow>> {
-        let row = |r: &Row| Ok(EntryRow { id: r.get(0)?, headword: r.get(1)?, seq: r.get(2)?, status: r.get(3)?, body_hash: r.get(4)?, updated_at: r.get(5)?, deleted_at: r.get(6)? });
+        let row = |r: &Row| Ok(EntryRow { id: r.get(0)?, headword: r.get(1)?, seq: r.get(2)?, status: r.get(3)?, body_hash: r.get(4)?, updated_at: r.get(5)?, deleted_at: r.get(6)?, origins: Vec::new() });
         Ok(c.prepare_cached("SELECT id, headword, seq, status, body_hash, updated_at, deleted_at FROM entry WHERE uid = ?1")?.query_row([uid.as_bytes()], row).optional()?)
     }
 
@@ -597,6 +958,21 @@ impl EntryRow {
              ON CONFLICT (uid) DO UPDATE SET headword = ?3, norm_key = ?4, seq = ?5, status = ?6, body_hash = ?7, updated_at = ?8, deleted_at = ?9",
         )?
         .execute(params![self.id, uid.as_bytes(), self.headword, keys.normalize(&self.headword), self.seq, self.status, self.body_hash, self.updated_at, self.deleted_at])?;
+        Ok(())
+    }
+
+    /// Before the row is removed.
+    fn load_origins(&mut self, c: &Connection) -> Result<()> {
+        let mut s = c.prepare_cached("SELECT import_id, record, headword, body_hash FROM entry_origin WHERE entry_id = ?1")?;
+        self.origins = s.query_map([self.id], |r| Ok(OriginRow(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(())
+    }
+
+    /// After a removed row is back.
+    fn store_origins(&self, c: &Connection) -> Result<()> {
+        for o in &self.origins {
+            c.prepare_cached("INSERT INTO entry_origin (entry_id, import_id, record, headword, body_hash) VALUES (?1, ?2, ?3, ?4, ?5)")?.execute(params![self.id, o.0, o.1, o.2, o.3])?;
+        }
         Ok(())
     }
 }
@@ -644,7 +1020,20 @@ struct Changes<'a> {
     built: bool,
 }
 
-impl Changes<'_> {
+impl<'a> Changes<'a> {
+    /// Starts a new step. A new change ends what could be redone.
+    fn begin(tx: &'a Transaction<'a>, label: &str, keys: &'a NormProfile, body: &'a BodyRules) -> Result<Changes<'a>> {
+        const UNDONE: &str = "SELECT id FROM import WHERE set_id IN (SELECT id FROM change_set WHERE undone = 1)";
+        if tx.query_row(&format!("SELECT EXISTS ({UNDONE})"), [], |r| r.get(0))? {
+            tx.execute(&format!("DELETE FROM entry_origin WHERE import_id IN ({UNDONE})"), [])?;
+            tx.execute(&format!("DELETE FROM import WHERE id IN ({UNDONE})"), [])?;
+        }
+        tx.execute("DELETE FROM change_set WHERE undone = 1", [])?;
+        let now = now_ms();
+        tx.execute("INSERT INTO change_set (label, at) VALUES (?1, ?2)", params![label, now])?;
+        Ok(Changes { set: tx.last_insert_rowid(), tx, keys, body, now, seen: HashMap::new(), built: false })
+    }
+
     fn edit(&mut self, e: &Edit) -> Result<()> {
         match e {
             Edit::AddEntry { uid, headword, text, status } => {
@@ -652,11 +1041,7 @@ impl Changes<'_> {
                 if self.seen.contains_key(&(Kind::Entry, *uid)) || EntryRow::load(self.tx, *uid)?.is_some() {
                     return Err(Error::Invalid(format!("there already is an entry {uid}")));
                 }
-                self.remember(Kind::Entry, *uid, None)?;
-                let row = EntryRow { id: self.next_id("entry")?, headword: headword.clone(), seq: self.last_seq(headword)?, status: *status as i64, body_hash: self.body.hash(text), updated_at: self.now, deleted_at: None };
-                row.store(self.tx, *uid, self.keys)?;
-                Text::encode(text).store(self.tx, row.id)?;
-                self.built = true;
+                self.add(*uid, headword, Ready::new(text, self.body), *status)?;
             }
             Edit::SetText { uid, text } => {
                 let mut row = self.live(*uid)?;
@@ -746,6 +1131,16 @@ impl Changes<'_> {
         Ok(())
     }
 
+    /// Adds an entry as the last of its headword and returns its row's id.
+    fn add(&mut self, uid: Uuid, headword: &str, t: Ready, status: EntryStatus) -> Result<i64> {
+        self.remember(Kind::Entry, uid, None)?;
+        let row = EntryRow { id: self.next_id("entry")?, headword: headword.into(), seq: self.last_seq(headword)?, status: status as i64, body_hash: t.hash, updated_at: self.now, deleted_at: None, origins: Vec::new() };
+        row.store(self.tx, uid, self.keys)?;
+        t.text.store(self.tx, row.id)?;
+        self.built = true;
+        Ok(row.id)
+    }
+
     fn reorder(&mut self, headword: &str, order: &[Uuid]) -> Result<()> {
         let mut now = Vec::new();
         for u in self.tx.prepare_cached("SELECT uid FROM entry WHERE headword = ?1 AND deleted_at IS NULL ORDER BY seq")?.query_map([headword], |r| uid_at(r, 0))? {
@@ -826,7 +1221,7 @@ impl Changes<'_> {
 }
 
 /// Swaps every item of a change set with its row. Returns whether that reaches the built file.
-fn swap_set(tx: &Transaction, set: i64, keys: &NormProfile, body: &BodyRules) -> Result<bool> {
+fn swap_set(tx: &Transaction, set: i64, keys: &NormProfile, body: &BodyRules, job: &dyn Job) -> Result<bool> {
     // An item may bring back an entry after the redirect that leads to it.
     tx.pragma_update(None, "defer_foreign_keys", true)?;
     let mut entries: Vec<(i64, Uuid, Option<EntryRow>, Option<EntryRow>)> = Vec::new();
@@ -835,6 +1230,7 @@ fn swap_set(tx: &Transaction, set: i64, keys: &NormProfile, body: &BodyRules) ->
         let mut s = tx.prepare("SELECT ord, kind, uid, row FROM change_item WHERE set_id = ?1 ORDER BY ord")?;
         let mut rows = s.query([set])?;
         while let Some(r) = rows.next()? {
+            check(job)?;
             let (ord, uid, row): (i64, _, Option<String>) = (r.get(0)?, uid_at(r, 2)?, r.get(3)?);
             match r.get::<_, i64>(1)? {
                 0 => entries.push((ord, uid, history(row)?, EntryRow::load(tx, uid)?)),
@@ -843,8 +1239,10 @@ fn swap_set(tx: &Transaction, set: i64, keys: &NormProfile, body: &BodyRules) ->
             }
         }
     }
-    let mut built = !redirects.is_empty();
+    let mut m = Meter::new(job, Phase::Write, Some((entries.len() + redirects.len()) as u64))?;
+    let mut built = redirects.iter().flat_map(|r| [&r.2, &r.3]).flatten().any(|r| r.deleted_at.is_none());
     for (ord, uid, other, now) in redirects {
+        m.add(1)?;
         match &other {
             Some(o) => o.store(tx, uid, keys)?,
             None => drop(tx.execute("DELETE FROM redirect WHERE uid = ?1", [uid.as_bytes()])?),
@@ -854,7 +1252,8 @@ fn swap_set(tx: &Transaction, set: i64, keys: &NormProfile, body: &BodyRules) ->
     for row in entries.iter().filter_map(|e| e.3.as_ref()) {
         lift(tx, row.id)?;
     }
-    for (ord, uid, other, now) in entries {
+    for (ord, uid, other, mut now) in entries {
+        m.add(1)?;
         let mut text: Option<Text> = tx.prepare_cached("SELECT codec, body FROM change_item WHERE set_id = ?1 AND ord = ?2 AND codec IS NOT NULL")?.query_row([set, ord], read_text).optional()?;
         let keep = other.as_ref().is_some_and(|o| o.deleted_at.is_none()) && text.is_none();
         // The text the row has now, if the swap takes it away.
@@ -863,7 +1262,8 @@ fn swap_set(tx: &Transaction, set: i64, keys: &NormProfile, body: &BodyRules) ->
             _ => None,
         };
         let place = |r: &EntryRow| (r.headword.clone(), r.seq, r.deleted_at);
-        built |= !keep || other.as_ref().map(place) != now.as_ref().map(place);
+        let live = [&other, &now].into_iter().flatten().any(|r| r.deleted_at.is_none());
+        built |= live && (!keep || other.as_ref().map(place) != now.as_ref().map(place));
         match other {
             Some(mut o) => {
                 if let Some(t) = &text {
@@ -873,17 +1273,26 @@ fn swap_set(tx: &Transaction, set: i64, keys: &NormProfile, body: &BodyRules) ->
                     o.body_hash = now.as_ref().filter(|n| n.deleted_at.is_none()).ok_or_else(|| Error::Corrupt(format!("the history has no text for entry {uid}")))?.body_hash;
                 }
                 o.store(tx, uid, keys)?;
+                if now.is_none() {
+                    o.store_origins(tx)?;
+                }
                 match text.take() {
                     Some(t) => t.store(tx, o.id)?,
                     None if keep => {}
                     None => drop(tx.execute("DELETE FROM entry_body WHERE entry_id = ?1", [o.id])?),
                 }
             }
-            None => drop(tx.execute("DELETE FROM entry WHERE uid = ?1", [uid.as_bytes()])?),
+            None => {
+                if let Some(n) = &mut now {
+                    n.load_origins(tx)?;
+                }
+                tx.prepare_cached("DELETE FROM entry WHERE uid = ?1")?.execute([uid.as_bytes()])?;
+            }
         }
         let (codec, data) = old.map_or((None, None), |t| (Some(t.codec), Some(t.data)));
         tx.prepare_cached("UPDATE change_item SET row = ?3, codec = ?4, body = ?5 WHERE set_id = ?1 AND ord = ?2")?.execute(params![set, ord, now.as_ref().map(json), codec, data])?;
     }
+    m.finish();
     Ok(built)
 }
 

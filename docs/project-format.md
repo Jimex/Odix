@@ -92,7 +92,7 @@ SQLite, one database for each project. `application_id` marks the file and `user
 
 ```sql
 PRAGMA application_id = 0x4F445850;  -- "ODXP"
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 -- project_id, revision, modified, key_rules, body_rules
 CREATE TABLE info (
@@ -144,7 +144,11 @@ CREATE TABLE import (
   source_note TEXT NOT NULL,             -- JSON for META "source"
   body_rules  TEXT NOT NULL,             -- the rules of the hashes in entry_origin
   tool        TEXT NOT NULL,
-  at          INTEGER NOT NULL
+  at          INTEGER NOT NULL,
+  follows     INTEGER REFERENCES import (id),     -- the import this is a newer version of
+  set_id      INTEGER REFERENCES change_set (id), -- its undo step; NULL: it made the project
+  header      TEXT,                      -- what was cut from the entries
+  footer      TEXT
 ) STRICT;
 CREATE TABLE import_file (               -- the files the records were read from
   import_id INTEGER NOT NULL REFERENCES import (id) ON DELETE CASCADE,
@@ -157,7 +161,7 @@ CREATE TABLE import_file (               -- the files the records were read from
 CREATE TABLE entry_origin (
   entry_id  INTEGER NOT NULL REFERENCES entry (id) ON DELETE CASCADE,
   import_id INTEGER NOT NULL REFERENCES import (id),
-  record    INTEGER NOT NULL,            -- number in the import, across its files
+  record    INTEGER NOT NULL,            -- number in the import, across its files; -1: see "Origins"
   headword  TEXT NOT NULL,               -- as it was then
   body_hash BLOB NOT NULL CHECK (length(body_hash) = 8),      -- as it was then
   PRIMARY KEY (entry_id, import_id, record)
@@ -202,6 +206,7 @@ The builder sorts entries by normalized key, then by the bytes of the headword. 
 | Import | 0, 1, 2 … within each headword, in record order |
 | Add | One more than the highest `seq` of the headword's live entries, or 0 |
 | Delete | Its row keeps `seq` but no longer counts; the others stay as they are |
+| Import into a project | As Add. An entry that gets another text keeps its `seq`. |
 | Rename | Goes last under the new headword, as if added there. The old headword keeps its gap. |
 | Reorder | All live entries of the headword are numbered again from 0 |
 | Undo, redo | Exactly the earlier values |
@@ -253,7 +258,20 @@ For anything but `html`, a program computes `base_hash` with `odix-core` when it
 
 Each save is one change set. An item holds the *other* state of a row: the state before the change or, once undone, the state after it. Undo and redo are the same step: swap the item with the row and turn `undone` over. `norm_key` isn't in the item, and a text that comes back is hashed again, because the rules may have changed since. Sets are undone from the newest back, and a new change after an undo removes the undone sets.
 
-Templates, media and the manifest are plain files, so this history doesn't cover them. [Snapshots](#snapshots) hold the templates and the manifest, but not the media. An import isn't a change set either: it makes a new project.
+Templates, media and the manifest are plain files, so this history doesn't cover them. [Snapshots](#snapshots) hold the templates and the manifest, but not the media. The import that makes a project isn't a change set. One [into a project that already has entries](#importing-into-a-project) is: a single step.
+
+A row that undoing removes takes its origins with it. They are kept in the item (`origins`), so that redo brings them back. When a new change removes the undone sets, the imports made by them go too, with their origins.
+
+### Origins
+
+`entry_origin` says what an entry was when it was imported: the record, the headword and the hash of the text. The next version of the source is compared with it.
+
+- **The base** of an entry is its newest origin among one import and those it `follows`, leaving out imports whose step is undone.
+- **Origins are written again only for headwords where something is different:** a text, the order of the records, or which entries there are. Then all entries of that headword that the source still has get one. So an entry whose origin is older than the others' wasn't in the last version.
+- **`record` -1** means that from this import on the entry isn't compared with the source any more, because the source's text was added beside it.
+- **A record left out** of a newer version is a deleted entry without text that has an origin, and a redirect left out is a deleted redirect. So they aren't offered again.
+- **Hashes made by other body rules** (`import.body_rules`) say nothing about the present texts. The base is then unknown.
+- `header`, `footer` and `head_tags` in `options` say what was cut from the entries. They are empty when nothing was, and `header` and `footer` are NULL in imports of format 1. `"partial": true` in `options` says that only a part of the source was taken, without remembering the rest.
 
 ### Not in the database
 
@@ -321,7 +339,8 @@ example-shared/
 - **One writer.** Opening for writing takes an operating system lock on `.work/lock`. A second window opens the project read-only. The lock ends with its process, so a crash leaves nothing to clean up.
 - **Building doesn't need that lock,** so `odix-cli` can build a project that is open in Studio.
 - **WAL mode** with foreign keys on. A copy of the folder is only complete when the project is closed; an editor copies an open one with `VACUUM INTO`. Network folders aren't supported, because WAL doesn't work on them.
-- **A newer database format** is refused. An older one is copied to `backups/` and then changed in one transaction.
+- **A newer database format** is refused. An older one can be read, compared and built as it is. When it is opened for writing, a snapshot that is kept is made first, and then the database is changed in one transaction. Programs that know only the older format refuse the changed project, but going back to an older snapshot always works.
+- **Format 2** added `follows`, `set_id`, `header` and `footer` to `import`.
 
 ## Snapshots
 
@@ -350,7 +369,63 @@ Templates are found once, here, and are then the author's. A later build doesn't
 
 Compact HTML keeps its markers and style table unless the import is told to expand them.
 
-A failed or cancelled import leaves no project behind. Importing into an existing project isn't part of version 1, but the origins it will need are recorded from the start.
+A failed or cancelled import leaves no project behind.
+
+## Importing into a project
+
+`project update` brings entries and redirects from an MDX file or source text into a project that already has some. The author says what the source is: **a newer version** of an earlier import, or **another dictionary**. `.odix` files, patches and media follow later; [import-into-project.md](import-into-project.md) is the plan for them.
+
+First the source is compared, which changes nothing. Then the differences are taken as chosen, all in one step.
+
+### Pairs
+
+An entry counts under the headword it had when it was imported, so one that was renamed or deleted is still found. Within a headword:
+
+1. A record and an entry with the same text belong together: the text as it was imported, or as it is now.
+2. If the source has as many other records as there are other entries that its last version had, they are paired in order.
+3. If not, they are paired in order as far as it goes, but **unsure**, which is always a conflict.
+
+An entry without an origin in this source is only looked at in step 1, by its present headword.
+
+### Groups
+
+| Group | How it is recognised | Preselected |
+|---|---|---|
+| Same | The source has what the project has | Nothing to do |
+| Changed in the source | The author didn't change it | Take the source's text |
+| Changed here | The source didn't change it | Keep |
+| Conflict | Both changed it; the base isn't known; the pair is unsure; or the source's text doesn't fit into the project (below) | Keep, or leave out |
+| New | No entry has this headword | Add |
+| Headword exists | A new record beside entries it isn't paired with | Another dictionary: add. Newer version: leave out. |
+| Deleted here | The author deleted it, or left it out before | Stays deleted |
+| Gone | The source doesn't have it any more | Keep |
+
+- **Taking a text replaces only the text:** headword, order and `uid` stay.
+- **After only a part of a dictionary was taken,** a new record can't be told from one that was left out, so it isn't preselected.
+- **A source with the same text as an entry the author wrote** doesn't make that entry its own.
+- **Added beside a conflict,** the new entry belongs to the source from then on, and the author's doesn't.
+
+Redirects have no origins. The source's are compared as pairs of key and target: one the project has is the same, one the author deleted stays deleted, and one whose key leads elsewhere here is a conflict. Others are added; after a part of a dictionary was taken, only those that lead to an entry the project has.
+
+### The shared markup
+
+A new version must lose exactly what the first import cut off, or every entry looks changed. What was noted at the import, the project's `templates/`, what all entries of the new source share, and nothing are tried on up to about 20,000 entries. The way that makes the most of them equal to their base is used for all.
+
+- An entry that lacks the header or footer keeps its whole text and is a conflict.
+- Leading style and script tags are cut off when the page head has the same or the earlier import cut them off. Others stay in the entry, with a warning.
+- **Another dictionary's header and footer stay in its entries** (a program can offer to cut them off). Its leading style and script tags are cut off, and those the page head doesn't have are listed: adding them would change all of the project's entries.
+
+### Content types
+
+Compact HTML keeps its markers when the project has the same styles; otherwise they are expanded with the source's styles. HTML in a compact project is a conflict where it holds something that reads as a marker. HTML, Markdown and text can't be mixed.
+
+### Writing
+
+1. If the disk hasn't enough space for a snapshot and the new texts, the import stops.
+2. A snapshot is made.
+3. All changes are made in one transaction, as the undo step "Import *file*". An entry that isn't what the comparison saw stops it, and nothing is written.
+
+If there is nothing to change, nothing is written, not even the import. Comparing keeps the source's texts in `.work/compare-<id>.tmp`.
 
 ## Building
 
@@ -378,7 +453,7 @@ The pipeline gets a `Source` with the entries in list order, as built text, then
 |---|---|
 | Title, languages, key rules, `custom`, `uuid`, `created` | The manifest |
 | `modified` | `info.modified` |
-| `source` | The import's note, as `convert` writes it. Without an import, only that the templates were given. |
+| `source` | The note of the import that made the project, or of the newest version of its source, as `convert` writes it. Without an import, only that the templates were given. |
 | Templates | `templates/`, always as given templates, also when there are none |
 | Resources | The ZIP packed in the snapshot |
 | USER section | `user/` |
@@ -414,11 +489,15 @@ The next build deletes a leftover `.new` and `.old-…`, which is safe because i
 
 ```text
 odix-cli project import <x.mdx | source.txt…> <folder> [--expand-compact]
+odix-cli project update <x.odixproj> <x.mdx | source.txt…> (--newer[=import] | --other) [--dry-run] [--json]
+    [--conflicts keep|take|beside] [--gone keep|delete] [--review]
 odix-cli project build <x.odixproj> [--profile release] [-o folder]
 odix-cli project check <x.odixproj>
 odix-cli project info <x.odixproj> [--json]
 odix-cli solution build <x.odixsln> [--profile release]
 ```
+
+`update` takes what is preselected, except as the options say, and lists the conflicts. `--newer` follows what the project was made from, or the import with that number, and always its newest version.
 
 `build` prints the paths of the new files, and `info` those of each profile's current generation and of the libraries. `check` changes nothing, and fails when it finds a problem:
 
@@ -465,7 +544,7 @@ All it needs from a project is `project_id` and the manifest's path, and both ex
 - "Build All" builds the projects marked for it one after another, in the list's order, each as it is built alone. One that is missing or has no such profile fails. `on_error` says whether the rest is still built (`continue`) or not (`stop`). Cancelling stops it in any case; what was built before stays.
 - Removing a group moves what was in it to the group around it.
 - A [library](#shared-libraries) is listed with its `library_id`, `"kind": "library"` and `"build_all": false`. Versions without libraries would otherwise try to build it. Build All ignores it whatever that field says. Projects find their libraries by their own links, so the list is only for the author's overview, and removing a library from it changes no project.
-- Later features between projects, such as composite dictionaries, are declared in the project that uses them, with an entry in `requires`.
+- Later features between projects are declared in the project that uses them, with an entry in `requires`.
 
 ## Crates
 
@@ -524,6 +603,15 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - Random adds, deletes, renames and reorders, each undone and redone, restore the exact rows.
 - Reversing the entries of one headword changes the built file's order and nothing else about them.
 
+**Importing into a project**
+- The same source again changes nothing, not even the revision; also after the templates were changed, and with a new entry that lacks the shared header.
+- Each group with each choice; entries of one headword that were changed, moved, added or left out on either side.
+- Random edits, then random newer sources, several times over: no text of the author is lost, nothing settled is asked again, and undo and redo restore the exact rows, origins too.
+- A project nobody edited, with everything taken, has the same texts for each headword as a new import of that source.
+- After a part of another dictionary was taken, its next version preselects nothing that was left out.
+- Comparing, importing, undoing and redoing, cancelled at every check, leave the database as it was.
+- A project of format 1 is read, compared, built, changed, and brought back from its old snapshot.
+
 **The rest**
 - Redirects that lead nowhere survive an import and are reported.
 - Unknown manifest fields, and missing projects in a Solution, survive a save.
@@ -537,11 +625,10 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 2. **A mixed pair outside the project.** If someone copies the `.odix` of one build and the ZIP of another, nothing notices, because the ZIP's comment holds only the dictionary's UUID, which stays the same. Marking each build would need a change to the `.odix` specification.
 3. **`source` for a project that wasn't imported.** `META` `source` comes from an import. A project started from nothing writes only `"templates": "given"` there. Whether it should also name the program that made it isn't decided; no command creates one yet.
 4. **Making a copy a separate dictionary** changes `project_id` in both the manifest and the database. A crash between the two leaves a project that is refused. How an editor recovers must be decided with that feature.
-5. **Origins across versions of the body rules.** Hashes from different rules can't be compared. How a later import into an existing project treats such entries must be decided with that feature.
 
 ## Left for later
 
-- Importing into an existing project, `.odix` files and DictTango edits as import sources.
+- `.odix` files and DictTango edits as import sources, and media when importing into a project ([the plan](import-into-project.md)).
 - Page entries: the format has them, but the pipeline doesn't write them yet.
 - A text form of the entries for Git, project packages.
 - Shared templates and numbered styles, libraries that use others, and commands that make or link a library.

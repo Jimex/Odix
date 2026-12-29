@@ -36,6 +36,11 @@ fn next_marker(b: &[u8], from: usize) -> Option<(usize, usize, u32)> {
     None
 }
 
+/// Whether a text has something that compact HTML reads as a style marker.
+pub fn has_marker(body: &str) -> bool {
+    next_marker(body.as_bytes(), 0).is_some()
+}
+
 /// Expands compact HTML style markers, matching MDict: text before the first
 /// marker is unchanged; each later piece becomes opening + piece + closing,
 /// with a trailing line break moved after the closing string.

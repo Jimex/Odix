@@ -79,6 +79,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli res extract <x.mdd or x.zip…> -o folder [--force]` | Extracts into a folder. Names with `..`, a drive or a leading slash are left out; files already there are skipped unless `--force`. |
 | `odix-cli res verify <x.mdd or x.zip…> [--for x.odix]` | Reads every file (ZIP CRCs are checked) and checks the ZIP's UUID comment. |
 | `odix-cli project import <x.mdx or source.txt…> <folder>` | Makes a [dictionary project](#dictionary-projects) from an MDX file or MDict source text, in a new or empty folder. `--expand-compact` expands compact HTML markers. |
+| `odix-cli project update <x.odixproj> <x.mdx or source.txt…> (--newer[=import] \| --other)` | Imports a newer version of a project's source, or another dictionary, into the project. What you changed or deleted stays. `--dry-run` only shows what would change, `--json` prints all of it. `--conflicts take` or `beside` and `--gone delete` change what is done, and `--review` marks the entries. |
 | `odix-cli project build <x.odixproj> [--profile name] [-o folder]` | Builds a project into a new folder `build/<profile>/<number>`, or into the folder given with `-o`, which must not exist yet. |
 | `odix-cli project check <x.odixproj>` | Reports redirects that lead nowhere or in circles, media that are linked but missing, shared libraries that can't be used, and headwords no lookup can find. |
 | `odix-cli project info <x.odixproj> [--json]` | A project's settings, its counts, where it came from, and the paths of its libraries and newest builds. |
@@ -150,6 +151,17 @@ odix-cli project build example/example.odixproj --profile release
 ```
 
 A new project has two profiles: `draft`, the default, is quick and has no full-text index; `release` compresses more, has the index and checks the result. Each build goes to a new numbered folder, and the highest number is the current build.
+
+When the source gets a newer version, `project update` brings it into the project:
+
+```sh
+odix-cli project update example/example.odixproj example-2027.mdx --newer --dry-run
+odix-cli project update example/example.odixproj example-2027.mdx --newer
+```
+
+Entries that only the source changed get the new text, and new ones are added. Entries you changed, deleted or renamed stay as you left them; where both sides changed one, yours is kept and the entry is listed as a conflict. A snapshot is made first, and ODIX Studio can undo the import in one step. With `--other`, the entries of another dictionary are added. Media aren't imported yet. See [Importing into a project](docs/project-format.md#importing-into-a-project).
+
+A project that was made by an older version is changed to the present database format when it is first opened for writing, after a copy was made in its `backups` folder. Older versions can't open it after that.
 
 Media that several dictionaries use, such as a stylesheet or fonts, can be in one shared library (`.odixlib`). A project names it in its settings, and each build packs its files as they are then. See [Shared libraries](docs/project-format.md#shared-libraries). An unchanged project always gives the same bytes. A Solution (`.odixsln`) is a list of projects, and `solution build` builds those marked for it, with the profile it names. [docs/project-format.md](docs/project-format.md) describes the format.
 

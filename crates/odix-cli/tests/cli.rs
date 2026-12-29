@@ -738,6 +738,40 @@ fn merge_json_lines() {
     ok(&["verify", s(&other)]);
 }
 
+/// A newer source and another dictionary go into a project.
+#[test]
+fn project_update() {
+    let dir = tempdir::Dir::new("cli-update");
+    let source = |name: &str, records: &[(&str, &str)]| {
+        let f = dir.path().join(name);
+        std::fs::write(&f, records.iter().map(|(k, t)| format!("{k}\n{t}\n</>\n")).collect::<String>()).unwrap();
+        f
+    };
+    let v1 = source("v1.txt", &[("ant", "<p>one</p>"), ("bee", "<p>two</p>"), ("cat", "<p>three</p>"), ("ants", "@@@LINK=ant")]);
+    let v2 = source("v2.txt", &[("ant", "<p>1</p>"), ("bee", "<p>two</p>"), ("dog", "<p>four</p>"), ("ants", "@@@LINK=bee")]);
+    let other = source("other.txt", &[("ant", "<i>insect</i>"), ("yak", "<i>hairy</i>")]);
+    std::fs::write(dir.path().join("other.css"), "").unwrap();
+    let p = dir.path().join("p");
+    ok(&["project", "import", s(&v1), s(&p)]);
+    let m = p.join("v1.odixproj");
+
+    assert!(fails(&["project", "update", s(&m), s(&v2)]).contains("--newer"));
+    let out = ok(&["project", "update", s(&m), s(&v2), "--newer", "--dry-run"]);
+    assert!(out.contains("1 changed in the source: taken") && out.contains("1 new: added") && out.contains("1 not in the source any more: kept") && out.contains("ants → bee: leads to ant here") && out.contains("Nothing was changed"), "{out}");
+    let info = || -> serde_json::Value { serde_json::from_str(&ok(&["project", "info", s(&m), "--json"])).unwrap() };
+    assert_eq!((info()["revision"].as_u64(), info()["entries"].as_u64()), (Some(0), Some(3)));
+
+    let j: serde_json::Value = serde_json::from_str(&ok(&["project", "update", s(&m), s(&v2), "--newer=1", "--gone", "delete", "--conflicts", "take", "--json"])).unwrap();
+    assert_eq!((j["entries"]["new"].as_u64(), j["entries"]["gone"].as_u64(), j["done"]["deleted"].as_u64(), j["done"]["redirects_changed"].as_u64(), j["done"]["number"].as_i64()), (Some(1), Some(1), Some(1), Some(1), Some(2)), "{j}");
+    let out = ok(&["project", "update", s(&m), s(&v2), "--newer"]);
+    assert!(out.contains("were imported before, as import 2") && out.contains("There was nothing to change."), "{out}");
+    let out = ok(&["project", "update", s(&m), s(&other), "--other", "--review"]);
+    assert!(out.contains("1 new, for headwords that are already here: added beside them") && out.contains("Import 3: 2 added"), "{out}");
+    let out = ok(&["project", "info", s(&m)]);
+    assert!(out.contains("import 2   v2.txt by odix") && out.contains("newer version of import 1") && out.contains("import 3   other.txt"), "{out}");
+    assert!(fails(&["project", "update", s(&m), s(&v2), "--newer=7"]).contains("no import 7"));
+}
+
 /// A dictionary goes from source text to a project, is checked, built twice and shown.
 #[test]
 fn project_import_check_build_info() {

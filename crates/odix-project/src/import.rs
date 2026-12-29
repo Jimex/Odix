@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use odix_core::{CaseFold, ContentType};
-use odix_tools::convert::{prepare, source_casefold, source_note, Link, MdxSource, Options, Report, Source};
+use odix_core::render::Templates;
+use odix_tools::convert::{page_head_keys, prepare, source_casefold, source_note, Link, MdxSource, Options, Report, Source};
 use odix_tools::export::{sidecar, SourceMeta};
 use odix_tools::job::{self, Job, Meter, Phase};
 use odix_tools::resources::{self, ResReport};
@@ -12,7 +13,7 @@ use odix_tools::source_text::TextSource;
 use odix_tools::{templates, user_data};
 use sha2::{Digest, Sha256};
 
-use crate::db::{Database, ImportFile, NewEntry};
+use crate::db::{Cut, Database, ImportFile, ImportInfo, NewEntry};
 use crate::error::{At, Error, Result};
 use crate::manifest::{as_file_name, Manifest, Resource, ResourceKind};
 use crate::project::{in_new_folder, lock, Project};
@@ -49,35 +50,14 @@ pub struct ImportReport {
 /// Media are taken from beside the first file as `convert` does. So is a `<name>.user` folder and,
 /// for source text, what `export` writes: `<name>.meta.json` and `<name>.templates`.
 pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn Job) -> Result<(Project, ImportReport)> {
-    let is_mdx = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mdx"));
-    let first = match files {
-        [] => return Err(Error::Invalid("there is nothing to import".into())),
-        [f] => f,
-        [f, ..] if !files.iter().any(is_mdx) => f,
-        _ => return Err(Error::Invalid("an MDX file is imported alone".into())),
-    };
-    let mdx = is_mdx(first);
-    let mut rep = ImportReport::default();
-    let origins = files.iter().map(|f| hash_file(f, job)).collect::<Result<Vec<_>>>()?;
-    let stem = first.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-
-    let mut o = Options { expand_compact: opts.expand_compact, ..Default::default() };
-    let mut settings = None;
-    let src: Box<dyn Source> = if mdx {
-        Box::new(MdxSource::open(first)?)
-    } else {
-        let mut take = |ext, exists: fn(&Path) -> bool| Some(sidecar(first, ext)).filter(|p| exists(p)).inspect(|p| rep.found.push(p.clone()));
-        let meta = match take("meta.json", Path::is_file) {
-            Some(p) => SourceMeta::read(&p)?,
-            None => SourceMeta { title: stem.clone(), ..plain_settings() },
-        };
-        o.given_templates = take("templates", Path::is_dir).map(|d| templates::read_dir(&d)).transpose()?;
-        let src = TextSource::open(files, meta.to_header())?;
-        rep.warnings.extend(src.warnings.iter().cloned());
-        settings = Some(meta);
-        Box::new(src)
-    };
-    let user = Some(first.with_extension("user")).filter(|p| p.is_dir()).inspect(|p| rep.found.push(p.clone()));
+    let Opened { src, kind, files: origins, settings, given, mut found, warnings } = open_source(files, job)?;
+    let first = &files[0];
+    let stem = stem(first);
+    let mut rep = ImportReport { warnings, ..Default::default() };
+    let was_given = given.is_some();
+    let o = Options { expand_compact: opts.expand_compact, given_templates: given, ..Default::default() };
+    let user = Some(first.with_extension("user")).filter(|p| p.is_dir()).inspect(|p| found.push(p.clone()));
+    rep.found = found;
 
     let project = in_new_folder(folder, |folder| {
         let lock = lock(folder)?;
@@ -105,8 +85,9 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
         std::fs::create_dir_all(&data).at(&data)?;
         let db = Database::create_filled(&data.join("project.db"), m.project_id, m.dictionary.key_rules(), body.clone(), |bulk| {
             rep.redirects = prepared.links.iter().flatten().count();
-            let options = serde_json::json!({ "expand_compact": opts.expand_compact });
-            let id = bulk.import(if mdx { "mdx" } else { "text" }, &options, &source_note(src, rep.redirects), &origins)?;
+            let cut = if was_given { Cut::default() } else { cut_of(&prepared.templates) };
+            let options = [("expand_compact".to_owned(), opts.expand_compact.into())].into_iter().collect();
+            let id = bulk.import(&ImportInfo { kind, options, source_note: &source_note(src, rep.redirects), files: &origins, follows: None, cut: &cut })?;
             let mut meter = Meter::new(job, Phase::Write, Some(src.len() as u64))?;
             let mut last: HashMap<&str, i64> = HashMap::new();
             let (mut batch, mut bytes) = (Vec::new(), 0);
@@ -168,6 +149,54 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
         Project::finish(folder, m, db, lock)
     })?;
     Ok((project, rep))
+}
+
+/// A source and what comes with it.
+pub(crate) struct Opened {
+    pub src: Box<dyn Source>,
+    /// `mdx` or `text`.
+    pub kind: &'static str,
+    pub files: Vec<ImportFile>,
+    /// For source text: its settings, or the usual ones.
+    settings: Option<SourceMeta>,
+    /// Its entries come without this markup.
+    pub given: Option<Templates>,
+    pub found: Vec<PathBuf>,
+    pub warnings: Vec<String>,
+}
+
+/// Opens one MDX file, or source texts with what `export` writes beside the first.
+pub(crate) fn open_source(files: &[PathBuf], job: &dyn Job) -> Result<Opened> {
+    let is_mdx = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mdx"));
+    let first = match files {
+        [] => return Err(Error::Invalid("there is nothing to import".into())),
+        [f] => f,
+        [f, ..] if !files.iter().any(is_mdx) => f,
+        _ => return Err(Error::Invalid("an MDX file is imported alone".into())),
+    };
+    let hashes = files.iter().map(|f| hash_file(f, job)).collect::<Result<Vec<_>>>()?;
+    if is_mdx(first) {
+        return Ok(Opened { src: Box::new(MdxSource::open(first)?), kind: "mdx", files: hashes, settings: None, given: None, found: Vec::new(), warnings: Vec::new() });
+    }
+    let mut found = Vec::new();
+    let mut take = |ext, exists: fn(&Path) -> bool| Some(sidecar(first, ext)).filter(|p| exists(p)).inspect(|p| found.push(p.clone()));
+    let meta = match take("meta.json", Path::is_file) {
+        Some(p) => SourceMeta::read(&p)?,
+        None => SourceMeta { title: stem(first), ..plain_settings() },
+    };
+    let given = take("templates", Path::is_dir).map(|d| templates::read_dir(&d)).transpose()?;
+    let src = TextSource::open(files, meta.to_header())?;
+    let warnings = src.warnings.clone();
+    Ok(Opened { src: Box::new(src), kind: "text", files: hashes, settings: Some(meta), given, found, warnings })
+}
+
+fn stem(p: &Path) -> String {
+    p.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// What [`prepare`] left out of the entries when it found these templates in them.
+pub(crate) fn cut_of(t: &Templates) -> Cut {
+    Cut { header: t.entry_header.clone(), footer: t.entry_footer.clone(), head_tags: page_head_keys(&t.page_head) }
 }
 
 /// The settings of a source text that comes without any, as in `odix-cli build`.

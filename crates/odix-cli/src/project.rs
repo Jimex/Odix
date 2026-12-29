@@ -10,7 +10,8 @@ use odix_project::import::{import, ImportOptions};
 use odix_project::library::LibraryFile;
 use odix_project::manifest::ResourceKind;
 use odix_project::path::resolve;
-use odix_project::{media, Mode, Project};
+use odix_project::update::{compare, Choice, Comparison, Group, Item, Reason, Relation, Updated};
+use odix_project::{media, Mode, Project, Target};
 use odix_tools::job::NoJob;
 
 use crate::mb;
@@ -25,6 +26,11 @@ pub struct Args {
 enum Command {
     /// Make a project from an MDX file or MDict source text, with the media beside it.
     Import(ImportArgs),
+    /// Import a newer version of a project's source, or another dictionary, into the project.
+    ///
+    /// Entries you changed or deleted stay as they are unless you say otherwise. The import is one
+    /// step that ODIX Studio can undo, and a snapshot is made first.
+    Update(UpdateArgs),
     /// Build a project's dictionary into a new numbered folder, build/<profile>/<number>.
     Build(BuildArgs),
     /// Look for redirects that lead nowhere, missing media and words that can't be looked up.
@@ -56,6 +62,52 @@ struct ImportArgs {
 }
 
 #[derive(clap::Args)]
+#[command(group = clap::ArgGroup::new("relation").required(true))]
+struct UpdateArgs {
+    /// The project's .odixproj file.
+    project: PathBuf,
+    /// One .mdx file, or source text files, read in order.
+    #[arg(required = true, num_args = 1..)]
+    sources: Vec<PathBuf>,
+    /// The source is a newer version of what the project was made from, or of the import with this
+    /// number, as `project info` shows it.
+    #[arg(long, group = "relation", value_name = "IMPORT", num_args = 0..=1, require_equals = true)]
+    newer: Option<Option<i64>>,
+    /// The source is another dictionary.
+    #[arg(long, group = "relation")]
+    other: bool,
+    /// Only show what would change.
+    #[arg(long)]
+    dry_run: bool,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+    /// What to do where both you and the source changed something: keep yours, take the source's,
+    /// or add the source's beside yours.
+    #[arg(long, value_enum, default_value_t = Conflicts::Keep)]
+    conflicts: Conflicts,
+    /// What to do with entries the source doesn't have any more.
+    #[arg(long, value_enum, default_value_t = Gone::Keep)]
+    gone: Gone,
+    /// Mark every entry that gets a text from the source as "needs review".
+    #[arg(long)]
+    review: bool,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq)]
+enum Conflicts {
+    Keep,
+    Take,
+    Beside,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq)]
+enum Gone {
+    Keep,
+    Delete,
+}
+
+#[derive(clap::Args)]
 struct BuildArgs {
     /// The project's .odixproj file.
     project: PathBuf,
@@ -70,6 +122,7 @@ struct BuildArgs {
 pub fn run(a: Args) -> Result<()> {
     match a.command {
         Command::Import(a) => run_import(a),
+        Command::Update(a) => run_update(a),
         Command::Build(a) => run_build(a),
         Command::Check { project } => run_check(project),
         Command::Info { project, json } => run_info(project, json),
@@ -96,6 +149,129 @@ fn run_import(a: ImportArgs) -> Result<()> {
     }
     println!("  {}", p.manifest_path().display());
     Ok(())
+}
+
+fn run_update(a: UpdateArgs) -> Result<()> {
+    let mut p = Project::open(&a.project, if a.dry_run { Mode::Read } else { Mode::Write })?;
+    let relation = a.newer.map_or(Relation::Other { cut_markup: false }, Relation::Newer);
+    let mut c = compare(&p, &a.sources, relation, &NoJob)?;
+    for n in 0..c.items().len() {
+        let i = &c.items()[n];
+        let choice = match (i.group, a.conflicts) {
+            (Group::Conflict, Conflicts::Take) => Choice::Take,
+            // A new record has nothing to be put beside.
+            (Group::Conflict, Conflicts::Beside) => if i.allows(Choice::Beside) { Choice::Beside } else { Choice::Take },
+            (Group::Gone, _) if a.gone == Gone::Delete => Choice::Delete,
+            _ => continue,
+        };
+        c.choose(n, choice)?;
+    }
+    for r in c.redirects.iter_mut().filter(|r| r.group == Group::Conflict) {
+        r.choice = match a.conflicts {
+            Conflicts::Keep => Choice::Keep,
+            Conflicts::Take => Choice::Take,
+            Conflicts::Beside => Choice::Beside,
+        };
+    }
+    let done = if a.dry_run { None } else { Some(p.update(&c, a.review, &NoJob)?) };
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&update_json(&c, done.as_ref()))?);
+    } else {
+        print_update(&a, &c, done.as_ref());
+    }
+    Ok(())
+}
+
+/// Why this is a conflict, in words.
+fn reason(r: Option<Reason>) -> &'static str {
+    match r {
+        Some(Reason::BothChanged) => "changed here and in the source",
+        Some(Reason::BaseUnknown) => "different, and the text imported before can't be compared any more",
+        Some(Reason::Unsure) => "the headword has another number of entries in the source, so this may be the wrong one",
+        Some(Reason::Markup) => "lacks the header or footer the project puts around entries",
+        Some(Reason::Marker) => "holds something the project's compact HTML reads as a style marker",
+        None => "different",
+    }
+}
+
+fn target(t: Option<&Target>) -> String {
+    match t {
+        Some(Target::Headword(h)) => h.clone(),
+        Some(Target::Entry(_)) => "a single entry".into(),
+        None => String::new(),
+    }
+}
+
+fn update_json(c: &Comparison, done: Option<&Updated>) -> serde_json::Value {
+    let counts: serde_json::Map<String, serde_json::Value> = Group::ALL.iter().map(|g| (serde_json::json!(g).as_str().unwrap_or_default().to_owned(), c.count(*g).into())).collect();
+    let conflicts: Vec<_> = c.items().iter().filter(|i| i.group == Group::Conflict).map(|i| serde_json::json!({ "headword": c.headword(i), "uid": c.entry(i), "reason": i.reason })).collect();
+    let redirect_conflicts: Vec<_> = c.redirects.iter().filter(|r| r.group == Group::Conflict).map(|r| serde_json::json!({ "key": r.key, "target": r.target, "here": target(c.redirect(r)) })).collect();
+    let redirects = |g| c.redirects.iter().filter(|r| r.group == g).count();
+    serde_json::json!({
+        "follows": c.follows, "imported_before": c.imported_before, "entries": counts, "conflicts": conflicts,
+        "redirects": { "new": redirects(Group::New), "conflict": redirect_conflicts.len(), "deleted-here": redirects(Group::DeletedHere), "same": c.same_redirects, "only-here": c.other_redirects },
+        "redirect_conflicts": redirect_conflicts, "unloaded": c.unloaded, "warnings": c.warnings, "done": done,
+    })
+}
+
+fn print_update(a: &UpdateArgs, c: &Comparison, done: Option<&Updated>) {
+    let what = c.follows.map_or("another dictionary".into(), |f| format!("a newer version of import {f}"));
+    println!("Compared {} with {} as {what}", a.sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "), a.project.display());
+    let all = |g, choice| c.items().iter().filter(|i: &&Item| i.group == g).all(|i| i.choice() == choice);
+    let line = |n: usize, what: &str, then: &str| {
+        if n > 0 {
+            println!("  {n:>8} {what}{then}");
+        }
+    };
+    let or = |g, choice, yes: &'static str, no: &'static str| if all(g, choice) { yes } else { no };
+    line(c.count(Group::Same), "the same", "");
+    line(c.count(Group::ChangedInSource), "changed in the source", ": taken");
+    line(c.count(Group::New), "new", or(Group::New, Choice::Take, ": added", ": left out, because only a part of the dictionary was taken before"));
+    line(c.count(Group::HeadwordExists), "new, for headwords that are already here", or(Group::HeadwordExists, Choice::Take, ": added beside them", ": left out"));
+    line(c.count(Group::ChangedHere), "changed only here", ": kept");
+    line(c.count(Group::DeletedHere), "deleted here", ": stay deleted");
+    line(c.count(Group::Gone), "not in the source any more", or(Group::Gone, Choice::Delete, ": deleted", ": kept"));
+    let settled = match a.conflicts {
+        Conflicts::Keep => ": yours kept, or left out where you have none",
+        Conflicts::Take => ": the source's taken",
+        Conflicts::Beside => ": the source's added beside yours",
+    };
+    line(c.count(Group::Conflict), "conflicts", settled);
+    let redirects = |g| c.redirects.iter().filter(move |r| r.group == g);
+    line(redirects(Group::New).filter(|r| r.choice == Choice::Take).count(), "new redirects", ": added");
+    line(redirects(Group::New).filter(|r| r.choice == Choice::Keep).count(), "new redirects to headwords that aren't here", ": left out");
+    line(redirects(Group::DeletedHere).count(), "redirects deleted here", ": stay deleted");
+    line(redirects(Group::Conflict).count(), "redirects that lead elsewhere here", settled);
+    line(c.other_redirects, "redirects only here", ": kept");
+    let conflicts = c.items().iter().filter(|i| i.group == Group::Conflict).map(|i| format!("{}: {}", c.headword(i), reason(i.reason)));
+    let conflicts: Vec<String> = conflicts.chain(redirects(Group::Conflict).map(|r| format!("{} → {}: leads to {} here", r.key, r.target, c.redirect(r).map_or("another place".into(), |t| target(Some(t)))))).collect();
+    if !conflicts.is_empty() {
+        println!("  conflicts:");
+        conflicts.iter().take(20).for_each(|l| println!("    {l}"));
+        if conflicts.len() > 20 {
+            println!("    … and {} more (--json lists all)", conflicts.len() - 20);
+        }
+    }
+    if !c.unloaded.is_empty() {
+        println!("  its entries need these styles and scripts, which the project's page head doesn't load:");
+        c.unloaded.iter().take(20).for_each(|t| println!("    {}", t.chars().take(80).collect::<String>()));
+    }
+    if let Some(n) = c.imported_before {
+        println!("  note: the same files were imported before, as import {n}");
+    }
+    if c.has_media {
+        println!("  note: the media beside the source weren't imported; add them to the project's resources folder if you need them");
+    }
+    for w in &c.warnings {
+        eprintln!("warning: {w}");
+    }
+    match done {
+        None => println!("Nothing was changed (--dry-run)."),
+        Some(Updated { number: None, .. }) => println!("There was nothing to change."),
+        Some(d @ Updated { number: Some(n), .. }) => {
+            println!("Import {n}: {} added, {} changed, {} brought back, {} deleted; {} redirects added, {} changed", d.added, d.changed, d.brought_back, d.deleted, d.redirects_added, d.redirects_changed);
+        }
+    }
 }
 
 fn run_build(a: BuildArgs) -> Result<()> {
@@ -193,7 +369,10 @@ fn run_info(project: PathBuf, json: bool) -> Result<()> {
     println!("  project    {}", m.project_id);
     println!("  dictionary {}", d.uuid);
     for i in &imports {
-        println!("  imported   {} by {}", i.files.join(", "), i.tool);
+        let follows = i.follows.map_or(String::new(), |f| format!(", newer version of import {f}"));
+        let part = if i.partial { ", only a part taken" } else { "" };
+        let undone = if i.undone { ", undone" } else { "" };
+        println!("  import {:<4}{} by {}{follows}{part}{undone}", i.number, i.files.join(", "), i.tool);
     }
     let mut library = libraries.iter();
     for r in &m.resources {

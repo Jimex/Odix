@@ -1,5 +1,5 @@
 PRAGMA application_id = 0x4F445850;  -- "ODXP"
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 
 -- project_id, revision, modified, key_rules, body_rules
 CREATE TABLE info (
@@ -51,7 +51,11 @@ CREATE TABLE import (
   source_note TEXT NOT NULL,             -- JSON for META "source"
   body_rules  TEXT NOT NULL,             -- the rules of the hashes in entry_origin
   tool        TEXT NOT NULL,
-  at          INTEGER NOT NULL
+  at          INTEGER NOT NULL,
+  follows     INTEGER REFERENCES import (id),     -- the import this is a newer version of
+  set_id      INTEGER REFERENCES change_set (id), -- its undo step; NULL: it made the project
+  header      TEXT,                      -- what was cut from the entries
+  footer      TEXT
 ) STRICT;
 CREATE TABLE import_file (               -- the files the records were read from
   import_id INTEGER NOT NULL REFERENCES import (id) ON DELETE CASCADE,
@@ -64,7 +68,7 @@ CREATE TABLE import_file (               -- the files the records were read from
 CREATE TABLE entry_origin (
   entry_id  INTEGER NOT NULL REFERENCES entry (id) ON DELETE CASCADE,
   import_id INTEGER NOT NULL REFERENCES import (id),
-  record    INTEGER NOT NULL,            -- number in the import, across its files
+  record    INTEGER NOT NULL,            -- number in the import, across its files; -1: see "Origins"
   headword  TEXT NOT NULL,               -- as it was then
   body_hash BLOB NOT NULL CHECK (length(body_hash) = 8),      -- as it was then
   PRIMARY KEY (entry_id, import_id, record)

@@ -27,6 +27,10 @@ pub enum Error {
     ReadOnly,
     #[error("{0} was changed by another program since it was read")]
     ChangedOnDisk(PathBuf),
+    #[error("the project was changed after it was compared with the source: {0}")]
+    Outdated(String),
+    #[error("not enough free disk space for {0}: about {needed} MB are needed, {free} MB are free", needed = .1.div_ceil(1 << 20), free = .2 >> 20)]
+    DiskSpace(PathBuf, u64, u64),
     #[error("the library {0} can't be used: {1}")]
     Library(PathBuf, String),
     #[error("{0}")]
@@ -61,6 +65,8 @@ impl Error {
             Error::Building(_) => "building",
             Error::ReadOnly => "read-only",
             Error::ChangedOnDisk(_) => "changed-on-disk",
+            Error::Outdated(_) => "outdated",
+            Error::DiskSpace(..) => "disk-space",
             Error::Library(..) => "library",
             Error::Invalid(_) => "invalid",
             Error::NotFound(_) => "not-found",

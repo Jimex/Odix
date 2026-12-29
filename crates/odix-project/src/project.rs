@@ -11,6 +11,7 @@ use crate::db::Database;
 use crate::error::{At, Error, Result};
 use crate::file::{replace, Document};
 use crate::manifest::{Manifest, ManifestFile, EXTENSION};
+use crate::snapshot;
 use crate::text::BodyRules;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +71,11 @@ impl Project {
         }
         let mut db = Database::open(&file, manifest.get().project_id, keys.clone(), body.clone(), mode == Mode::Write)?;
         if mode == Mode::Write {
+            if db.is_older()? {
+                // Older programs can use the copy, but not what is made of the project now.
+                snapshot::take(&path, true)?;
+                db.migrate()?;
+            }
             db.set_rules(keys, body, job)?;
         }
         Ok(Project { folder, manifest, db, lock })

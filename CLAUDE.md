@@ -102,6 +102,7 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 - A build reads only its snapshot (`Snapshot` in [build.rs](crates/odix-project/src/build.rs)): the open read transaction and what was captured while the files stood still. Anything new it reads from the folder must be in that file list.
 - Where a project's media are is decided only in [media.rs](crates/odix-project/src/media.rs) (`parts`): build, check, `odix-cli` and Studio's preview all go through it, so a library means the same everywhere. No code here changes a library's files.
 - `crates/odix-project/src/snapshot.rs` makes and restores snapshots. What a project holds besides the database (now the manifest and the templates) has to be in its `files`, or going back leaves it as it is.
+- [update.rs](crates/odix-project/src/update.rs) compares a source with a project and imports the difference. By default it never changes or deletes what the author did, and importing the same source twice writes nothing; `tests/update.rs` proves both with random edits. A change to the database needs a new `USER_VERSION` and a step in `migrate`; reading and building an older database must keep working.
 - A project never knows about Solutions, and `odix-workspace` has no function that deletes or changes a project's files.
 
 ### Keys

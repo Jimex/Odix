@@ -18,6 +18,7 @@ mod project;
 pub mod snapshot;
 mod source;
 pub mod text;
+pub mod update;
 
 pub use db::{Database, Edit, Entry, EntryStatus, Import, Redirect, Target};
 pub use error::{Error, Result};
