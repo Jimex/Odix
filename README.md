@@ -82,6 +82,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli project build <x.odixproj> [--profile name] [-o folder]` | Builds a project into a new folder `build/<profile>/<number>`, or into the folder given with `-o`, which must not exist yet. |
 | `odix-cli project check <x.odixproj>` | Reports redirects that lead nowhere or in circles, media that are linked but missing, and headwords no lookup can find. |
 | `odix-cli project info <x.odixproj> [--json]` | A project's settings, its counts, where it came from and the paths of its newest builds. |
+| `odix-cli solution build <x.odixsln> [--profile name]` | Builds the projects of a Solution one after another, each as `project build` does. Fails when one of them was not built. |
 | `odix-cli info <x.odix> [--json]` | Header, META, templates, sections and the resource ZIPs (present, UUID matching). Also the user data items. |
 | `odix-cli user list <x.odix> [--json]` | The user data items (the author's own data in the `USER` section): size, stored size and name. |
 | `odix-cli user get <x.odix> <name> [-o file]` | Writes one user data item to a file, or to standard output. |
@@ -148,7 +149,7 @@ odix-cli project check example/example.odixproj
 odix-cli project build example/example.odixproj --profile release
 ```
 
-A new project has two profiles: `draft`, the default, is quick and has no full-text index; `release` compresses more, has the index and checks the result. Each build goes to a new numbered folder, and the highest number is the current build. An unchanged project always gives the same bytes. [docs/project-format.md](docs/project-format.md) describes the format.
+A new project has two profiles: `draft`, the default, is quick and has no full-text index; `release` compresses more, has the index and checks the result. Each build goes to a new numbered folder, and the highest number is the current build. An unchanged project always gives the same bytes. A Solution (`.odixsln`) is a list of projects, and `solution build` builds those marked for it, with the profile it names. [docs/project-format.md](docs/project-format.md) describes the format.
 
 ### Patches for `odix-cli merge`
 

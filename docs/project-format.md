@@ -360,6 +360,7 @@ odix-cli project import <x.mdx | source.txt…> <folder> [--expand-compact]
 odix-cli project build <x.odixproj> [--profile release] [-o folder]
 odix-cli project check <x.odixproj>
 odix-cli project info <x.odixproj> [--json]
+odix-cli solution build <x.odixsln> [--profile release]
 ```
 
 `build` prints the paths of the new files, and `info` those of each profile's current generation. `check` changes nothing, and fails when it finds a problem:
@@ -369,7 +370,9 @@ odix-cli project info <x.odixproj> [--json]
 - media sources of the manifest that are missing
 - blank headwords and keys, and ones with control characters
 
-Stale keys are only mentioned, because they don't change what is built. There are no commands for Solutions yet.
+Stale keys are only mentioned, because they don't change what is built.
+
+`solution build` is "Build All" of a [Solution](#solutions). `--profile` replaces the profile the Solution names, for this run. It names each project, prints what `project build` prints for it, and fails when a project was not built, or when none is marked.
 
 ## Solutions
 
@@ -401,7 +404,7 @@ All it needs from a project is `project_id` and the manifest's path, and both ex
 - Adding, moving or removing a project changes only the `.odixsln`. The code that handles Solutions has no function that deletes project files.
 - A project can be in several Solutions, and opening one alone gives an unsaved Solution around it.
 - A missing project, or an unknown `kind`, stays in the list and is shown as unavailable.
-- "Build All" builds the projects marked for it one after another, in the list's order, each as it is built alone. One that is missing or has no such profile fails. `on_error` says whether the rest is still built (`continue`) or not (`stop`).
+- "Build All" builds the projects marked for it one after another, in the list's order, each as it is built alone. One that is missing or has no such profile fails. `on_error` says whether the rest is still built (`continue`) or not (`stop`). Cancelling stops it in any case; what was built before stays.
 - Removing a group moves what was in it to the group around it.
 - Later features between projects, such as shared media or composite dictionaries, are declared in the project that uses them, with an entry in `requires`.
 
@@ -411,7 +414,7 @@ All it needs from a project is `project_id` and the manifest's path, and both ex
 odix-tools      convert, export, merge, pipeline
 odix-project    this page, except Solutions         uses core, tools, SQLite, SHA-256
 odix-workspace  Solutions                           uses project, tools
-odix-cli        the command line                    uses tools, project
+odix-cli        the command line                    uses tools, project, workspace
 ```
 
 - **`odix-cli` has its own crate,** because it uses `odix-project`, which needs the pipeline in `odix-tools`. Inside `odix-tools` the two crates would need each other.

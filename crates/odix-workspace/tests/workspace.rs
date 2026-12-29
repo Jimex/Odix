@@ -192,14 +192,18 @@ fn building_all_is_building_each() {
     .unwrap();
     let alone = build(&paths[0], &BuildOptions { profile: Some("draft".into()), out: Some(dir.join("alone")) }, &NoJob).unwrap();
     let run = |w: &Workspace, job: &dyn Job| -> String {
-        let mut seen = 0;
-        let out = w.build_all(job, &mut |_, _| seen += 1);
-        assert_eq!(seen, out.len());
+        // A turn is told before its outcome, and one that is skipped has none.
+        let mut told = String::new();
+        let out = w.build_all(None, job, &mut |_, o| told.push(match o { None => '>', Some(Outcome::Skipped) => 's', Some(_) => '.' }));
+        assert_eq!(told, out.iter().map(|(_, o)| if matches!(o, Outcome::Skipped) { "s" } else { ">." }).collect::<String>());
         out.iter().map(|(_, o)| match o { Outcome::Built(_) => 'b', Outcome::Failed(_) => 'f', Outcome::Skipped => 's' }).collect()
     };
     assert_eq!(run(&w, &NoJob), "bbb");
     assert_eq!(std::fs::read(&alone.generation.odix).unwrap(), std::fs::read(dir.join("a/build/draft/1/a.odix")).unwrap());
     assert!(!dir.join("d/build").exists());
+    // Another profile for once, and one no project has.
+    assert!(w.build_all(Some("release"), &NoJob, &mut |_, _| ()).iter().all(|(_, o)| matches!(o, Outcome::Built(b) if b.profile == "release")));
+    assert!(w.build_all(Some("beta"), &NoJob, &mut |_, _| ()).iter().all(|(_, o)| matches!(o, Outcome::Failed(Error::Invalid(_)))));
 
     // One that went away, one replaced by another project: the rest is built, or nothing after it.
     std::fs::rename(dir.join("a"), dir.join("a2")).unwrap();

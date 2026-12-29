@@ -17,19 +17,23 @@ pub enum Outcome {
 
 impl Workspace {
     /// Builds the projects marked for it one after another, in the list's order, each exactly as
-    /// it is built alone. `done` is called after each one, also for those that were skipped.
+    /// it is built alone. `profile` replaces the one the Solution names. `seen` is called with
+    /// `None` when a project's turn comes, and with the outcome after each one, also for those
+    /// that were skipped and had no turn.
     ///
     /// A project that can't be used counts as failed. `job` hears of all the builds, so its phases
     /// start again with every project.
-    pub fn build_all(&self, job: &dyn Job, done: &mut dyn FnMut(&Item, &Outcome)) -> Vec<(Item, Outcome)> {
+    pub fn build_all(&self, profile: Option<&str>, job: &dyn Job, seen: &mut dyn FnMut(&Item, Option<&Outcome>)) -> Vec<(Item, Outcome)> {
         let settings = &self.solution().build_all;
+        let profile = profile.unwrap_or(&settings.profile);
         let mut stopped = false;
         let mut out = Vec::new();
         for item in self.solution().projects.iter().filter(|p| p.build_all) {
             let outcome = if stopped {
                 Outcome::Skipped
             } else {
-                match self.build_one(item, &settings.profile, job) {
+                seen(item, None);
+                match self.build_one(item, profile, job) {
                     Ok(b) => Outcome::Built(Box::new(b)),
                     Err(e) => {
                         stopped = settings.on_error == OnError::Stop || matches!(e, Error::Cancelled(_));
@@ -37,7 +41,7 @@ impl Workspace {
                     }
                 }
             };
-            done(item, &outcome);
+            seen(item, Some(&outcome));
             out.push((item.clone(), outcome));
         }
         out

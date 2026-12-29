@@ -775,6 +775,44 @@ fn project_import_check_build_info() {
     assert!(fails(&["project", "build", s(&m), "--profile", "beta"]).contains("draft, release"));
 }
 
+/// Build All builds what is marked, in order, and fails when one of them can't be built.
+#[test]
+fn solution_build() {
+    let dir = tempdir::Dir::new("cli-solution");
+    let root = dir.path();
+    let mut projects = Vec::new();
+    for n in ["a", "b", "c"] {
+        let txt = root.join(format!("{n}.txt"));
+        std::fs::write(&txt, format!("{n}\ntext\n</>\n")).unwrap();
+        ok(&["project", "import", s(&txt), s(&root.join(n))]);
+        let m: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join(n).join(format!("{n}.odixproj"))).unwrap()).unwrap();
+        projects.push(serde_json::json!({ "id": m["project_id"], "kind": "dictionary", "path": format!("{n}/{n}.odixproj"), "group": null, "build_all": n != "b" }));
+    }
+    let file = root.join("s.odixsln");
+    let write = |v: &serde_json::Value| std::fs::write(&file, v.to_string()).unwrap();
+    let mut v = serde_json::json!({
+        "format": "odix-solution", "format_version": 1, "solution_id": "0197b000-0000-7000-8000-000000000003", "name": "S",
+        "projects": projects, "build_all": { "profile": "draft", "on_error": "continue" },
+    });
+    write(&v);
+    let out = ok(&["solution", "build", s(&file)]);
+    assert!(out.contains("[1/2] a/a.odixproj") && out.contains("[2/2] c/c.odixproj") && out.contains("Built 2 of 2 projects (draft)"), "{out}");
+    assert!(root.join("a/build/draft/1/a.odix").is_file() && root.join("c/build/draft/1/c.odix").is_file() && !root.join("b/build").exists());
+    ok(&["solution", "build", s(&file), "--profile", "release"]);
+    assert!(root.join("c/build/release/1/c.odix").is_file());
+
+    std::fs::rename(root.join("a"), root.join("away")).unwrap();
+    let out = fails(&["solution", "build", s(&file)]);
+    assert!(out.contains("there is no such file") && out.contains("Built 1 of 2") && out.contains("1 of 2 projects were not built"), "{out}");
+    v["build_all"]["on_error"] = "stop".into();
+    write(&v);
+    let out = fails(&["solution", "build", s(&file)]);
+    assert!(out.contains("skipped c/c.odixproj") && root.join("c/build/draft/2").is_dir() && !root.join("c/build/draft/3").exists(), "{out}");
+    v["projects"] = serde_json::json!([]);
+    write(&v);
+    assert!(fails(&["solution", "build", s(&file)]).contains("no project"));
+}
+
 mod tempdir {
     use std::path::{Path, PathBuf};
 

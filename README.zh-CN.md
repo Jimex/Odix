@@ -84,6 +84,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli project build <x.odixproj> [--profile 名称] [-o folder]` | 把项目构建到新文件夹 `build/<配置>/<编号>`，或构建到 `-o` 指定的文件夹（该文件夹必须尚不存在）。 |
 | `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件，以及任何查询都查不到的词头。 |
 | `odix-cli project info <x.odixproj> [--json]` | 项目的设置、词条数量、来源，以及最新构建的路径。 |
+| `odix-cli solution build <x.odixsln> [--profile 名称]` | 依次构建解决方案中的项目，每个项目的构建方式与 `project build` 相同。只要有项目未能构建，命令就会失败。 |
 | `odix-cli info <x.odix> [--json]` | 文件头、META、模板、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 还会列出作者数据条目。 |
 | `odix-cli user list <x.odix> [--json]` | 列出作者数据条目（`USER` 段中作者自己的数据）：大小、存储大小和名称。 |
 | `odix-cli user get <x.odix> <name> [-o file]` | 把一个作者数据条目写入文件，或输出到标准输出。 |
@@ -150,7 +151,7 @@ odix-cli project check example/example.odixproj
 odix-cli project build example/example.odixproj --profile release
 ```
 
-新项目有两个构建配置：默认的 `draft` 速度快，不含全文索引；`release` 压缩率更高，包含全文索引，并会检查结果。每次构建都写入新的编号文件夹，编号最大的就是当前构建。项目不变时，每次构建的结果逐字节相同。格式说明见 [docs/project-format.md](docs/project-format.md)。
+新项目有两个构建配置：默认的 `draft` 速度快，不含全文索引；`release` 压缩率更高，包含全文索引，并会检查结果。每次构建都写入新的编号文件夹，编号最大的就是当前构建。项目不变时，每次构建的结果逐字节相同。解决方案（`.odixsln`）是一个项目列表，`solution build` 按其中指定的配置构建已标记的项目。格式说明见 [docs/project-format.md](docs/project-format.md)。
 
 ### `odix-cli merge` 的补丁
 

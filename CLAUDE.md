@@ -49,7 +49,7 @@ mdx                standalone MDict MDX/MDD reader
 odix-tools         convert/build/export/merge/resources library; uses core, build, mdx
 odix-project       dictionary projects: manifest, SQLite database, undo, import, build; uses core, tools
 odix-workspace     Solutions, lists of projects; uses project, tools
-odix-cli           the odix-cli command; uses core, tools, project, mdx
+odix-cli           the odix-cli command; uses core, tools, project, workspace, mdx
 odix-ffi           JNI (Android) + C API (Windows); uses core, tools
 odix-prefix-bench  benchmark binary; uses core, mdx
 ```

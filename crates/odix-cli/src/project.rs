@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Result};
 
-use odix_project::build::{build, current, BuildOptions, Generation};
+use odix_project::build::{build, current, BuildOptions, Built, Generation};
 use odix_project::check::check;
 use odix_project::import::{import, ImportOptions};
 use odix_project::{Mode, Project};
@@ -99,6 +99,13 @@ fn run_build(a: BuildArgs) -> Result<()> {
     let start = std::time::Instant::now();
     let b = build(&a.project, &BuildOptions { profile: a.profile, out: a.out }, &NoJob)?;
     println!("Built {} ({})", a.project.display(), b.profile);
+    print_built(&b);
+    println!("  {:.2} s", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// What is in a finished build, and its files.
+pub fn print_built(b: &Built) {
     println!("  {} entries, {} redirects", b.report.entries, b.report.redirects);
     list("lead nowhere and were left out", &b.report.dangling_redirects);
     list("only lead to each other and were left out", &b.report.redirect_loops);
@@ -106,10 +113,8 @@ fn run_build(a: BuildArgs) -> Result<()> {
         println!("  checked {} entries and {} redirects", v.checked, v.redirects_checked);
     }
     for f in std::iter::once(&b.generation.odix).chain(&b.generation.zip) {
-        println!("  {}  {}", f.display(), mb(std::fs::metadata(f)?.len()));
+        println!("  {}  {}", f.display(), mb(std::fs::metadata(f).map_or(0, |m| m.len())));
     }
-    println!("  {:.2} s", start.elapsed().as_secs_f64());
-    Ok(())
 }
 
 /// The number of redirects with a problem, and the first of them.

@@ -12,6 +12,7 @@ odix-core = { path = "crates/odix-core" }
 odix-build = { path = "crates/odix-build" }
 odix-tools = { path = "crates/odix-tools" }
 odix-project = { path = "crates/odix-project" }
+odix-workspace = { path = "crates/odix-workspace" }
 mdx = { path = "crates/mdx" }
 anyhow = "1"
 thiserror = "2"
