@@ -1,5 +1,5 @@
 PRAGMA application_id = 0x4F445850;  -- "ODXP"
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 -- project_id, revision, modified, key_rules, body_rules
 CREATE TABLE info (
@@ -92,3 +92,19 @@ CREATE TABLE change_item (
   PRIMARY KEY (set_id, ord)
 ) STRICT;
 CREATE INDEX change_uid ON change_item (uid, set_id);
+
+-- Markup that was moved from the entries into the templates, see "Moving markup".
+CREATE TABLE markup_move (
+  id         INTEGER PRIMARY KEY,
+  set_id     INTEGER NOT NULL UNIQUE REFERENCES change_set (id) ON DELETE CASCADE, -- its undo step
+  cut        TEXT NOT NULL,              -- JSON: what was taken out
+  templates  TEXT NOT NULL,              -- JSON: each changed template before and after
+  body_rules TEXT NOT NULL               -- the rules of the hashes in moved_entry
+) STRICT;
+CREATE TABLE moved_entry (               -- the hashes of a text before and after
+  entry_id INTEGER NOT NULL REFERENCES entry (id) ON DELETE CASCADE,
+  move_id  INTEGER NOT NULL REFERENCES markup_move (id) ON DELETE CASCADE,
+  before   BLOB NOT NULL CHECK (length(before) = 8),
+  after    BLOB NOT NULL CHECK (length(after) = 8),
+  PRIMARY KEY (entry_id, move_id)
+) STRICT, WITHOUT ROWID;

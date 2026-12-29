@@ -10,7 +10,7 @@ use odix_tools::job::{Job, Meter, Phase};
 use odix_tools::{links, templates};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::build::read_templates;
+use crate::build::templates_of;
 use crate::bulk::{entry_links, link_words};
 use crate::db::Database;
 use crate::error::{Error, Result};
@@ -96,7 +96,8 @@ pub fn check(manifest: &Path, job: &dyn Job) -> Result<Check> {
     db.freeze()?;
     let stale = db.is_stale()?;
     let media = MediaNames::read(folder, m)?;
-    run(m, &ProjectSource::new(db, m)?, &read_templates(folder)?, media, stale, job)
+    let templates = templates_of(folder, &db)?;
+    run(m, &ProjectSource::new(db, m)?, &templates, media, stale, job)
 }
 
 /// The names of a project's media, and what is wrong with where they come from.

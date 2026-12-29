@@ -299,6 +299,8 @@ impl Project {
                 None => {}
             }
         }
+        // The snapshot may be of the moment between the two halves of moving markup.
+        self.finish_templates()?;
         self.save_manifest(m, &NoJob)
     }
 }

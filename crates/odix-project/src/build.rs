@@ -262,8 +262,9 @@ impl Snapshot {
         for r in &m.resources {
             parts.extend(media::parts(folder, r)?);
         }
+        let templates = templates_of(folder, &db)?;
         let media = media::pack(&parts, &new.join(resources::res_zip_name(&m.file_name)), &d.uuid.to_string(), job)?;
-        Ok(Snapshot { profile: m.profile(profile)?.clone(), source: ProjectSource::new(db, m)?, modified, source_note, templates: read_templates(folder)?, user_data, media, to_check, manifest: m.clone() })
+        Ok(Snapshot { profile: m.profile(profile)?.clone(), source: ProjectSource::new(db, m)?, modified, source_note, templates, user_data, media, to_check, manifest: m.clone() })
     }
 
     /// Looks for what has to be repaired, if that was asked for.
@@ -317,8 +318,18 @@ impl Snapshot {
     }
 }
 
+/// The templates of a project whose database this is, as [`crate::Project::templates`] gives them.
+pub(crate) fn templates_of(folder: &Path, db: &Database) -> Result<Templates> {
+    let mut t = read_templates(folder)?;
+    for (name, text) in db.templates_to_write()? {
+        *templates::part_mut(&mut t, &name) = text;
+    }
+    Ok(t)
+}
+
 /// The parts in a project's `templates/` as the author wrote them; a missing or empty folder has
-/// none. A build also rewrites their links.
+/// none. A build also rewrites their links. While markup is being moved into them the database
+/// knows better: for an open project there is [`crate::Project::templates`].
 pub fn read_templates(folder: &Path) -> Result<Templates> {
     let dir = folder.join("templates");
     if templates::PARTS.iter().any(|p| dir.join(format!("{p}.html")).is_file()) {

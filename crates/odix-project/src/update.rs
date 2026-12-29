@@ -16,7 +16,7 @@ use odix_tools::{links, TempFile};
 use rayon::prelude::*;
 use uuid::Uuid;
 
-use crate::build::{read_templates, rename_patiently};
+use crate::build::rename_patiently;
 use crate::db::{line_of, newest_of, Compared, ComparedRedirect, Cut, EntryStatus, Import, ImportFile, ImportInfo, Importing, Ready, Target};
 use crate::error::{At, Error, Result};
 use crate::import::{cut_of, first_of, open_source, stem, Kind, Opened};
@@ -374,7 +374,7 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
 
     let line = follows.map_or(Vec::new(), |f| line_of(&imports, f));
     let (entries, project_redirects) = db.compared(&line, job)?;
-    let templates = links_rewritten(&read_templates(p.folder())?);
+    let templates = links_rewritten(&p.templates()?);
     let loaded = page_head_keys(&templates.page_head);
     let source = SourceTexts { hashes: Vec::new(), cut: Cutter::default(), prepared, keys };
     let mut c = Comparison::new(p, files, (entries, project_redirects), source, About { kind, files: hashed, note, noted: Cut::default() });

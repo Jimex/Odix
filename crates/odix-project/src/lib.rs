@@ -17,6 +17,7 @@ pub mod media;
 pub mod path;
 mod project;
 pub mod publish;
+pub mod shared;
 pub mod snapshot;
 mod source;
 pub mod text;

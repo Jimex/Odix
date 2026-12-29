@@ -13,18 +13,20 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{At, Error, Result};
+use crate::shared::{Changed, Cut as SharedCut};
 use crate::text::BodyRules;
 
 const SCHEMA: &str = include_str!("schema.sql");
+/// The first words of what format 3 added at the end of the schema.
+const MOVES: &str = "-- Markup that was moved";
 const APPLICATION_ID: i64 = 0x4F445850;
-const USER_VERSION: u32 = 2;
+const USER_VERSION: u32 = 3;
 /// From format 1 to format 2.
 const TO_2: &str = "
 ALTER TABLE import ADD COLUMN follows INTEGER REFERENCES import (id);
 ALTER TABLE import ADD COLUMN set_id  INTEGER REFERENCES change_set (id);
 ALTER TABLE import ADD COLUMN header  TEXT;
-ALTER TABLE import ADD COLUMN footer  TEXT;
-PRAGMA user_version = 2;";
+ALTER TABLE import ADD COLUMN footer  TEXT;";
 
 /// Added to `seq` while several rows move, so that no two are ever the same (see "Order").
 const LIFT: i64 = 1 << 40;
@@ -206,8 +208,13 @@ impl Database {
     pub(crate) fn migrate(&mut self) -> Result<()> {
         let tx = write(&mut self.conn, self.writable)?;
         // Again, now that nobody else can write.
-        if tx.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? < USER_VERSION {
-            tx.execute_batch(TO_2)?;
+        let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?;
+        if version < USER_VERSION {
+            if version < 2 {
+                tx.execute_batch(TO_2)?;
+            }
+            tx.execute_batch(&SCHEMA[SCHEMA.find(MOVES).expect("the schema has it")..])?;
+            tx.pragma_update(None, "user_version", USER_VERSION)?;
             tx.commit()?;
         }
         Ok(())
@@ -261,6 +268,25 @@ impl Database {
         self.conn.execute_batch("BEGIN")?;
         // `BEGIN` alone doesn't fix the moment, the first read does.
         self.revision().map(|_| ())
+    }
+
+    /// Lets `f` read everything as it is at one moment.
+    pub(crate) fn at_one_moment<T>(&self, f: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
+        let _tx = self.conn.unchecked_transaction()?;
+        f(self)
+    }
+
+    /// Templates that a move changed and whose files may not be written yet: until they are, these
+    /// count and not the files.
+    pub(crate) fn templates_to_write(&self) -> Result<HashMap<String, String>> {
+        let v: Option<String> = self.conn.query_row("SELECT value FROM info WHERE key = 'templates'", [], |r| r.get(0)).optional()?;
+        Ok(history(v)?.unwrap_or_default())
+    }
+
+    /// The files are written.
+    pub(crate) fn templates_written(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM info WHERE key = 'templates'", [])?;
+        Ok(())
     }
 
     /// Copies the database to a new file, as it is at this moment, also while others write to it.
@@ -567,6 +593,41 @@ impl Database {
         Ok(out)
     }
 
+    /// About `n` typed texts from all over the project, each as `f` gives it.
+    pub(crate) fn sample_texts(&self, n: u64, f: &(dyn Fn(&str) -> String + Sync), job: &dyn Job) -> Result<Vec<String>> {
+        let ids: Vec<i64> = self.conn.prepare("SELECT id FROM entry WHERE deleted_at IS NULL ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let step = (ids.len() as u64).div_ceil(n).max(1) as usize;
+        let mut out = Vec::new();
+        for part in ids.into_iter().step_by(step).collect::<Vec<_>>().chunks(100) {
+            check(job)?;
+            let texts = part.iter().map(|&id| Text::load(&self.conn, id)?.ok_or_else(|| Error::Corrupt(format!("row {id} has no text")))).collect::<Result<Vec<_>>>()?;
+            out.extend(texts.into_par_iter().map(|t| Ok(f(&t.decode()?))).collect::<Result<Vec<_>>>()?);
+        }
+        Ok(out)
+    }
+
+    /// Takes markup out of the entries that have it, as one step, and notes the templates that get
+    /// it: their files are written after this. Returns how many entries were changed.
+    pub(crate) fn move_markup(&mut self, label: &str, cut: &SharedCut, templates: &Changed, job: &dyn Job) -> Result<usize> {
+        Ok(self.bulk(label, |c| {
+            c.tx.execute("INSERT INTO markup_move (set_id, cut, templates, body_rules) VALUES (?1, ?2, ?3, ?4)", params![c.set, json(cut), json(templates), json(c.body)])?;
+            let id = c.tx.last_insert_rowid();
+            let entries = c.change_all(&|t| cut.apply(t).map(|t| (t, 1)), &mut |tx, entry, before, after| put_moved(tx, id, entry, before, after), job)?.0;
+            note_templates(c.tx, templates, true)?;
+            Ok(entries)
+        })?.0)
+    }
+
+    /// The templates the next undo or redo changes too, with their texts before and after it.
+    pub(crate) fn step_templates(&self, redo: bool) -> Result<Changed> {
+        let Some((set, _)) = next_set(&self.conn, redo)? else { return Ok(Changed::new()) };
+        let mut t = move_of(&self.conn, set)?.map(|m| m.1).unwrap_or_default();
+        if !redo {
+            t.values_mut().for_each(|v| v.reverse());
+        }
+        Ok(t)
+    }
+
     /// Makes an import and all changes `f` makes with it, as one step like [`Database::apply`], or
     /// nothing at all.
     pub(crate) fn import(&mut self, label: &str, about: &ImportInfo, f: impl FnOnce(&mut Importing) -> Result<()>) -> Result<i64> {
@@ -609,14 +670,15 @@ impl Database {
         uids
     }
 
-    /// Undoes the newest step that isn't undone; false when there is none.
+    /// Undoes the newest step that isn't undone; false when there is none. One that moved markup
+    /// into the templates is only undone by [`crate::Project::undo`], which knows their files.
     pub fn undo(&mut self) -> Result<bool> {
         self.undo_with(&NoJob)
     }
 
     /// [`Database::undo`], reporting to `job`. When it is cancelled, nothing has changed.
     pub fn undo_with(&mut self, job: &dyn Job) -> Result<bool> {
-        self.swap(false, job)
+        self.swap(false, false, job)
     }
 
     /// Makes the step undone last again; false when there is none.
@@ -626,14 +688,30 @@ impl Database {
 
     /// [`Database::redo`], reporting to `job`. When it is cancelled, nothing has changed.
     pub fn redo_with(&mut self, job: &dyn Job) -> Result<bool> {
-        self.swap(true, job)
+        self.swap(true, false, job)
     }
 
-    fn swap(&mut self, undone: bool, job: &dyn Job) -> Result<bool> {
+    /// Undoes a step, or makes it again. With `moves` also one that has templates; what they are
+    /// then is noted, as [`Database::move_markup`] does.
+    pub(crate) fn swap(&mut self, undone: bool, moves: bool, job: &dyn Job) -> Result<bool> {
         self.with_large_cache(|db| {
             let tx = write(&mut db.conn, db.writable)?;
             let Some((set, _)) = next_set(&tx, undone)? else { return Ok(false) };
-            let built = swap_set(&tx, set, &db.keys, &db.body, job)?;
+            let moved = move_of(&tx, set)?;
+            if moved.is_some() && !moves {
+                return Err(Error::Invalid("this step changed templates too, so the project has to undo it".into()));
+            }
+            // An entry may be gone and come back before the step is made again, with another hash if
+            // the rules change; so its hashes are noted anew then.
+            if let Some((id, templates)) = &moved {
+                if undone {
+                    tx.execute("UPDATE markup_move SET body_rules = ?2 WHERE id = ?1", params![id, json(&db.body)])?;
+                } else {
+                    tx.execute("DELETE FROM moved_entry WHERE move_id = ?1", [id])?;
+                }
+                note_templates(&tx, templates, undone)?;
+            }
+            let built = swap_set(&tx, set, moved.filter(|_| undone).map(|m| m.0), &db.keys, &db.body, job)?;
             tx.execute("UPDATE change_set SET undone = ?2 WHERE id = ?1", params![set, !undone])?;
             finish(tx, built)?;
             Ok(true)
@@ -1103,6 +1181,7 @@ impl<'a> Changes<'a> {
             tx.execute(&format!("DELETE FROM entry_origin WHERE import_id IN ({UNDONE})"), [])?;
             tx.execute(&format!("DELETE FROM import WHERE id IN ({UNDONE})"), [])?;
         }
+        // Moves go with their steps.
         tx.execute("DELETE FROM change_set WHERE undone = 1", [])?;
         let now = now_ms();
         tx.execute("INSERT INTO change_set (label, at) VALUES (?1, ?2)", params![label, now])?;
@@ -1132,12 +1211,17 @@ impl<'a> Changes<'a> {
     /// Gives every entry the text `f` makes of the one it has, if it makes one. `f` also says how
     /// often it changed something. Returns how many entries got one, and the sum of the others.
     pub fn change_all_texts(&mut self, f: &(dyn Fn(&str) -> Option<(String, usize)> + Sync), job: &dyn Job) -> Result<(usize, usize)> {
+        self.change_all(f, &mut |_, _, _, _| Ok(()), job)
+    }
+
+    /// `done` gets every row that was changed, with the hashes before and after.
+    fn change_all(&mut self, f: &(dyn Fn(&str) -> Option<(String, usize)> + Sync), done: Done, job: &dyn Job) -> Result<(usize, usize)> {
         let total: i64 = self.tx.query_row("SELECT count(*) FROM entry_body", [], |r| r.get(0))?;
         let (mut m, mut sum) = (Meter::new(job, Phase::Write, Some(total as u64))?, (0, 0));
         let tx = self.tx;
         text_parts(tx, &mut |part| {
             m.add(part.len() as u64)?;
-            let (entries, times) = self.change_texts(part, f)?;
+            let (entries, times) = self.change_texts(part, f, done)?;
             sum = (sum.0 + entries, sum.1 + times);
             Ok(())
         })?;
@@ -1156,14 +1240,14 @@ impl<'a> Changes<'a> {
                 let text = Text::load(self.tx, row.id)?.ok_or_else(|| Error::Corrupt(format!("entry {uid} has no text")))?;
                 rows.push(TextRow { uid, row, text });
             }
-            let (entries, times) = self.change_texts(rows, f)?;
+            let (entries, times) = self.change_texts(rows, f, &mut |_, _, _, _| Ok(()))?;
             sum = (sum.0 + entries, sum.1 + times);
         }
         m.finish();
         Ok(sum)
     }
 
-    fn change_texts(&mut self, rows: Vec<TextRow>, f: &(dyn Fn(&str) -> Option<(String, usize)> + Sync)) -> Result<(usize, usize)> {
+    fn change_texts(&mut self, rows: Vec<TextRow>, f: &(dyn Fn(&str) -> Option<(String, usize)> + Sync), done: Done) -> Result<(usize, usize)> {
         let body = self.body;
         let new: Vec<Option<(TextRow, Ready, usize)>> = rows.into_par_iter().map(|r| {
             let old = r.text.decode()?;
@@ -1173,6 +1257,7 @@ impl<'a> Changes<'a> {
         for (TextRow { uid, mut row, text }, new, times) in new.into_iter().flatten() {
             self.remember_entry(uid, &row)?;
             self.remember_text(uid, &text)?;
+            done(self.tx, row.id, &row.body_hash, &new.hash)?;
             (row.body_hash, row.updated_at) = (new.hash, self.now);
             row.store(self.tx, uid, self.keys)?;
             new.text.store(self.tx, row.id)?;
@@ -1368,6 +1453,33 @@ impl<'a> Changes<'a> {
     }
 }
 
+/// Called with a row's id and the hashes of its text before and after a change.
+type Done<'a> = &'a mut dyn FnMut(&Transaction, i64, &[u8; 8], &[u8; 8]) -> Result<()>;
+
+fn put_moved(tx: &Transaction, id: i64, entry: i64, before: &[u8; 8], after: &[u8; 8]) -> Result<()> {
+    tx.prepare_cached("INSERT INTO moved_entry (entry_id, move_id, before, after) VALUES (?1, ?2, ?3, ?4)")?.execute(params![entry, id, before, after])?;
+    Ok(())
+}
+
+/// The move of markup a change set made, if it did, and its templates.
+fn move_of(c: &Connection, set: i64) -> Result<Option<(i64, Changed)>> {
+    if c.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? < 3 {
+        return Ok(None);
+    }
+    let row = c.prepare_cached("SELECT id, templates FROM markup_move WHERE set_id = ?1")?.query_row([set], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    row.map(|(id, t)| Ok((id, history(Some(t))?.unwrap_or_default()))).transpose()
+}
+
+/// Notes what the templates are from now on, `after` a move or before it.
+fn note_templates(tx: &Transaction, t: &Changed, after: bool) -> Result<()> {
+    if t.is_empty() {
+        return Ok(());
+    }
+    let now: HashMap<&String, &String> = t.iter().map(|(name, v)| (name, &v[usize::from(after)])).collect();
+    tx.execute("INSERT OR REPLACE INTO info (key, value) VALUES ('templates', ?1)", [json(&now)])?;
+    Ok(())
+}
+
 /// An entry with its text, as it is stored.
 pub(crate) struct TextRow {
     pub uid: Uuid,
@@ -1376,6 +1488,10 @@ pub(crate) struct TextRow {
 }
 
 impl TextRow {
+    /// Goes up in the order entries were made.
+    pub fn id(&self) -> i64 {
+        self.row.id
+    }
     pub fn headword(&self) -> &str {
         &self.row.headword
     }
@@ -1419,7 +1535,8 @@ fn holders(c: &Connection, key: &str) -> Result<(Vec<Uuid>, bool)> {
 }
 
 /// Swaps every item of a change set with its row. Returns whether that reaches the built file.
-fn swap_set(tx: &Transaction, set: i64, keys: &NormProfile, body: &BodyRules, job: &dyn Job) -> Result<bool> {
+/// `moved`: a move of markup that is made again, for which the hashes are noted.
+fn swap_set(tx: &Transaction, set: i64, moved: Option<i64>, keys: &NormProfile, body: &BodyRules, job: &dyn Job) -> Result<bool> {
     // An item may bring back an entry after the redirect that leads to it.
     tx.pragma_update(None, "defer_foreign_keys", true)?;
     let mut entries: Vec<(i64, Uuid, Option<EntryRow>, Option<EntryRow>)> = Vec::new();
@@ -1473,6 +1590,9 @@ fn swap_set(tx: &Transaction, set: i64, keys: &NormProfile, body: &BodyRules, jo
                 o.store(tx, uid, keys)?;
                 if now.is_none() {
                     o.store_origins(tx)?;
+                }
+                if let (Some(id), Some(n)) = (moved, &now) {
+                    put_moved(tx, id, o.id, &n.body_hash, &o.body_hash)?;
                 }
                 match text.take() {
                     Some(t) => t.store(tx, o.id)?,

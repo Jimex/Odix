@@ -12,7 +12,6 @@ use odix_tools::{links, templates};
 use regex::{Captures, Regex, RegexBuilder};
 use uuid::Uuid;
 
-use crate::build::read_templates;
 use crate::db::{Changes, Edit, Target};
 use crate::error::{Error, Result};
 use crate::project::Project;
@@ -376,7 +375,7 @@ impl Leads {
         if self.moved.is_empty() {
             return Ok(Vec::new());
         }
-        let shared = read_templates(p.folder())?;
+        let shared = p.templates()?;
         Ok(templates::PARTS.into_iter().filter(|t| self.count(templates::part(&shared, t)).is_some()).map(str::to_owned).collect())
     }
 

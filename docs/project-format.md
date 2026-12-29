@@ -92,7 +92,7 @@ SQLite, one database for each project. `application_id` marks the file and `user
 
 ```sql
 PRAGMA application_id = 0x4F445850;  -- "ODXP"
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 -- project_id, revision, modified, key_rules, body_rules
 CREATE TABLE info (
@@ -185,6 +185,22 @@ CREATE TABLE change_item (
   PRIMARY KEY (set_id, ord)
 ) STRICT;
 CREATE INDEX change_uid ON change_item (uid, set_id);
+
+-- Markup that was moved from the entries into the templates, see "Moving markup".
+CREATE TABLE markup_move (
+  id         INTEGER PRIMARY KEY,
+  set_id     INTEGER NOT NULL UNIQUE REFERENCES change_set (id) ON DELETE CASCADE, -- its undo step
+  cut        TEXT NOT NULL,              -- JSON: what was taken out
+  templates  TEXT NOT NULL,              -- JSON: each changed template before and after
+  body_rules TEXT NOT NULL               -- the rules of the hashes in moved_entry
+) STRICT;
+CREATE TABLE moved_entry (               -- the hashes of a text before and after
+  entry_id INTEGER NOT NULL REFERENCES entry (id) ON DELETE CASCADE,
+  move_id  INTEGER NOT NULL REFERENCES markup_move (id) ON DELETE CASCADE,
+  before   BLOB NOT NULL CHECK (length(before) = 8),
+  after    BLOB NOT NULL CHECK (length(after) = 8),
+  PRIMARY KEY (entry_id, move_id)
+) STRICT, WITHOUT ROWID;
 ```
 
 `info.revision` goes up by one with every transaction that changes the project. `info.modified` is the time of the last change that reaches the built file: an entry or redirect added, deleted, renamed, reordered or given another text. It is empty after an import, and a new `status` doesn't touch it. `updated_at` is the time a row itself was last changed; moving an entry among others doesn't count.
@@ -258,9 +274,21 @@ For anything but `html`, a program computes `base_hash` with `odix-core` when it
 
 Each save is one change set. An item holds the *other* state of a row: the state before the change or, once undone, the state after it. Undo and redo are the same step: swap the item with the row and turn `undone` over. `norm_key` isn't in the item, and a text that comes back is hashed again, because the rules may have changed since. Sets are undone from the newest back, and a new change after an undo removes the undone sets.
 
-Templates, media and the manifest are plain files, so this history doesn't cover them. [Snapshots](#snapshots) hold the templates and the manifest, but not the media. The import that makes a project isn't a change set. One [into a project that already has entries](#importing-into-a-project) is: a single step.
+Templates, media and the manifest are plain files, so this history doesn't cover them. [Snapshots](#snapshots) hold the templates and the manifest, but not the media. The one step that covers templates too is [moving markup](#moving-markup). The import that makes a project isn't a change set. One [into a project that already has entries](#importing-into-a-project) is: a single step.
 
 A row that undoing removes takes its origins with it. They are kept in the item (`origins`), so that redo brings them back. When a new change removes the undone sets, the imports made by them go too, with their origins.
+
+### Moving markup
+
+Markup that entries share at their start and end can be moved into the templates later too, not only by the import. `shared.rs` finds it and says how many entries have each part; the author chooses.
+
+- **What counts:** styles and script references before the first content of an entry or after the last, by what they load and their other attributes; and around the entry, from the outside inwards, whole elements, comments, scripts, and tags that enclose all of it. Those are listed when at least half of the entries have them. In compact HTML only what is before the first marker counts, and nothing at the end.
+- **Every page keeps its HTML** when parts go before and after each entry, except for white space at the ends of entries. A part that goes to a page part is there once per page instead. An entry that lacked a part gets it, because templates are around every entry.
+- **One step for undo.** `markup_move` says what was taken out and what each changed template was before and after, and `moved_entry` the hashes of each text. Undo removes the hashes and redo notes them again.
+- **Entries and files together:** the transaction that changes the entries also writes the new texts of the changed templates into `info`, as `templates`. Then the files are written and the row is deleted. As long as it is there, it counts instead of the files, for every reader. Whoever opens the project for writing next finishes the work.
+- **A template that was changed since** stops undo and redo, unless the program says to go back all the same. Then a snapshot is made first, as before every move.
+
+**Not built yet:** updates and patches don't look at `markup_move`. After a move, an update takes every moved entry for one the author changed.
 
 ### Origins
 
@@ -340,7 +368,7 @@ example-shared/
 - **Building doesn't need that lock,** so `odix-cli` can build a project that is open in Studio.
 - **WAL mode** with foreign keys on. A copy of the folder is only complete when the project is closed; an editor copies an open one with `VACUUM INTO`. Network folders aren't supported, because WAL doesn't work on them.
 - **A newer database format** is refused. An older one can be read, compared and built as it is. When it is opened for writing, a snapshot that is kept is made first, and then the database is changed in one transaction. Programs that know only the older format refuse the changed project, but going back to an older snapshot always works.
-- **Format 2** added `follows`, `set_id`, `header` and `footer` to `import`.
+- **Format 2** added `follows`, `set_id`, `header` and `footer` to `import`. **Format 3** added `markup_move` and `moved_entry`.
 
 ## Snapshots
 

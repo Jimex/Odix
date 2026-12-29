@@ -3,10 +3,11 @@
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
+use odix_core::render::Templates;
 use odix_tools::job::{Job, NoJob};
 use odix_tools::templates::{self, PARTS};
 
-use crate::build::read_templates;
+use crate::build::templates_of;
 use crate::db::Database;
 use crate::error::{At, Error, Result};
 use crate::file::{replace, Document};
@@ -78,7 +79,12 @@ impl Project {
             }
             db.set_rules(keys, body, job)?;
         }
-        Ok(Project { folder, manifest, db, lock })
+        let p = Project { folder, manifest, db, lock };
+        if mode == Mode::Write {
+            // A program may have ended before it had written them.
+            p.finish_templates()?;
+        }
+        Ok(p)
     }
 
     pub fn folder(&self) -> &Path {
@@ -110,19 +116,73 @@ impl Project {
         self.db.set_rules(d.key_rules(), BodyRules::new(d.content), job)
     }
 
+    /// The templates as the author wrote them. They are files, except between the two halves of
+    /// moving markup into them.
+    pub fn templates(&self) -> Result<Templates> {
+        templates_of(&self.folder, &self.db)
+    }
+
+    /// Writes the files of templates that a move of markup changed, if that is still to be done.
+    pub(crate) fn finish_templates(&self) -> Result<()> {
+        let new = self.db.templates_to_write()?;
+        if new.is_empty() {
+            return Ok(());
+        }
+        for name in PARTS {
+            if let Some(text) = new.get(name) {
+                self.write_template(name, text)?;
+            }
+        }
+        self.db.templates_written()
+    }
+
+    /// Undoes the newest step, with the templates if it moved markup into them; false when there is
+    /// none. When one of these isn't what the step made of it any more, this fails with
+    /// [`Error::ChangedOnDisk`]; with `overwrite` it goes back all the same, after a snapshot. When it
+    /// is cancelled, nothing has changed.
+    pub fn undo(&mut self, overwrite: bool, job: &dyn Job) -> Result<bool> {
+        self.step(false, overwrite, job)
+    }
+
+    /// Makes the step undone last again, likewise.
+    pub fn redo(&mut self, overwrite: bool, job: &dyn Job) -> Result<bool> {
+        self.step(true, overwrite, job)
+    }
+
+    fn step(&mut self, redo: bool, overwrite: bool, job: &dyn Job) -> Result<bool> {
+        if !self.is_writable() {
+            return Err(Error::ReadOnly);
+        }
+        let now = self.templates()?;
+        if let Some((name, _)) = self.db.step_templates(redo)?.iter().find(|(name, t)| *templates::part(&now, name) != t[0]) {
+            if !overwrite {
+                return Err(Error::ChangedOnDisk(self.folder.join("templates").join(format!("{name}.html"))));
+            }
+            snapshot::take(self.manifest_path(), false)?;
+        }
+        let done = self.db.swap(redo, true, job)?;
+        self.finish_templates()?;
+        Ok(done)
+    }
+
     /// Saves a template part, unless its file no longer holds `old`, which is what
-    /// [`crate::build::read_templates`] gave. An empty part has no file. Returns the part as it is
+    /// [`Project::templates`] gave. An empty part has no file. Returns the part as it is
     /// read from now on: without line breaks at its end.
     pub fn save_template(&self, part: &str, old: &str, new: &str) -> Result<String> {
         if !self.is_writable() {
             return Err(Error::ReadOnly);
         }
         let name = PARTS.into_iter().find(|p| *p == part).ok_or_else(|| Error::Invalid(format!("there is no template {part:?}")))?;
+        self.finish_templates()?;
+        if templates::part(&self.templates()?, name) != old {
+            return Err(Error::ChangedOnDisk(self.folder.join("templates").join(format!("{name}.html"))));
+        }
+        self.write_template(name, new)
+    }
+
+    fn write_template(&self, name: &str, new: &str) -> Result<String> {
         let dir = self.folder.join("templates");
         let path = dir.join(format!("{name}.html"));
-        if templates::part(&read_templates(&self.folder)?, name) != old {
-            return Err(Error::ChangedOnDisk(path));
-        }
         let new = new.trim_end_matches(['\r', '\n']);
         if new.is_empty() {
             if path.exists() {

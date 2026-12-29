@@ -14,7 +14,6 @@ use odix_tools::links;
 use odix_tools::merge::{read_changes, Change};
 
 use super::{content_name, links_rewritten, newest_of, temporary_file, About, Choice, Comparison, Cutter, Group, Item, Reason, RedirectItem, SourceTexts};
-use crate::build::read_templates;
 use crate::db::{Compared, ComparedRedirect, Cut, Target};
 use crate::error::{Error, Result};
 use crate::import::hash_file;
@@ -431,7 +430,7 @@ impl Source for Texts {
 /// The ways the project's shared markup is taken off a text that has it: as its templates are, and
 /// as the newest version of its source had it.
 fn cuts(p: &Project) -> Result<Vec<Cutter>> {
-    let t: Templates = links_rewritten(&read_templates(p.folder())?);
+    let t: Templates = links_rewritten(&p.templates()?);
     let db = p.db();
     let newest = match db.made_by()? {
         Some(n) => newest_of(&db.imports()?, n),
