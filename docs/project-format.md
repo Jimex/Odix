@@ -463,6 +463,31 @@ A crash between the last two leaves the entries without their media; importing t
 
 If there is nothing to change, nothing is written, not even the import. Comparing keeps the source's texts in `.work/compare-<id>.tmp`.
 
+## Changing many entries
+
+`bulk.rs` finds and replaces, and renames headwords together with what leads to them. Each such change is one transaction and one step for undo.
+
+### Renaming with the links
+
+An ordinary rename changes one entry's headword and nothing else. Links are text, so on request they are changed too, in every entry:
+
+- **What is a link:** `entry://` and `bword://` in a `src` or `href` attribute, and in Markdown `](entry://…)`, `<entry://…>` and `[name]: entry://…`. A link that a script makes can't be found.
+- **Where it leads** is decided by the key rules, as in a lookup. The words are tried in this order, and the first that any entry or redirect had before the change counts: all that follows the scheme; without `#…`; without a `/` at the end; and the same with the `#` written as `%23`. So a link to `C#` isn't taken for one to `C`.
+- **What becomes of it:** the headword is replaced. The scheme, the fragment and the quotes stay. The new word is percent-encoded if the old one was; `%` and `#` in it always are.
+- **Redirects** to the old headword get the new one as their target. One whose own key is the new headword is deleted, since it would lead to itself. Redirects to one entry follow it in any case.
+- **When something else has the old headword too,** another entry or a redirect, nobody can tell what a link means. For one headword the author decides; when many are renamed at once, the links to such a headword stay.
+- **Only another spelling** of the same key changes no link: they still lead there.
+- **Templates** are files, which undo doesn't cover. They aren't changed; the result names those with links to an old headword.
+
+When several headwords change at once, links follow all of them in one pass, by what they meant before. Two entries can so exchange their headwords.
+
+### Finding and replacing
+
+- **It works on the text as the author typed it,** not on the built text, or on headwords.
+- **Regular expressions** are those of Rust's `regex` crate. `^` and `$` fit at every line, and `\r\n` is one line break. In the replacement, `$1` and `${name}` stand for a group, `$0` for all that was found and `$$` for a dollar sign; `\n`, `\t` and `\\` work as well. `$10` is group 10, or group 1 and a `0` when there are fewer. A group that doesn't exist is an error, never an empty text.
+- **An entry counts only if it changes.** What was found is kept as entry, hash and number of places. If one of the entries has another text by the time of replacing, nothing is written (`outdated`).
+- **A headword that would be empty** or get a control character is left out, and counted.
+
 ## Building
 
 One build runs at a time in a project; it holds an operating system lock on `.work/build.lock`. A build first captures the project, then builds from what it captured, then publishes the result.
@@ -659,6 +684,11 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - Import and build, cancelled at every check, leave the old files (as `tests/jobs.rs` does).
 - A database with another `project_id` is refused.
 - Adding a project to a Solution and removing it leaves every project file unchanged, and building it alone or through a Solution gives the same bytes.
+
+**Changing many entries**
+- With random links and renamed headwords, every link leads to the same entries afterwards; those that led elsewhere, or to entries that weren't all renamed, are the same bytes. One undo restores the exact rows.
+- Links in each form: scheme, quotes, fragment, encoded or not, special characters, Markdown.
+- Cancelled at every check, each of these leaves the project as it was.
 
 ## Open questions
 

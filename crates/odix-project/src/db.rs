@@ -495,18 +495,70 @@ impl Database {
     /// Makes all the changes or, if one fails, none. Together they are undone as one step, shown
     /// under `label`. Returns whether anything changed.
     pub fn apply(&mut self, label: &str, edits: &[Edit]) -> Result<bool> {
+        Ok(self.step(label, |c| edits.iter().try_for_each(|e| c.edit(e)))?.1)
+    }
+
+    /// [`Database::apply`] for many edits, reporting to `job`. When it is cancelled, nothing has changed.
+    pub fn apply_with(&mut self, label: &str, edits: &[Edit], job: &dyn Job) -> Result<bool> {
+        self.with_large_cache(|db| {
+            let r = db.step(label, |c| {
+                let mut m = Meter::new(job, Phase::Write, Some(edits.len() as u64))?;
+                for e in edits {
+                    m.add(1)?;
+                    c.edit(e)?;
+                }
+                m.finish();
+                Ok(())
+            })?;
+            Ok(r.1)
+        })
+    }
+
+    /// Makes what `f` does one step, or nothing at all when it fails. Says whether anything changed.
+    fn step<T>(&mut self, label: &str, f: impl FnOnce(&mut Changes) -> Result<T>) -> Result<(T, bool)> {
         let tx = write(&mut self.conn, self.writable)?;
         let mut c = Changes::begin(&tx, label, &self.keys, &self.body)?;
-        for e in edits {
-            c.edit(e)?;
-        }
-        // Without a change this also takes back the two statements above.
+        let r = f(&mut c)?;
+        // Without a change this also takes back what beginning did.
         if c.seen.is_empty() {
-            return Ok(false);
+            return Ok((r, false));
         }
         let built = c.built;
         finish(tx, built)?;
-        Ok(true)
+        Ok((r, true))
+    }
+
+    /// [`Database::step`] for changes to many entries.
+    pub(crate) fn bulk<T>(&mut self, label: &str, f: impl FnOnce(&mut Changes) -> Result<T>) -> Result<(T, bool)> {
+        self.with_large_cache(|db| db.step(label, f))
+    }
+
+    pub(crate) fn key_rules(&self) -> &NormProfile {
+        &self.keys
+    }
+
+    /// The entries that have this key, and whether a redirect has it.
+    pub(crate) fn holders(&self, key: &str) -> Result<(Vec<Uuid>, bool)> {
+        holders(&self.conn, key)
+    }
+
+    pub(crate) fn all_keys(&self) -> Result<HashSet<String>> {
+        all_keys(&self.conn)
+    }
+
+    /// Calls `f` with the typed text of every entry that `of` names, a part of them at a time, on
+    /// several threads.
+    pub(crate) fn scan_texts<T: Send>(&self, of: &(dyn Fn(Uuid) -> bool + Sync), f: &(dyn Fn(&TextRow, &str) -> Option<T> + Sync), job: &dyn Job) -> Result<Vec<T>> {
+        let mut m = Meter::new(job, Phase::Read, Some(self.counts()?.0))?;
+        let mut out = Vec::new();
+        text_parts(&self.conn, &mut |part| {
+            m.add(part.len() as u64)?;
+            let found: Vec<Option<T>> = part.into_par_iter().filter(|r| of(r.uid)).map(|r| Ok(f(&r, &r.text.decode()?))).collect::<Result<_>>()?;
+            out.extend(found.into_iter().flatten());
+            Ok(())
+        })?;
+        m.finish();
+        Ok(out)
     }
 
     /// Makes an import and all changes `f` makes with it, as one step like [`Database::apply`], or
@@ -1025,7 +1077,7 @@ enum Kind {
 }
 
 /// One change set being made.
-struct Changes<'a> {
+pub(crate) struct Changes<'a> {
     tx: &'a Transaction<'a>,
     set: i64,
     keys: &'a NormProfile,
@@ -1051,7 +1103,80 @@ impl<'a> Changes<'a> {
         Ok(Changes { set: tx.last_insert_rowid(), tx, keys, body, now, seen: HashMap::new(), built: false })
     }
 
-    fn edit(&mut self, e: &Edit) -> Result<()> {
+    /// Every key an entry or redirect has now.
+    pub fn all_keys(&self) -> Result<HashSet<String>> {
+        all_keys(self.tx)
+    }
+
+    /// The entries that have this key, and whether a redirect has it.
+    pub fn holders(&self, key: &str) -> Result<(Vec<Uuid>, bool)> {
+        holders(self.tx, key)
+    }
+
+    /// A live entry's headword and hash.
+    pub fn entry(&self, uid: Uuid) -> Result<Option<(String, [u8; 8])>> {
+        Ok(EntryRow::load(self.tx, uid)?.filter(|r| r.deleted_at.is_none()).map(|r| (r.headword, r.body_hash)))
+    }
+
+    /// Every live redirect.
+    pub fn redirects(&self) -> Result<Vec<Redirect>> {
+        self.tx.prepare(&format!("{REDIRECT} ORDER BY id"))?.query_map([], read_redirect)?.map(|r| r?).collect()
+    }
+
+    /// Gives every entry the text `f` makes of the one it has, if it makes one. `f` also says how
+    /// often it changed something. Returns how many entries got one, and the sum of the others.
+    pub fn change_all_texts(&mut self, f: &(dyn Fn(&str) -> Option<(String, usize)> + Sync), job: &dyn Job) -> Result<(usize, usize)> {
+        let total: i64 = self.tx.query_row("SELECT count(*) FROM entry_body", [], |r| r.get(0))?;
+        let (mut m, mut sum) = (Meter::new(job, Phase::Write, Some(total as u64))?, (0, 0));
+        let tx = self.tx;
+        text_parts(tx, &mut |part| {
+            m.add(part.len() as u64)?;
+            let (entries, times) = self.change_texts(part, f)?;
+            sum = (sum.0 + entries, sum.1 + times);
+            Ok(())
+        })?;
+        m.finish();
+        Ok(sum)
+    }
+
+    /// [`Changes::change_all_texts`] for some entries, which must have the texts with these hashes.
+    pub fn change_these_texts(&mut self, these: &[(Uuid, [u8; 8])], f: &(dyn Fn(&str) -> Option<(String, usize)> + Sync), job: &dyn Job) -> Result<(usize, usize)> {
+        let (mut m, mut sum) = (Meter::new(job, Phase::Write, Some(these.len() as u64))?, (0, 0));
+        for part in these.chunks(TEXTS) {
+            m.add(part.len() as u64)?;
+            let mut rows = Vec::with_capacity(part.len());
+            for &(uid, hash) in part {
+                let row = EntryRow::load(self.tx, uid)?.filter(|r| r.deleted_at.is_none() && r.body_hash == hash).ok_or_else(|| Error::Outdated("an entry was changed since it was searched".into()))?;
+                let text = Text::load(self.tx, row.id)?.ok_or_else(|| Error::Corrupt(format!("entry {uid} has no text")))?;
+                rows.push(TextRow { uid, row, text });
+            }
+            let (entries, times) = self.change_texts(rows, f)?;
+            sum = (sum.0 + entries, sum.1 + times);
+        }
+        m.finish();
+        Ok(sum)
+    }
+
+    fn change_texts(&mut self, rows: Vec<TextRow>, f: &(dyn Fn(&str) -> Option<(String, usize)> + Sync)) -> Result<(usize, usize)> {
+        let body = self.body;
+        let new: Vec<Option<(TextRow, Ready, usize)>> = rows.into_par_iter().map(|r| {
+            let old = r.text.decode()?;
+            Ok(f(&old).filter(|n| n.0 != old).map(|(new, times)| (r, Ready::new(&new, body), times)))
+        }).collect::<Result<_>>()?;
+        let mut sum = (0, 0);
+        for (TextRow { uid, mut row, text }, new, times) in new.into_iter().flatten() {
+            self.remember_entry(uid, &row)?;
+            self.remember_text(uid, &text)?;
+            (row.body_hash, row.updated_at) = (new.hash, self.now);
+            row.store(self.tx, uid, self.keys)?;
+            new.text.store(self.tx, row.id)?;
+            self.built = true;
+            sum = (sum.0 + 1, sum.1 + times);
+        }
+        Ok(sum)
+    }
+
+    pub fn edit(&mut self, e: &Edit) -> Result<()> {
         match e {
             Edit::AddEntry { uid, headword, text, status } => {
                 check_word("headword", headword)?;
@@ -1235,6 +1360,56 @@ impl<'a> Changes<'a> {
         }
         Ok(())
     }
+}
+
+/// An entry with its text, as it is stored.
+pub(crate) struct TextRow {
+    pub uid: Uuid,
+    row: EntryRow,
+    text: Text,
+}
+
+impl TextRow {
+    pub fn headword(&self) -> &str {
+        &self.row.headword
+    }
+    pub fn seq(&self) -> i64 {
+        self.row.seq
+    }
+    pub fn hash(&self) -> [u8; 8] {
+        self.row.body_hash
+    }
+}
+
+/// How many texts are worked on at once.
+const TEXTS: usize = 1000;
+
+/// Reads all texts in parts, so that `f` never changes rows a running query still reads.
+fn text_parts(c: &Connection, f: &mut dyn FnMut(Vec<TextRow>) -> Result<()>) -> Result<()> {
+    let mut s = c.prepare(
+        "SELECT e.id, e.uid, e.headword, e.seq, e.status, e.body_hash, e.updated_at, b.codec, b.data
+         FROM entry_body b JOIN entry e ON e.id = b.entry_id WHERE b.entry_id > ?1 AND e.deleted_at IS NULL ORDER BY b.entry_id LIMIT ?2",
+    )?;
+    let mut last = i64::MIN;
+    loop {
+        let part: Vec<TextRow> = s.query_map([last, TEXTS as i64], |r| {
+            let row = EntryRow { id: r.get(0)?, headword: r.get(2)?, seq: r.get(3)?, status: r.get(4)?, body_hash: r.get(5)?, updated_at: r.get(6)?, deleted_at: None, origins: Vec::new() };
+            Ok(TextRow { uid: uid_at(r, 1)?, row, text: Text { codec: r.get(7)?, data: r.get(8)? } })
+        })?.collect::<rusqlite::Result<_>>()?;
+        let Some(end) = part.last() else { return Ok(()) };
+        last = end.row.id;
+        f(part)?;
+    }
+}
+
+fn all_keys(c: &Connection) -> Result<HashSet<String>> {
+    Ok(c.prepare("SELECT norm_key FROM entry WHERE deleted_at IS NULL UNION ALL SELECT norm_key FROM redirect WHERE deleted_at IS NULL")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+}
+
+fn holders(c: &Connection, key: &str) -> Result<(Vec<Uuid>, bool)> {
+    let entries = c.prepare_cached("SELECT uid FROM entry WHERE norm_key = ?1 AND deleted_at IS NULL")?.query_map([key], |r| uid_at(r, 0))?.collect::<rusqlite::Result<_>>()?;
+    let redirect = c.prepare_cached("SELECT EXISTS (SELECT 1 FROM redirect WHERE norm_key = ?1 AND deleted_at IS NULL)")?.query_row([key], |r| r.get(0))?;
+    Ok((entries, redirect))
 }
 
 /// Swaps every item of a change set with its row. Returns whether that reaches the built file.

@@ -5,6 +5,7 @@
 //! apps' native libraries don't use it.
 
 pub mod build;
+pub mod bulk;
 pub mod check;
 mod db;
 mod error;

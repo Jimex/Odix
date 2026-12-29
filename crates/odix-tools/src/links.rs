@@ -45,13 +45,18 @@ pub fn rewrite_url(u: &str) -> Option<String> {
 }
 
 pub fn rewrite(html: &str) -> Cow<'_, str> {
+    map_urls(html, &mut rewrite_url)
+}
+
+/// Replaces the `src` and `href` values that `f` gives another one for.
+pub fn map_urls<'a>(html: &'a str, f: &mut dyn FnMut(&str) -> Option<String>) -> Cow<'a, str> {
     attr_re().replace_all(html, |c: &regex::Captures| {
         let (val, q) = match (c.get(2), c.get(3)) {
             (Some(v), _) => (v.as_str(), '"'),
             (_, Some(v)) => (v.as_str(), '\''),
             _ => ("", '"'),
         };
-        match rewrite_url(val) {
+        match f(val) {
             Some(n) => format!("{}{q}{n}{q}", &c[1]),
             None => c[0].to_string(),
         }
@@ -73,17 +78,7 @@ pub fn unrewrite_url(u: &str) -> Option<String> {
 
 /// [`rewrite`] undone for MDict source text (see [`unrewrite_url`]).
 pub fn unrewrite(html: &str) -> Cow<'_, str> {
-    attr_re().replace_all(html, |c: &regex::Captures| {
-        let (val, q) = match (c.get(2), c.get(3)) {
-            (Some(v), _) => (v.as_str(), '"'),
-            (_, Some(v)) => (v.as_str(), '\''),
-            _ => ("", '"'),
-        };
-        match unrewrite_url(val) {
-            Some(n) => format!("{}{q}{n}{q}", &c[1]),
-            None => c[0].to_string(),
-        }
-    })
+    map_urls(html, &mut unrewrite_url)
 }
 
 #[cfg(test)]
