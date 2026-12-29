@@ -1,6 +1,6 @@
 # Finding shared markup in a project
 
-**A design that was agreed on.** Step 1, finding and moving, is built; [project-format.md](project-format.md#moving-markup) describes it. When the rest is too, this page goes.
+**A design that was agreed on.** Steps 1 and 2 are built; [project-format.md](project-format.md) describes them under [Moving markup](project-format.md#moving-markup) and [After a move](project-format.md#after-a-move). When step 3 is too, this page goes.
 
 Studio looks through all entries for markup they share at their start and end, and moves what the author chooses into the templates. The `.odix` format, the readers and the apps don't change. The project's database gets a new format version.
 
@@ -91,7 +91,7 @@ CREATE TABLE moved_entry (
 - **The source didn't change an entry** if its text, cut only as at the import, has the hash in `entry_origin`.
 - **The author didn't change it** if following `before` → `after` from that hash leads to the present text.
 - An entry the author edited before the move has no such chain. It counts as changed by the author, which is right.
-- The new import notes all the cuts, so for the version after it the moves are no longer needed.
+- An import notes its cut without the moves, because entries it doesn't touch keep their older origins. So the moves stay needed.
 - Moves that are undone don't count. Undo removes the rows of `moved_entry` and redo writes them again, because an entry may have gone and come back in between, or the rules of the hashes may have changed.
 
 **Patches from DictTango** name the text they were made on by its hash. After a move no text in the next build has its old hash, so an edit made on an older build would find nothing. With `before`, the comparison recognises it, and cuts the edit's text in the same way. In compact HTML this isn't possible, because the hash is of the expanded text; there such edits are conflicts.
@@ -107,7 +107,7 @@ Measured with 200,000 made-up entries: 1.4 s to search, 6 s to move with the sna
 ## Steps
 
 1. **Built. `odix-project`:** finding, cutting, moving, undo with the templates, format 3. Tests: when only wrappers are moved, every page has the same HTML as before, except for white space at the ends of entries; stopping at every point leaves the state before or after; build, snapshot and undo in between.
-2. **`odix-project`:** updates and patches after a move, with the random edits of `tests/update.rs`. No release between 1 and 2, because until then updates give false conflicts.
+2. **Built. `odix-project`:** updates and patches after a move, with the random edits of `tests/update.rs`. No release between 1 and 2, because until then updates give false conflicts.
 3. **Studio:** the button, the tab, undo's question. The window test gets a part for it.
 
 ## Decided

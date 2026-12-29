@@ -17,12 +17,13 @@ use rayon::prelude::*;
 use uuid::Uuid;
 
 use crate::build::rename_patiently;
-use crate::db::{line_of, newest_of, Compared, ComparedRedirect, Cut, EntryStatus, Import, ImportFile, ImportInfo, Importing, Ready, Target};
+use crate::db::{line_of, newest_of, Compared, ComparedRedirect, Cut, EntryStatus, Import, ImportFile, ImportInfo, Importing, Move, Ready, Target};
 use crate::error::{At, Error, Result};
 use crate::import::{cut_of, first_of, open_source, stem, Kind, Opened};
 use crate::manifest::{as_file_name, Resource, ResourceKind};
 use crate::media::free_name;
 use crate::project::Project;
+use crate::shared::Cut as SharedCut;
 use crate::snapshot;
 use crate::text::BodyRules;
 
@@ -201,6 +202,8 @@ pub struct Comparison {
     about: About,
     project: Uuid,
     body: BodyRules,
+    /// The markup that was moved into the templates.
+    moves: Vec<Move>,
 }
 
 /// What is noted about the import.
@@ -216,8 +219,11 @@ struct SourceTexts {
     prepared: Prepared,
     keys: Vec<Box<str>>,
     cut: Cutter,
-    /// By record.
+    /// By record, of the text as it would be stored.
     hashes: Vec<[u8; 8]>,
+    /// The same for the text before the later moves of markup, for entries that were imported then:
+    /// by the number of moves that are taken off already.
+    earlier: Vec<(usize, Vec<[u8; 8]>)>,
 }
 
 /// What [`Project::update`] did.
@@ -287,11 +293,32 @@ struct Cutter {
     around: Option<(String, String)>,
     /// Head tags to take off; `None`: all.
     tags: Option<Arc<HashSet<String>>>,
+    /// The markup that was moved into the templates, which goes after all this: from the move with
+    /// this number on.
+    moves: Arc<Vec<SharedCut>>,
+    from: usize,
 }
 
 impl Cutter {
-    /// The text, and whether it lacks the header or footer.
+    /// The text, and whether it lacks something that the templates have around every entry.
     fn cut(&self, body: String, tags: &HeadTags) -> (String, bool) {
+        self.cut_in_steps(body, tags, &mut |_, _| ())
+    }
+
+    /// The same; `f` gets the text before each move, with the move's number.
+    fn cut_in_steps(&self, body: String, tags: &HeadTags, f: &mut dyn FnMut(usize, &str)) -> (String, bool) {
+        let (mut text, mut lacks) = self.cut_import(body, tags);
+        for (n, cut) in self.moves.iter().enumerate().skip(self.from) {
+            f(n, &text);
+            let (less, l) = cut.take_from(&text);
+            text = less.unwrap_or(text);
+            lacks |= l;
+        }
+        (text, lacks)
+    }
+
+    /// The text as an import stores it, without the moves.
+    fn cut_import(&self, body: String, tags: &HeadTags) -> (String, bool) {
         let mut kept = String::new();
         let mut taken = false;
         for (key, at) in &tags.tags {
@@ -373,11 +400,11 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
     drop(src);
 
     let line = follows.map_or(Vec::new(), |f| line_of(&imports, f));
-    let (entries, project_redirects) = db.compared(&line, job)?;
+    let (entries, project_redirects, moves) = db.compared(&line, job)?;
     let templates = links_rewritten(&p.templates()?);
     let loaded = page_head_keys(&templates.page_head);
-    let source = SourceTexts { hashes: Vec::new(), cut: Cutter::default(), prepared, keys };
-    let mut c = Comparison::new(p, files, (entries, project_redirects), source, About { kind, files: hashed, note, noted: Cut::default() });
+    let source = SourceTexts { hashes: Vec::new(), earlier: Vec::new(), cut: Cutter::default(), prepared, keys };
+    let mut c = Comparison::new(p, files, (entries, project_redirects, moves), source, About { kind, files: hashed, note, noted: Cut::default() });
     (c.follows, c.imported_before, c.warnings, c.own) = (follows, imported_before, warnings, own);
     (c.remember, c.partial) = (follows.is_some() && !partial, partial);
     c.has_media = !own && media::has_any(files)?;
@@ -385,12 +412,19 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
     let words = Words::new(&c.source, &c.entries, own);
     let theirs = &c.source.prepared.templates;
     let (header, footer) = (theirs.entry_header.clone(), theirs.entry_footer.clone());
-    let candidates = match relation {
+    let cuts = moved_cuts(&c.moves);
+    let mut candidates = match relation {
         Relation::Newer(_) => cutters(db.import_cut(follows.expect("it is newer"))?, &templates, theirs, was_given, &loaded),
         Relation::Other { cut_markup: true } => vec![Cutter { header, footer, bare: was_given, ..Default::default() }],
         Relation::Other { .. } => vec![Cutter { around: was_given.then_some((header, footer)), ..Default::default() }],
-        Relation::Own => vec![Cutter { header, footer, bare: true, tags: Some(Arc::default()), ..Default::default() }],
+        // The file may have been built before some of the moves; it doesn't say when.
+        Relation::Own => (0..=cuts.len()).rev().map(|from| Cutter { header: header.clone(), footer: footer.clone(), bare: true, tags: Some(Arc::default()), moves: cuts.clone(), from, ..Default::default() }).collect(),
     };
+    if follows.is_some() {
+        // The markup is taken off as it was in the project: by the first import, then by each move.
+        let from = line.last().map_or(Ok(0), |first| db.moves_before(*first, &c.moves))?;
+        candidates.iter_mut().for_each(|c| (c.moves, c.from) = (cuts.clone(), from));
+    }
     let facts = c.source.read(candidates, &words, &c.entries, &c.body, d.content == ContentType::HtmlCompact && c.source.prepared.content == ContentType::Html, job)?;
     c.pair(&words, &facts);
     c.compare_redirects(&d.key_rules(), job)?;
@@ -432,6 +466,11 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
         c.about.noted.head_tags.extend(loaded.iter().filter(|t| !seen.contains(*t)).cloned());
     }
     Ok(c)
+}
+
+/// What the moves took out, for texts of a source.
+fn moved_cuts(moves: &[Move]) -> Arc<Vec<SharedCut>> {
+    Arc::new(moves.iter().map(|m| m.cut.clone().with_links_rewritten()).collect())
 }
 
 /// The import a newer version follows.
@@ -503,7 +542,7 @@ fn cutters(noted: Option<Cut>, own: &Templates, theirs: &Templates, was_given: b
         // What comes without its markup needs it back for any other cut.
         let bare = was_given && (h, f) == (&found.header, &found.footer);
         let around = (was_given && !bare).then(|| (found.header.clone(), found.footer.clone()));
-        Cutter { header: h.into(), footer: f.into(), bare, around, tags: Some(t.clone()) }
+        Cutter { header: h.into(), footer: f.into(), bare, around, tags: Some(t.clone()), ..Default::default() }
     };
     around.iter().flat_map(|(h, f)| tags.iter().map(|t| cutter(h, f, t))).collect()
 }
@@ -534,6 +573,8 @@ struct Words {
     entries: Vec<(u32, u32)>,
     /// By word: whether a live entry has this headword now.
     live: Vec<bool>,
+    /// The source is the project's own dictionary.
+    own: bool,
 }
 
 impl Words {
@@ -560,7 +601,7 @@ impl Words {
         }
         records.sort_unstable();
         of.sort_unstable();
-        Words { records, entries: of, live }
+        Words { records, entries: of, live, own }
     }
 
     fn of(v: &[(u32, u32)], word: u32) -> &[(u32, u32)] {
@@ -585,17 +626,24 @@ impl SourceTexts {
         if matches!(self.prepared.content, ContentType::Html | ContentType::HtmlCompact) { head_tags(body) } else { HeadTags::default() }
     }
 
+    /// The hash of a record's text without what the first `stage` moves took, to be compared with one
+    /// that was noted then.
+    fn hash_at(&self, stage: usize, record: u32) -> [u8; 8] {
+        self.earlier.iter().find(|e| e.0 == stage).map_or(&self.hashes, |e| &e.1)[record as usize]
+    }
+
     /// Reads every text, decides how the shared markup is cut off and computes the hashes.
     fn read(&mut self, candidates: Vec<Cutter>, words: &Words, entries: &[Compared], body: &BodyRules, markers: bool, job: &dyn Job) -> Result<Facts> {
         let records: Vec<u32> = self.records().collect();
         let xxh = |t: &str| body.hash(t);
         // The text most entries should have, to find out how the markup was cut off before.
-        let mut before: HashSet<(u32, [u8; 8])> = HashSet::new();
+        let mut before: HashSet<(u32, usize, [u8; 8])> = HashSet::new();
+        let last = candidates[0].moves.len();
         if candidates.len() > 1 {
             before.extend(words.entries.iter().filter_map(|&(w, e)| {
                 let e = &entries[e as usize];
-                let o = e.origin.as_ref()?;
-                o.hash.or((!e.deleted).then_some(e.hash)).map(|h| (w, h))
+                let then = e.origin.as_ref().and_then(|o| Some((w, o.stage, o.hash?)));
+                then.or((!e.deleted && (words.own || e.origin.is_some())).then_some((w, last, e.hash)))
             }));
         }
         let mut word_of = vec![0u32; self.keys.len()];
@@ -612,7 +660,9 @@ impl SourceTexts {
                 let text = self.prepared.read_whole(r as usize)?;
                 let tags = self.head_tags(&text);
                 for (c, n) in candidates.iter().zip(&scores) {
-                    if before.contains(&(word_of[r as usize], xxh(&c.cut(text.clone(), &tags).0))) {
+                    let (word, mut fits) = (word_of[r as usize], false);
+                    let text = c.cut_in_steps(text.clone(), &tags, &mut |stage, t| fits = fits || before.contains(&(word, stage, xxh(t)))).0;
+                    if fits || before.contains(&(word, last, xxh(&text))) {
                         n.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -626,21 +676,36 @@ impl SourceTexts {
         let mut facts = Facts { of: vec![Fact::default(); self.keys.len()], tags: Vec::new() };
         let mut tag_ids: HashMap<String, u32> = HashMap::new();
         self.hashes = vec![[0; 8]; self.keys.len()];
+        let mut stages: Vec<usize> = entries.iter().filter_map(|e| e.origin.as_ref()).map(|o| o.stage).filter(|s| *s < last).collect();
+        stages.sort_unstable();
+        stages.dedup();
+        self.earlier = stages.iter().map(|&s| (s, self.hashes.clone())).collect();
         let mut meter = Meter::new(job, Phase::Verify, Some(records.len() as u64))?;
         for batch in records.chunks(BATCH) {
-            let read: Vec<([u8; 8], Fact, Vec<String>)> = batch
+            let read: Vec<ReadRecord> = batch
                 .par_iter()
                 .map(|&r| {
                     check(job)?;
                     let text = self.prepared.read_whole(r as usize)?;
                     let tags = self.head_tags(&text);
                     // Those that stay for a newer version, those that go for another dictionary.
-                    let told = tags.tags.iter().filter(|t| self.cut.tags.as_ref().is_none_or(|known| !known.contains(&t.0))).map(|t| t.0.clone()).collect();
-                    let (text, lacks) = self.cut.cut(text, &tags);
-                    Ok((xxh(&text), Fact { lacks, marker: markers && has_marker(&text), tag: None }, told))
+                    let mut told: Vec<String> = tags.tags.iter().filter(|t| self.cut.tags.as_ref().is_none_or(|known| !known.contains(&t.0))).map(|t| t.0.clone()).collect();
+                    let mut then = Vec::with_capacity(stages.len());
+                    let (text, lacks) = self.cut.cut_in_steps(text, &tags, &mut |stage, t| {
+                        if stages.contains(&stage) {
+                            then.push(xxh(t));
+                        }
+                    });
+                    if self.cut.from < last && !told.is_empty() {
+                        // A move may have taken them after all.
+                        let left = self.head_tags(&text).tags;
+                        told.retain(|t| left.iter().any(|l| l.0 == *t));
+                    }
+                    Ok((xxh(&text), then, Fact { lacks, marker: markers && has_marker(&text), tag: None }, told))
                 })
                 .collect::<Result<_>>()?;
-            for (&r, (hash, mut fact, told)) in batch.iter().zip(read) {
+            for (&r, (hash, then, mut fact, told)) in batch.iter().zip(read) {
+                self.earlier.iter_mut().zip(then).for_each(|(e, h)| e.1[r as usize] = h);
                 for t in told.into_iter().rev() {
                     let id = *tag_ids.entry(t).or_insert_with_key(|t| {
                         facts.tags.push(t.clone());
@@ -658,25 +723,38 @@ impl SourceTexts {
     }
 }
 
+/// A record's hash, the earlier ones, what else is known about it, and the head tags to tell of.
+type ReadRecord = ([u8; 8], Vec<[u8; 8]>, Fact, Vec<String>);
+
 /// Records looked at to decide how the shared markup is cut off.
 const SAMPLE: usize = 20_000;
 
-/// One of the texts an entry has or had, as its hash.
-type HashOf<'a> = &'a dyn Fn(&u32) -> Option<[u8; 8]>;
+/// One of the texts an entry has or had, as its hash, and after how many moves of markup it had it;
+/// `usize::MAX`: after all of them.
+type HashOf<'a> = &'a dyn Fn(&u32) -> Option<(usize, [u8; 8])>;
 
 /// A record and an entry that belong together, as far as there are both, and whether that is unsure.
 type Pair = (Option<u32>, Option<u32>, bool);
 
 /// Pairs records with entries of the same text, as `hash` gives it, and removes them from the lists.
-fn pair_same(left: &mut Vec<u32>, hashes: &[[u8; 8]], ours: &mut Vec<u32>, hash: HashOf, out: &mut Vec<Pair>) {
-    let mut by_hash: HashMap<[u8; 8], VecDeque<u32>> = HashMap::new();
-    ours.iter().filter_map(|e| Some((hash(e)?, *e))).for_each(|(h, e)| by_hash.entry(h).or_default().push_back(e));
+fn pair_same(left: &mut Vec<u32>, source: &SourceTexts, ours: &mut Vec<u32>, hash: HashOf, out: &mut Vec<Pair>) {
+    // With their places in the list, of which the first counts.
+    type Places = VecDeque<(usize, u32)>;
+    let mut by_hash: HashMap<(usize, [u8; 8]), Places> = HashMap::new();
+    ours.iter().enumerate().filter_map(|(n, e)| Some((hash(e)?, (n, *e)))).for_each(|(h, e)| by_hash.entry(h).or_default().push_back(e));
     if by_hash.is_empty() || left.is_empty() {
         return;
     }
+    let mut stages: Vec<usize> = by_hash.keys().map(|k| k.0).collect();
+    stages.sort_unstable();
+    stages.dedup();
     let mut found = HashSet::new();
-    left.retain(|&r| match by_hash.get_mut(&hashes[r as usize]).and_then(VecDeque::pop_front) {
-        Some(e) => {
+    let mut first = |r: u32| {
+        let key = stages.iter().map(|&s| (s, source.hash_at(s, r))).filter_map(|k| Some((by_hash.get(&k)?.front()?.0, k))).min()?.1;
+        by_hash.get_mut(&key)?.pop_front()
+    };
+    left.retain(|&r| match first(r) {
+        Some((_, e)) => {
             out.push((Some(r), Some(e), false));
             found.insert(e);
             false
@@ -687,13 +765,13 @@ fn pair_same(left: &mut Vec<u32>, hashes: &[[u8; 8]], ours: &mut Vec<u32>, hash:
 }
 
 /// [`pairs`] for the project's own dictionary, where only the present texts and places are known.
-fn own_pairs(records: &[u32], hashes: &[[u8; 8]], ours: &[u32], entries: &[Compared]) -> Vec<Pair> {
+fn own_pairs(records: &[u32], source: &SourceTexts, ours: &[u32], entries: &[Compared]) -> Vec<Pair> {
     let entry = |e: &u32| &entries[*e as usize];
     let (mut deleted, mut live): (Vec<u32>, Vec<u32>) = ours.iter().partition(|e| entry(e).deleted);
     live.sort_by_key(|e| entry(e).seq);
     let (mut left, mut out) = (records.to_vec(), Vec::new());
-    pair_same(&mut left, hashes, &mut live, &|e| Some(entry(e).hash), &mut out);
-    pair_same(&mut left, hashes, &mut deleted, &|e| Some(entry(e).hash), &mut out);
+    pair_same(&mut left, source, &mut live, &|e| Some((usize::MAX, entry(e).hash)), &mut out);
+    pair_same(&mut left, source, &mut deleted, &|e| Some((usize::MAX, entry(e).hash)), &mut out);
     if live.is_empty() {
         // The author changed and then deleted them.
         let n = left.len().min(deleted.len());
@@ -711,7 +789,7 @@ fn own_pairs(records: &[u32], hashes: &[[u8; 8]], ours: &[u32], entries: &[Compa
 
 /// Finds out which records and entries of one headword belong together. `entries` with an origin
 /// were imported under this headword.
-fn pairs(records: &[u32], hashes: &[[u8; 8]], ours: &[u32], entries: &[Compared]) -> Vec<Pair> {
+fn pairs(records: &[u32], source: &SourceTexts, ours: &[u32], entries: &[Compared]) -> Vec<Pair> {
     let entry = |e: &u32| &entries[*e as usize];
     let origin = |e: &u32| entry(e).origin.as_ref();
     // In the order the source had them. An entry that the newest version with changes for this
@@ -723,17 +801,17 @@ fn pairs(records: &[u32], hashes: &[[u8; 8]], ours: &[u32], entries: &[Compared]
 
     let mut out: Vec<Pair> = Vec::new();
     let mut left: Vec<u32> = records.to_vec();
-    let base = |e: &u32| origin(e).and_then(|o| o.hash);
+    let base = |e: &u32| origin(e).and_then(|o| Some((o.stage, o.hash?)));
     let live = |e: &u32| !entry(e).deleted;
     // The same text: first as it was imported, then as it is now.
     let same: [HashOf; 4] = [
         &|e| base(e).filter(|_| live(e)),
         &|e| base(e).filter(|_| !live(e)),
-        &|e| (live(e) && origin(e).is_some()).then(|| entry(e).hash),
-        &|e| (live(e) && origin(e).is_none()).then(|| entry(e).hash),
+        &|e| (live(e) && origin(e).is_some()).then(|| (usize::MAX, entry(e).hash)),
+        &|e| (live(e) && origin(e).is_none()).then(|| (usize::MAX, entry(e).hash)),
     ];
     for hash in same {
-        pair_same(&mut left, hashes, &mut ours, hash, &mut out);
+        pair_same(&mut left, source, &mut ours, hash, &mut out);
     }
 
     // What has another text. An entry without an origin isn't paired by its place.
@@ -749,7 +827,7 @@ fn pairs(records: &[u32], hashes: &[[u8; 8]], ours: &[u32], entries: &[Compared]
 }
 
 impl Comparison {
-    fn new(p: &Project, files: &[PathBuf], (entries, project_redirects): (Vec<Compared>, Vec<ComparedRedirect>), source: SourceTexts, about: About) -> Comparison {
+    fn new(p: &Project, files: &[PathBuf], (entries, project_redirects, moves): (Vec<Compared>, Vec<ComparedRedirect>, Vec<Move>), source: SourceTexts, about: About) -> Comparison {
         Comparison {
             items: Vec::new(),
             redirects: Vec::new(),
@@ -773,6 +851,7 @@ impl Comparison {
             about,
             project: p.manifest().project_id,
             body: p.db().rules().clone(),
+            moves,
         }
     }
 
@@ -788,11 +867,14 @@ impl Comparison {
             let mut given_up = false;
             let list = if records.is_empty() { &mut gone } else { &mut self.items };
             let pairs = if self.own { own_pairs } else { pairs };
-            for (record, entry, unsure) in pairs(&records, &self.source.hashes, &ours, &self.entries) {
+            for (record, entry, unsure) in pairs(&records, &self.source, &ours, &self.entries) {
                 let e = entry.map(|e| &self.entries[e as usize]);
                 let theirs = record.map(|r| self.source.hashes[r as usize]);
                 let bad = record.map(|r| facts.of[r as usize]).and_then(|f| if f.lacks { Some(Reason::Markup) } else { f.marker.then_some(Reason::Marker) });
-                let base = e.and_then(|e| e.origin.as_ref()).and_then(|o| o.hash);
+                let origin = e.and_then(|e| e.origin.as_ref());
+                // Whether the source and the author left what was imported as it was.
+                let same_source = record.zip(origin).is_some_and(|(r, o)| o.hash == Some(self.source.hash_at(o.stage, r)));
+                let untouched = e.and_then(|e| e.is_untouched(&self.moves));
                 let conflict = |r| (Group::Conflict, Some(r), Choice::Keep);
                 let (group, reason, choice) = match (e, theirs) {
                     (None, _) if unsure => conflict(Reason::Unsure),
@@ -807,14 +889,14 @@ impl Comparison {
                     (Some(_), None) => (Group::Gone, None, Choice::Keep),
                     (Some(e), Some(_)) if e.deleted => if unsure { conflict(Reason::Unsure) } else { (Group::DeletedHere, None, Choice::Keep) },
                     (Some(e), Some(t)) if t == e.hash => (Group::Same, None, Choice::Keep),
-                    (Some(_), _) if theirs == base => (Group::ChangedHere, None, Choice::Keep),
+                    (Some(_), _) if same_source => (Group::ChangedHere, None, Choice::Keep),
                     _ if unsure => conflict(Reason::Unsure),
-                    (Some(e), _) if base == Some(e.hash) => match bad {
+                    (Some(_), _) if untouched == Some(true) => match bad {
                         Some(r) => conflict(r),
                         None => (Group::ChangedInSource, None, Choice::Take),
                     },
                     _ if self.own => conflict(Reason::NoBase),
-                    _ => conflict(if base.is_none() { Reason::BaseUnknown } else { Reason::BothChanged }),
+                    _ => conflict(if untouched.is_none() { Reason::BaseUnknown } else { Reason::BothChanged }),
                 };
                 list.push(Item { group, reason, choice, record, entry });
             }
@@ -1092,7 +1174,10 @@ impl Comparison {
             }
             // One the author wrote stays the author's, also when the source has the same.
             let Some(o) = origin.filter(|_| self.follows.is_some()) else { continue };
-            settled &= o.hash == Some(self.source.hashes[record as usize]) && last.is_none_or(|(import, before)| o.import == import && o.record > before);
+            settled &= o.hash == Some(self.source.hash_at(o.stage, record)) && last.is_none_or(|(import, before)| o.import == import && o.record > before);
+            // It wasn't there as it was imported when markup was moved, so nothing leads from that to
+            // the text it gets now.
+            settled &= i.choice != Choice::Take || o.stage == self.moves.len();
             last = Some((o.import, o.record));
             origins.push(Change::Origin(entry, record));
         }
@@ -1228,6 +1313,9 @@ impl Project {
             return Err(Error::Outdated("the content type is another one now".into()));
         }
         let imports = self.db().imports()?;
+        if !self.db().moves()?.iter().map(|m| (m.set, &m.cut)).eq(c.moves.iter().map(|m| (m.set, &m.cut))) {
+            return Err(Error::Outdated("markup was moved into the templates, or back".into()));
+        }
         if c.follows.is_some_and(|f| newest_of(&imports, f) != Some(f)) {
             return Err(Error::Outdated("there is a newer import, or the last one was undone".into()));
         }

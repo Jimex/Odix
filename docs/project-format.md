@@ -288,7 +288,7 @@ Markup that entries share at their start and end can be moved into the templates
 - **Entries and files together:** the transaction that changes the entries also writes the new texts of the changed templates into `info`, as `templates`. Then the files are written and the row is deleted. As long as it is there, it counts instead of the files, for every reader. Whoever opens the project for writing next finishes the work.
 - **A template that was changed since** stops undo and redo, unless the program says to go back all the same. Then a snapshot is made first, as before every move.
 
-**Not built yet:** updates and patches don't look at `markup_move`. After a move, an update takes every moved entry for one the author changed.
+[Newer versions and patches](#after-a-move) are compared as if nothing had been moved.
 
 ### Origins
 
@@ -464,6 +464,21 @@ A new version must lose exactly what the first import cut off, or every entry lo
 - An entry that lacks the header or footer keeps its whole text and is a conflict.
 - Leading style and script tags are cut off when the page head has the same or the earlier import cut them off. Others stay in the entry, with a warning.
 - **Another dictionary's header and footer stay in its entries** (a program can offer to cut them off). Its leading style and script tags are cut off, and those the page head doesn't have are listed: adding them would change all of the project's entries.
+
+### After a move
+
+[Moving markup](#moving-markup) changes nearly every text, but it isn't a change by the author. A newer version loses what the first import cut off, and then what each move took out since, in order.
+
+- **The source didn't change an entry** if its text, after only the moves that were made before the entry's origin, has the hash in `entry_origin`.
+- **The author didn't change it** if following `before` to `after` in `moved_entry` leads from that hash to the present one. If a move's hashes were made by other body rules, the base is unknown.
+- **A new or changed entry that lacks what is around every entry now** is a conflict, like one that lacks the header. Missing styles and scripts don't matter, and neither does anything that went to a page part.
+- An import notes the header and footer without the moves. An entry that gets the source's text gets a new origin too, if there was a move since its last one.
+- **Another dictionary** keeps its markup. Only moves made after its first import count for its newer versions.
+- **A patch made on an older build** names a text that is gone; `before` tells which entry it was, and the new text loses what was moved since. If it lacks some of that, it is a conflict. A note ends up inside a moved wrapper. In compact HTML the hashes are of another text, so such a change is a conflict.
+- **An older build of the project** doesn't say how old it is. The number of moves that makes most entries equal is used for all.
+- A comparison made before a move, or before one was undone or redone, can't be used for an import.
+
+This holds for imports into the project. `odix-cli merge` knows only the `.odix` file, so there an older patch finds no entry with its hash.
 
 ### Content types
 
@@ -719,6 +734,7 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - A patch gives the entries that `odix-cli merge` makes of the built file, and importing it again changes nothing.
 - New media win or lose as their place says, and importing them again packs nothing.
 - A project of format 1 is read, compared, built, changed, and brought back from its old snapshot.
+- Two copies of a project, one with moves of markup between random edits, newer versions and choices, get the same groups, reasons and texts, apart from the markup; so do patches made on a build from before the moves.
 
 **The rest**
 - Redirects that lead nowhere survive an import and are reported.

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use odix_project::import::{import, ImportOptions};
+use odix_project::shared::{find, Kind};
 use odix_project::update::{compare, is_own, look, Choice, Comparison, Group, Reason, Relation, Updated};
 use odix_project::{snapshot, Database, Edit, Error, Mode, Project, Target, Uuid};
 use odix_core::Odix;
@@ -1172,4 +1173,342 @@ fn what_a_source_may_be() {
     p.db_mut().undo().unwrap();
     assert_eq!(l(&p, "x.odix"), (false, vec![1, 2], Some(1)));
     assert!(look(&p, &[dir.join("missing.mdx")]).is_err());
+}
+
+// After markup was moved into the templates
+
+const WRAPPER: (&str, &str) = ("<div class=\"m\">", "</div>");
+
+/// Moves every shared part that is chosen, also where entries lack it.
+fn move_parts(p: &mut Project, which: impl Fn(&odix_project::shared::Part) -> bool) {
+    let s = find(p, &NoJob).unwrap();
+    let choices: Vec<_> = (0..s.parts.len()).filter(|&n| which(&s.parts[n])).map(|part| odix_project::shared::Choice { part, place: s.parts[part].places[0], to_all: true }).collect();
+    p.move_shared("Move", &s, &choices, &NoJob).unwrap();
+}
+
+/// The markup around a text that the import leaves in the entries, because one entry lacks it.
+fn marked(text: &str) -> String {
+    let css = if text.len().is_multiple_of(3) { "" } else { "<link href=\"m.css\">" };
+    format!("{}{css}<p>{text}</p>{}", WRAPPER.0, WRAPPER.1)
+}
+
+fn marked_source(dir: &Path, name: &str, records: &[(&str, &str)]) {
+    let full: Vec<(&str, String)> = records.iter().map(|&(k, t)| (k, if t.starts_with('@') { t.into() } else { marked(t) })).chain([("odd", "bare".into())]).collect();
+    plain(dir, name, &full.iter().map(|(k, t)| (*k, t.as_str())).collect::<Vec<_>>());
+}
+
+/// An entry's text after the outer part was moved, or both.
+fn without_moved(text: &str, moves: usize) -> String {
+    let inner = |t: &str, a: &str, b: &str| t.strip_prefix(a).and_then(|t| t.strip_suffix(b)).unwrap_or(t).to_owned();
+    let mut t = text.to_owned();
+    if moves > 0 {
+        t = inner(&t.replace("<link href=\"res://m.css\">", ""), WRAPPER.0, WRAPPER.1);
+    }
+    if moves > 1 { inner(&t, "<p>", "</p>") } else { t }
+}
+
+fn move_next(p: &mut Project, moves: &mut usize) {
+    *moves += 1;
+    let outer = *moves == 1;
+    move_parts(p, |x| if outer { x.kind == Kind::Css || x.start == WRAPPER.0 } else { x.start == "<p>" });
+}
+
+fn copy_project(dir: &Path, to: &str) {
+    for (name, bytes) in files(&dir.join("p")) {
+        if !name.contains("backups") && !dir.join("p").join(&name).is_dir() {
+            let f = dir.join(to).join(name);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, bytes).unwrap();
+        }
+    }
+}
+
+fn texts_by_uid(p: &Project) -> BTreeMap<Uuid, (String, String)> {
+    let mut out = BTreeMap::new();
+    p.db().for_each_entry(&mut |e| {
+        let text = p.db().text(e.uid)?.unwrap();
+        out.insert(e.uid, (e.headword, text));
+        Ok(())
+    }).unwrap();
+    out
+}
+
+#[test]
+fn a_newer_version_after_a_move() {
+    let dir = Dir::new();
+    marked_source(&dir, "v1.txt", V1);
+    let mut p = new_project(&dir, "v1.txt");
+    let [dog, emu, fox] = ["dog", "emu", "fox"].map(|w| uid(&p, w, 0));
+    p.db_mut().apply("before", &[set(dog, "my dog"), set(emu, "my emu")]).unwrap();
+    move_parts(&mut p, |_| true);
+    assert_eq!((texts(p.db(), "ant"), p.templates().unwrap().entry_header.as_str()), (vec!["one".into()], "<div class=\"m\"><p>"));
+    p.db_mut().apply("after", &[set(fox, "my fox")]).unwrap();
+
+    // The same source again: nothing has changed in it, and nothing is written.
+    let c = comparison(&p, &dir, "v1.txt", NEWER);
+    assert_eq!((listed(&c), c.warnings.len()), (["dog ChangedHere Keep", "emu ChangedHere Keep", "fox ChangedHere Keep"].map(String::from).to_vec(), 0), "{:?}", c.warnings);
+    assert_eq!(updated(&mut p, &c), Updated::default());
+
+    // Only what the source changed is new.
+    let v2 = [("ant", "one, better"), ("bee", "small"), ("bee", "large"), ("cat", "pet"), ("dog", "barks loudly"), ("emu", "bird"), ("fox", "red, sly"), ("yak", "hairy"), ("cats", "@cat"), ("hound", "@dog"), ("reynard", "@fox")];
+    marked_source(&dir, "v2.txt", &v2);
+    let odd = std::fs::read_to_string(dir.join("v2.txt")).unwrap() + "zebu\n<p>striped</p>\n</>\n";
+    write(&dir, &[("v2.txt", &odd)]);
+    let c = comparison(&p, &dir, "v2.txt", NEWER);
+    assert_eq!(listed(&c), ["ant ChangedInSource Take", "dog Conflict Keep", "emu ChangedHere Keep", "fox Conflict Keep", "yak New Take", "zebu Conflict Keep", "gnu Gone Keep"]);
+    let reasons: Vec<_> = c.items().iter().filter_map(|i| i.reason).collect();
+    assert_eq!(reasons, [Reason::BothChanged, Reason::BothChanged, Reason::Markup]);
+    assert_eq!(c.text(&c.items()[0]).unwrap().unwrap(), "one, better", "as it would be stored");
+    assert_eq!(updated(&mut p, &c), Updated { number: Some(2), added: 1, changed: 1, ..Default::default() });
+    assert_eq!((texts(p.db(), "ant"), texts(p.db(), "yak"), texts(p.db(), "fox")), (vec!["one, better".into()], vec!["hairy".into()], vec!["my fox".into()]));
+
+    // The version after it knows entries from before the move and from after it.
+    marked_source(&dir, "v3.txt", &[("ant", "one, best"), ("bee", "small"), ("bee", "larger"), ("cat", "pet"), ("dog", "barks loudly"), ("emu", "bird"), ("fox", "red, sly"), ("yak", "very hairy"), ("gnu", "horns")]);
+    let c = comparison(&p, &dir, "v3.txt", NEWER);
+    assert_eq!((c.follows, listed(&c)), (Some(2), ["ant ChangedInSource Take", "bee ChangedInSource Take", "dog ChangedHere Keep", "emu ChangedHere Keep", "fox ChangedHere Keep", "yak ChangedInSource Take"].map(String::from).to_vec()), "the author left zebu out");
+}
+
+/// With and without moves, the same edits and versions lead to the same verdicts and texts.
+#[test]
+fn moves_make_no_difference_to_newer_versions() {
+    let mut seen = BTreeMap::new();
+    for seed in 600..616 {
+        let (dir, mut rng) = (Dir::new(), StdRng::seed_from_u64(seed));
+        let mut source = random_source(&mut rng, 60);
+        marked_source(&dir, "v0.txt", &as_refs(&source));
+        drop(new_project(&dir, "v0.txt"));
+        copy_project(&dir, "q");
+        let mut p = Project::open(&dir.join("p/v0.odixproj"), Mode::Write).unwrap();
+        let mut q = Project::open(&dir.join("q/v0.odixproj"), Mode::Write).unwrap();
+        // The entries both have, which get other uids when an update adds them.
+        let order = |p: &Project| {
+            let mut v = Vec::new();
+            p.db().for_each_entry(&mut |e| {
+                v.push((e.uid, e.headword));
+                Ok(())
+            }).unwrap();
+            v
+        };
+        let mut moves = 0;
+        for version in 1..6 {
+            for _ in 0..2 {
+                if moves < 2 && rng.gen_bool(0.35) {
+                    move_next(&mut p, &mut moves);
+                }
+                let (mine, theirs) = (order(&p), order(&q));
+                assert!(mine.iter().map(|e| &e.1).eq(theirs.iter().map(|e| &e.1)), "seed {seed}");
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                for (x, y) in mine.iter().zip(&theirs).filter(|(x, _)| x.1 != "odd") {
+                    let n = rng.gen_range(0..1000);
+                    let kind = rng.gen_range(0..30);
+                    let edit = |uid: Uuid| match kind {
+                        0 => Some(set(uid, &format!("mine {n}"))),
+                        1 => Some(Edit::Rename { uid, headword: format!("w{}", n % 60) }),
+                        2 => Some(Edit::DeleteEntry { uid }),
+                        3 => Some(add(Uuid::now_v7(), &x.1, &format!("mine too {n}"))),
+                        _ => None,
+                    };
+                    a.extend(edit(x.0));
+                    b.extend(edit(y.0));
+                }
+                p.db_mut().apply("mine", &a).unwrap();
+                q.db_mut().apply("mine", &b).unwrap();
+            }
+            source = changed_source(&mut rng, &source);
+            let name = format!("v{version}.txt");
+            marked_source(&dir, &name, &as_refs(&source));
+            let (mut c, mut d) = (comparison(&p, &dir, &name, NEWER), comparison(&q, &dir, &name, NEWER));
+            let all = |c: &Comparison| c.items().iter().map(|i| (c.headword(i).to_owned(), i.group, i.reason, i.choice())).collect::<Vec<_>>();
+            assert_eq!(all(&c), all(&d), "seed {seed}, version {version}, {moves} moves");
+            c.items().iter().for_each(|i| *seen.entry((moves, i.group)).or_insert(0) += 1);
+            for n in 0..c.items().len() {
+                let any = *[Choice::Keep, Choice::Take, Choice::Beside, Choice::Delete].choose(&mut rng).unwrap();
+                if rng.gen_bool(0.2) && c.items()[n].allows(any) {
+                    c.choose(n, any).unwrap();
+                    d.choose(n, any).unwrap();
+                }
+            }
+            let (a, b) = (updated(&mut p, &c), updated(&mut q, &d));
+            assert_eq!(a, b, "seed {seed}, version {version}, {moves} moves");
+            let both = |p: &Project, moves| texts_by_uid(p).into_values().map(|(w, t)| (w, without_moved(&t, moves))).collect::<BTreeSet<_>>();
+            assert_eq!(both(&p, 0), both(&q, moves), "seed {seed}, version {version}");
+            let again = comparison(&p, &dir, &name, NEWER);
+            assert_eq!(updated(&mut p, &again), Updated::default(), "seed {seed}, version {version}");
+        }
+        // All the way back, to texts and templates, and forth again.
+        let state = |p: &Project| (texts_by_uid(p), p.templates().unwrap());
+        let end = state(&p);
+        while p.undo(false, &NoJob).unwrap() {}
+        while q.undo(false, &NoJob).unwrap() {}
+        assert_eq!(state(&p), state(&q), "seed {seed}");
+        while p.redo(false, &NoJob).unwrap() {}
+        assert_eq!(state(&p), end, "seed {seed}");
+        let again = comparison(&p, &dir, "v5.txt", NEWER);
+        assert_eq!(updated(&mut p, &again), Updated::default(), "seed {seed}");
+    }
+    for g in Group::ALL {
+        assert!((0..3).all(|m| seen.contains_key(&(m, g))), "{g:?} is missing: {seen:?}");
+    }
+}
+
+/// The same for a patch that was made on a build from before the moves.
+#[test]
+fn moves_make_no_difference_to_older_patches() {
+    let mut settled = 0;
+    for seed in 700..716 {
+        let (dir, mut rng) = (Dir::new(), StdRng::seed_from_u64(seed));
+        let source: Vec<(String, String)> = random_source(&mut rng, 60).into_iter().filter(|(_, t)| !t.starts_with('@')).collect();
+        marked_source(&dir, "v0.txt", &as_refs(&source));
+        let mut p = new_project(&dir, "v0.txt");
+        let mut moves = 0;
+        if seed % 2 == 0 {
+            // The build may also have been made between two moves.
+            move_next(&mut p, &mut moves);
+        }
+        let built = moves;
+        let o = Odix::open(build(&p, &dir, "b1")).unwrap();
+        drop(p);
+        copy_project(&dir, "q");
+        let mut p = Project::open(&dir.join("p/v0.odixproj"), Mode::Write).unwrap();
+        let mut q = Project::open(&dir.join("q/v0.odixproj"), Mode::Write).unwrap();
+        while moves < 2 {
+            move_next(&mut p, &mut moves);
+        }
+        let mine: Vec<Edit> = texts_by_uid(&p).into_iter().filter(|e| e.1 .0 != "odd").filter_map(|(u, _)| match rng.gen_range(0..12) { 0 => Some(set(u, "mine")), 1 => Some(Edit::DeleteEntry { uid: u }), _ => None }).collect();
+        p.db_mut().apply("mine", &mine).unwrap();
+        q.db_mut().apply("mine", &mine).unwrap();
+
+        let (mut lines, mut place) = (Vec::new(), BTreeMap::new());
+        for id in 0..o.entry_count() {
+            let w = o.headword(id).unwrap();
+            let n = *place.entry(w.clone()).and_modify(|n| *n += 1).or_insert(0usize);
+            let new = without_moved(&marked(&format!("new {id}")).replace("m.css", "res://m.css"), built);
+            let mut op = match rng.gen_range(0..8) {
+                0 | 1 => serde_json::json!({ "op": "replace", "html": new }),
+                2 => serde_json::json!({ "op": "delete" }),
+                3 => serde_json::json!({ "op": "note-after", "html": "<i>note</i>" }),
+                _ => continue,
+            };
+            (op["headword"], op["index"], op["base_hash"]) = (w.clone().into(), n.into(), entry_hash(&o, id).unwrap().into());
+            lines.push((w, std::cmp::Reverse(n), op.to_string()));
+        }
+        lines.sort();
+        let mut patch: String = lines.into_iter().map(|l| l.2 + "\n").collect();
+        patch += &serde_json::json!({ "op": "add", "headword": "w1", "html": without_moved(&marked("added"), built) }).to_string();
+        write(&dir, &[("e.jsonl", &patch)]);
+        drop(o);
+
+        let (c, d) = (comparison(&p, &dir, "e.jsonl", Relation::Own), comparison(&q, &dir, "e.jsonl", Relation::Own));
+        let all = |c: &Comparison| c.items().iter().map(|i| (c.headword(i).to_owned(), i.group, i.reason, i.choice())).collect::<Vec<_>>();
+        assert_eq!((all(&c), &c.not_found), (all(&d), &d.not_found), "seed {seed}");
+        assert_eq!(updated(&mut p, &c), updated(&mut q, &d), "seed {seed}");
+        let both = |p: &Project, moves| texts_by_uid(p).into_values().filter(|t| !t.1.contains("note")).map(|(w, t)| (w, without_moved(&t, moves))).collect::<BTreeSet<_>>();
+        assert_eq!(both(&p, 0), both(&q, moves), "seed {seed}");
+        // Once more, which finds the same as it would without moves: mostly nothing.
+        let (c, d) = (comparison(&p, &dir, "e.jsonl", Relation::Own), comparison(&q, &dir, "e.jsonl", Relation::Own));
+        assert_eq!(all(&c), all(&d), "seed {seed}");
+        settled += usize::from(updated(&mut p, &c) == Updated::default());
+    }
+    assert!(settled > 12, "{settled}");
+}
+
+#[test]
+fn an_older_build_and_other_doubts_after_a_move() {
+    let dir = Dir::new();
+    marked_source(&dir, "v1.txt", V1);
+    let mut p = new_project(&dir, "v1.txt");
+    let file = build(&p, &dir, "b1");
+    let o = Odix::open(&file).unwrap();
+    let ant = entry_hash(&o, o.lookup("ant").unwrap()[0].entry_id).unwrap();
+    drop(o);
+    move_parts(&mut p, |_| true);
+    // Nothing in the older build is a change.
+    let own = |p: &Project| compare(p, std::slice::from_ref(&file), Relation::Own, &NoJob).unwrap();
+    assert_eq!(listed(&own(&p)), Vec::<String>::new());
+    let mut edit = String::new();
+    for (word, text) in [("cat", marked("pet, really")), ("yak", marked("hairy"))] {
+        edit += &(serde_json::json!({ "op": if word == "yak" { "add" } else { "replace" }, "headword": word, "html": text }).to_string() + "\n");
+    }
+    write(&dir, &[("e.jsonl", &edit)]);
+    merge(&file, &[dir.join("e.jsonl")], &MergeOptions::default(), &mut |_| {}).unwrap();
+    let c = own(&p);
+    assert_eq!(listed(&c), ["cat Conflict Keep", "yak New Take"]);
+    assert_eq!(c.items().iter().filter(|i| i.group != Group::Same).map(|i| c.text(i).unwrap().unwrap()).collect::<Vec<_>>(), ["pet, really", "hairy"]);
+    drop(c);
+    // A newer build has nothing to take off.
+    let newer = build(&p, &dir, "b2");
+    assert_eq!(listed(&compare(&p, &[newer], Relation::Own, &NoJob).unwrap()), Vec::<String>::new());
+
+    // Who took the wrapper away in an edit doesn't get it back unasked.
+    write(&dir, &[("bare.jsonl", &format!(r#"{{"op": "replace", "headword": "ant", "index": 0, "html": "<b>bare</b>", "base_hash": "{ant}"}}"#))]);
+    let c = comparison(&p, &dir, "bare.jsonl", Relation::Own);
+    assert_eq!((listed(&c), c.items()[0].reason), (vec!["ant Conflict Keep".to_owned()], Some(Reason::Markup)));
+    drop(c);
+
+    // A comparison from before a move, or before it was undone, is of no use any more.
+    marked_source(&dir, "v2.txt", &[("ant", "one"), ("new", "word")]);
+    let c = comparison(&p, &dir, "v2.txt", NEWER);
+    assert!(p.undo(false, &NoJob).unwrap());
+    assert!(matches!(p.update(&c, false, &NoJob), Err(Error::Outdated(_))));
+    assert!(p.redo(false, &NoJob).unwrap());
+    assert_eq!(p.update(&c, false, &NoJob).unwrap().added, 1);
+    assert!(p.undo(false, &NoJob).unwrap() && p.undo(false, &NoJob).unwrap());
+
+    // Hashes that were made while the content was something else can't be followed.
+    let html = p.manifest().clone();
+    let mut text = html.clone();
+    text.dictionary.content = odix_core::ContentType::Text;
+    p.save_manifest(text, &NoJob).unwrap();
+    assert!(p.redo(false, &NoJob).unwrap());
+    p.save_manifest(html, &NoJob).unwrap();
+    marked_source(&dir, "v2.txt", &[("ant", "one, better"), ("bee", "small"), ("bee", "large")]);
+    let c = comparison(&p, &dir, "v2.txt", NEWER);
+    assert_eq!((listed(&c)[0].as_str(), c.items()[0].reason), ("ant Conflict Keep", Some(Reason::BaseUnknown)));
+}
+
+/// Another dictionary that came after a move keeps its markup, also in its newer versions.
+#[test]
+fn another_dictionary_after_a_move() {
+    let dir = Dir::new();
+    marked_source(&dir, "v1.txt", V1);
+    let mut p = new_project(&dir, "v1.txt");
+    move_parts(&mut p, |_| true);
+    marked_source(&dir, "o1.txt", &[("hen", "lays"), ("owl", "night")]);
+    assert_eq!(run(&mut p, &dir, "o1.txt", OTHER).added, 2, "odd is there already");
+    let kept = |t: &str| marked(t).replace("m.css", "res://m.css");
+    assert_eq!(texts(p.db(), "hen"), [kept("lays")]);
+    marked_source(&dir, "o2.txt", &[("hen", "lays eggs"), ("owl", "night")]);
+    let c = comparison(&p, &dir, "o2.txt", Relation::Newer(Some(2)));
+    assert_eq!(listed(&c), ["hen ChangedInSource Take"]);
+    updated(&mut p, &c);
+    drop(c);
+    assert_eq!(texts(p.db(), "hen"), [kept("lays eggs")]);
+    // The first dictionary still is what it was.
+    assert_eq!(listed(&comparison(&p, &dir, "v1.txt", Relation::Newer(Some(1)))), Vec::<String>::new());
+}
+
+/// In a compact dictionary the hash in a patch is of another text, so an older one is in doubt.
+#[test]
+fn a_compact_dictionary_after_a_move() {
+    let dir = Dir::new();
+    let styles = r#"{"title": "x", "content": "html-compact", "casefold": "full", "compact_styles": {"1": ["<b>", "</b>"]}}"#;
+    let source = |name: &str, bee: &str| {
+        plain(&dir, &format!("{name}.txt"), &[("ant", "<hr>`1`one"), ("bee", bee), ("cat", "<hr>`1`three"), ("odd", "`1`bare")]);
+        write(&dir, &[(&format!("{name}.meta.json"), styles)]);
+    };
+    source("v1", "<hr>`1`two");
+    let mut p = new_project(&dir, "v1.txt");
+    let o = Odix::open(build(&p, &dir, "b1")).unwrap();
+    let ant = entry_hash(&o, o.lookup("ant").unwrap()[0].entry_id).unwrap();
+    drop(o);
+    move_parts(&mut p, |_| true);
+    assert_eq!(texts(p.db(), "ant"), ["`1`one"]);
+    source("v2", "<hr>`1`two, better");
+    let c = comparison(&p, &dir, "v2.txt", NEWER);
+    assert_eq!(listed(&c), ["bee ChangedInSource Take"]);
+    updated(&mut p, &c);
+    assert_eq!(texts(p.db(), "bee"), ["`1`two, better"]);
+    write(&dir, &[("e.jsonl", &format!(r#"{{"op": "replace", "headword": "ant", "index": 0, "html": "<hr><b>uno</b>", "base_hash": "{ant}"}}"#))]);
+    let c = comparison(&p, &dir, "e.jsonl", Relation::Own);
+    assert_eq!((listed(&c), c.items()[0].reason, c.text(&c.items()[0]).unwrap().as_deref()), (vec!["ant Conflict Keep".to_owned()], Some(Reason::BothChanged), Some("<b>uno</b>")));
 }

@@ -13,8 +13,8 @@ use odix_tools::job::{check, Job};
 use odix_tools::links;
 use odix_tools::merge::{read_changes, Change};
 
-use super::{content_name, links_rewritten, newest_of, temporary_file, About, Choice, Comparison, Cutter, Group, Item, Reason, RedirectItem, SourceTexts};
-use crate::db::{Compared, ComparedRedirect, Cut, Target};
+use super::{content_name, line_of, links_rewritten, moved_cuts, newest_of, temporary_file, About, Choice, Comparison, Cutter, Group, Item, Reason, RedirectItem, SourceTexts};
+use crate::db::{Compared, ComparedRedirect, Cut, Move, Target};
 use crate::error::{Error, Result};
 use crate::import::hash_file;
 use crate::project::Project;
@@ -83,7 +83,9 @@ struct Model<'a> {
     items: Vec<RedirectItem>,
     same_redirects: usize,
     not_found: Vec<String>,
-    /// To take the project's shared markup off, which edits of an MDX file have.
+    moves: &'a [Move],
+    /// To take the project's shared markup off, which edits of an MDX file have, or of a file that
+    /// was built before some of it was moved into the templates.
     cuts: Vec<Cutter>,
     /// For compact HTML.
     styles: Option<Styles>,
@@ -107,6 +109,7 @@ struct Hit {
 /// What a change wants of an entry.
 #[derive(Clone, Copy)]
 enum Want<'a> {
+    /// This text, as the patch has it.
     Text(&'a str),
     Before(&'a str),
     After(&'a str),
@@ -114,7 +117,7 @@ enum Want<'a> {
 }
 
 impl<'a> Model<'a> {
-    fn new(p: &'a Project, again: bool, entries: &'a [Compared], redirects: &'a [ComparedRedirect], cuts: Vec<Cutter>) -> Model<'a> {
+    fn new(p: &'a Project, again: bool, entries: &'a [Compared], redirects: &'a [ComparedRedirect], moves: &'a [Move], cuts: Vec<Cutter>) -> Model<'a> {
         let d = &p.manifest().dictionary;
         let mut live: HashMap<&str, Vec<u32>> = HashMap::new();
         let mut deleted: HashMap<&str, Vec<u32>> = HashMap::new();
@@ -127,7 +130,7 @@ impl<'a> Model<'a> {
         });
         let mut by_key: HashMap<&str, Vec<usize>> = HashMap::new();
         redirects.iter().enumerate().for_each(|(i, r)| by_key.entry(&r.key).or_default().push(i));
-        Model { p, again, rules: d.key_rules(), entries, redirects, by_key, key_by_norm: OnceCell::new(), live, by_norm: OnceCell::new(), deleted, states: HashMap::new(), added: HashMap::new(), added_by_norm: HashMap::new(), adds: 0, order: Vec::new(), brought: Vec::new(), items: Vec::new(), same_redirects: 0, not_found: Vec::new(), cuts, styles }
+        Model { p, again, rules: d.key_rules(), entries, redirects, by_key, key_by_norm: OnceCell::new(), live, by_norm: OnceCell::new(), deleted, states: HashMap::new(), added: HashMap::new(), added_by_norm: HashMap::new(), adds: 0, order: Vec::new(), brought: Vec::new(), items: Vec::new(), same_redirects: 0, not_found: Vec::new(), moves, cuts, styles }
     }
 
     fn mine(&self, e: u32) -> Result<String> {
@@ -142,6 +145,14 @@ impl<'a> Model<'a> {
             Some(s) => xxhash_rust::xxh3::xxh3_64(expand_compact(&links::rewrite(&self.mine(e)?), s).as_bytes()).to_be_bytes(),
         };
         Ok(format!("{:016x}", u64::from_be_bytes(hash)))
+    }
+
+    /// Whether this `base_hash` is of the entry's text, as it is or as it was before markup was moved
+    /// out of it.
+    fn fits(&self, e: u32, base: &str) -> Result<bool> {
+        // In a compact dictionary the noted hashes are of another text than DictTango's.
+        let was = |h| self.entries[e as usize].was(h, self.moves).is_some();
+        Ok(self.base_hash(e)?.eq_ignore_ascii_case(base) || self.styles.is_none() && parse_hash(base).is_some_and(was))
     }
 
     fn is_live(&self, at: At) -> bool {
@@ -169,10 +180,10 @@ impl<'a> Model<'a> {
     }
 
     /// Whether the project's entry is already as a change wants it.
-    fn is_done(&self, at: At, want: Want) -> Result<bool> {
+    fn is_done(&self, at: At, want: Want, base: Option<&str>) -> Result<bool> {
         let At::Entry(e) = at else { return Ok(false) };
         Ok(!self.states.contains_key(&at) && match want {
-            Want::Text(t) => self.entries[e as usize].hash == self.p.db().rules().hash(t),
+            Want::Text(t) => self.entries[e as usize].hash == self.p.db().rules().hash(&self.text_for(at, t, base)?.0),
             Want::Before(note) => links::rewrite(&self.mine(e)?).starts_with(note),
             Want::After(note) => links::rewrite(&self.mine(e)?).ends_with(note.trim_end()),
             Want::Gone => false,
@@ -189,7 +200,7 @@ impl<'a> Model<'a> {
             for &a in &all {
                 // The hash is of a text no change has touched.
                 if let At::Entry(e) = a {
-                    if !self.states.contains_key(&a) && self.base_hash(e)?.eq_ignore_ascii_case(h) {
+                    if !self.states.contains_key(&a) && self.fits(e, h)? {
                         fits.push(a);
                     }
                 }
@@ -197,13 +208,13 @@ impl<'a> Model<'a> {
             let mut deleted = None;
             for &e in self.deleted.get(headword).into_iter().flatten() {
                 // A deleted entry of a compact dictionary can't be told: its text is gone.
-                if deleted.is_none() && self.styles.is_none() && self.base_hash(e)?.eq_ignore_ascii_case(h) {
+                if deleted.is_none() && self.styles.is_none() && self.fits(e, h)? {
                     deleted = Some(e);
                 }
             }
             let done = |m: &Self| -> Result<Option<At>> {
                 for &a in &all {
-                    if m.is_done(a, want)? {
+                    if m.is_done(a, want, base)? {
                         return Ok(Some(a));
                     }
                 }
@@ -252,7 +263,7 @@ impl<'a> Model<'a> {
             (None, None) => Some(Reason::NoBase),
         };
         let hits = picked.into_iter().map(|at| {
-            let done = self.is_done(at, want)?;
+            let done = self.is_done(at, want, base)?;
             Ok(Hit { at, done, doubt: doubt(&at).filter(|_| !done) })
         });
         Ok(Some(Found::At(hits.collect::<Result<_>>()?)))
@@ -271,9 +282,40 @@ impl<'a> Model<'a> {
 
     /// A whole text as it is stored: links rewritten, and without the project's shared markup.
     fn text(&self, html: &str) -> String {
+        // The last cut takes nothing, so there is one.
+        self.all_fits(html, 0).swap_remove(0)
+    }
+
+    /// The texts it may be meant as, the most likely one first, if it was made after at least so many
+    /// moves.
+    fn all_fits(&self, html: &str, moves: usize) -> Vec<String> {
         let body = links::rewrite(html.trim_end()).into_owned();
         let tags = head_tags(&body);
-        self.cuts.iter().map(|c| c.cut(body.clone(), &tags)).find(|(_, lacks)| !lacks).map_or(body, |c| c.0)
+        self.cuts.iter().filter(|c| c.from >= moves).map(|c| c.cut(body.clone(), &tags)).filter(|c| !c.1).map(|c| c.0).collect()
+    }
+
+    /// The same for the text a change gives an entry, whose hash says what it was made on; and whether
+    /// it lacks markup that is around every entry now.
+    fn text_for(&self, at: At, html: &str, base: Option<&str>) -> Result<(String, bool)> {
+        if let (At::Entry(e), Some(h), None) = (at, base.and_then(parse_hash), &self.styles) {
+            match self.entries[e as usize].stages_of(h, self.moves) {
+                Some((least, most)) if most == self.moves.len() => return Ok((self.all_fits(html, least).swap_remove(0), false)),
+                Some((least, most)) => {
+                    let body = links::rewrite(html.trim_end()).into_owned();
+                    let tags = head_tags(&body);
+                    let cut = |from| Cutter { header: String::new(), footer: String::new(), from, ..self.cuts[0].clone() }.cut(body.clone(), &tags);
+                    return Ok((least..most).map(cut).find(|c| !c.1).unwrap_or_else(|| cut(most)));
+                }
+                None => {}
+            }
+        }
+        let mut texts = self.all_fits(html, 0);
+        // An earlier import of the patch knew better what it was made on.
+        let done = match at {
+            At::Entry(e) => texts.iter().position(|t| self.p.db().rules().hash(t) == self.entries[e as usize].hash),
+            At::Added(_) => None,
+        };
+        Ok((texts.swap_remove(done.unwrap_or(0)), false))
     }
 
     fn marks(&self, html: &str) -> bool {
@@ -293,13 +335,17 @@ impl<'a> Model<'a> {
     fn apply(&mut self, c: &Change) -> Result<()> {
         match c {
             Change::Replace { headword, html, index, base_hash } => {
-                let (text, marker) = (self.text(html), self.marks(html));
-                match self.targets("replace", headword, *index, base_hash.as_deref(), Want::Text(&text))? {
+                let (base, marker) = (base_hash.as_deref(), self.marks(html));
+                match self.targets("replace", headword, *index, base, Want::Text(html))? {
                     Some(Found::At(v)) => for Hit { at, doubt, .. } in v {
+                        let (text, lacks) = self.text_for(at, html, base)?;
                         let s = self.state(at);
-                        *s = State { doubt, marker, ..State::new(&s.key, Some(text.clone())) };
+                        *s = State { doubt: doubt.or(lacks.then_some(Reason::Markup)), marker, ..State::new(&s.key, Some(text)) };
                     },
-                    Some(Found::Deleted(e)) => self.brought.push((e, text)),
+                    Some(Found::Deleted(e)) => {
+                        let text = self.text_for(At::Entry(e), html, base)?.0;
+                        self.brought.push((e, text));
+                    }
                     None => {}
                 }
             }
@@ -427,20 +473,28 @@ impl Source for Texts {
     }
 }
 
+/// A `base_hash` as the database has it.
+fn parse_hash(hex: &str) -> Option<[u8; 8]> {
+    (hex.len() == 16).then(|| u64::from_str_radix(hex, 16).ok()).flatten().map(u64::to_be_bytes)
+}
+
 /// The ways the project's shared markup is taken off a text that has it: as its templates are, and
-/// as the newest version of its source had it.
-fn cuts(p: &Project) -> Result<Vec<Cutter>> {
+/// as the newest version of its source had it, with what was moved into the templates since. A text
+/// may also come from a file that was built between two moves.
+fn cuts(p: &Project, moves: &[Move]) -> Result<Vec<Cutter>> {
     let t: Templates = links_rewritten(&p.templates()?);
     let db = p.db();
-    let newest = match db.made_by()? {
-        Some(n) => newest_of(&db.imports()?, n),
-        None => None,
-    };
+    let imports = db.imports()?;
+    let newest = db.made_by()?.and_then(|n| newest_of(&imports, n));
+    let first = newest.and_then(|n| line_of(&imports, n).pop()).map_or(Ok(0), |i| db.moves_before(i, moves))?;
     let noted = newest.map(|n| db.import_cut(n)).transpose()?.flatten().unwrap_or_default();
     let tags = Arc::new(page_head_keys(&t.page_head).into_iter().chain(noted.head_tags).collect());
+    let (moved, all) = (moved_cuts(moves), moves.len());
+    let own = [(t.entry_header, t.entry_footer, all)];
+    let was = (first..=all).map(|from| (noted.header.clone(), noted.footer.clone(), from));
     // The one that takes nothing always fits, so it comes last.
-    let around = [(t.entry_header, t.entry_footer), (noted.header, noted.footer)].into_iter().filter(|(h, f)| !(h.is_empty() && f.is_empty())).chain([Default::default()]);
-    Ok(around.map(|(header, footer)| Cutter { header, footer, tags: Some(Arc::clone(&tags)), ..Default::default() }).collect())
+    let around = own.into_iter().chain(was).filter(|(h, f, _)| !(h.is_empty() && f.is_empty())).chain((0..=all).map(|from| (String::new(), String::new(), from)));
+    Ok(around.map(|(header, footer, from)| Cutter { header, footer, tags: Some(Arc::clone(&tags)), moves: moved.clone(), from, ..Default::default() }).collect())
 }
 
 pub(super) fn compare(p: &Project, files: &[PathBuf], job: &dyn Job) -> Result<Comparison> {
@@ -450,9 +504,9 @@ pub(super) fn compare(p: &Project, files: &[PathBuf], job: &dyn Job) -> Result<C
     }
     let hashed = files.iter().map(|f| hash_file(f, job)).collect::<Result<Vec<_>>>()?;
     let imported_before = db.import_of(&hashed)?;
-    let (entries, redirects) = db.compared(&[], job)?;
+    let (entries, redirects, moves) = db.compared(&[], job)?;
 
-    let mut m = Model::new(p, imported_before.is_some(), &entries, &redirects, cuts(p)?);
+    let mut m = Model::new(p, imported_before.is_some(), &entries, &redirects, &moves, cuts(p, &moves)?);
     for f in files {
         for c in read_changes(f)? {
             check(job)?;
@@ -491,8 +545,8 @@ pub(super) fn compare(p: &Project, files: &[PathBuf], job: &dyn Job) -> Result<C
     let o = Options { given_templates: Some(Templates::default()), ..Default::default() };
     let prepared = prepare(&texts, &o, &temporary_file(p.folder())?, &mut Report::default(), job)?;
     let note = serde_json::json!({ "files": hashed.iter().map(|f| &f.name).collect::<Vec<_>>() });
-    let source = SourceTexts { hashes: texts.of.iter().map(|(_, t)| db.rules().hash(t)).collect(), cut: Cutter { bare: true, tags: Some(Default::default()), ..Default::default() }, prepared, keys: texts.of.iter().map(|(k, _)| k.as_str().into()).collect() };
-    let mut c = Comparison::new(p, files, (entries, redirects), source, About { kind: "patch", files: hashed, note, noted: Cut::default() });
+    let source = SourceTexts { earlier: Vec::new(), hashes: texts.of.iter().map(|(_, t)| db.rules().hash(t)).collect(), cut: Cutter { bare: true, tags: Some(Default::default()), ..Default::default() }, prepared, keys: texts.of.iter().map(|(k, _)| k.as_str().into()).collect() };
+    let mut c = Comparison::new(p, files, (entries, redirects, moves), source, About { kind: "patch", files: hashed, note, noted: Cut::default() });
     (c.own, c.imported_before, c.redirects, c.same_redirects, c.not_found) = (true, imported_before, items, same_redirects, not_found);
 
     // Entries that a new one can't be: those the patch is known to change, which leaves out what it

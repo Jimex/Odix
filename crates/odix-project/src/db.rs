@@ -381,13 +381,42 @@ impl Database {
         Ok(None)
     }
 
+    /// The moves of markup that aren't undone, oldest first.
+    pub(crate) fn moves(&self) -> Result<Vec<Move>> {
+        if self.version()? < 3 {
+            return Ok(Vec::new());
+        }
+        let mut s = self.conn.prepare("SELECT m.id, m.set_id, m.cut, m.body_rules FROM markup_move m JOIN change_set s ON s.id = m.set_id WHERE s.undone = 0 ORDER BY m.set_id")?;
+        let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+        rows.map(|r| {
+            let (id, set, cut, rules) = r?;
+            let cut = history::<SharedCut>(Some(cut))?.unwrap_or_default();
+            Ok(Move { id, set, cut, same_rules: serde_json::from_str::<BodyRules>(&rules).is_ok_and(|b| b == self.body) })
+        }).collect()
+    }
+
+    /// How many of the moves were made before an import.
+    pub(crate) fn moves_before(&self, import: i64, moves: &[Move]) -> Result<usize> {
+        if moves.is_empty() {
+            // The database may be of a format that doesn't know them.
+            return Ok(0);
+        }
+        // The import that made the project isn't a step.
+        let set: Option<i64> = self.conn.query_row("SELECT set_id FROM import WHERE id = ?1", [import], |r| r.get(0))?;
+        Ok(moves.iter().filter(|m| Some(m.set) < set).count())
+    }
+
     /// Every entry, deleted ones too, in the order they were made, with its newest origin among
-    /// `imports`; and every redirect. All of it as it is at one moment.
-    pub(crate) fn compared(&self, imports: &[i64], job: &dyn Job) -> Result<(Vec<Compared>, Vec<ComparedRedirect>)> {
+    /// `imports`; every redirect; and the moves of markup. All of it as it is at one moment.
+    pub(crate) fn compared(&self, imports: &[i64], job: &dyn Job) -> Result<(Vec<Compared>, Vec<ComparedRedirect>, Vec<Move>)> {
         let tx = self.conn.unchecked_transaction()?;
         // Hashes made by other rules say nothing about the present ones.
         let mut same_rules = HashSet::new();
+        let moves = self.moves()?;
+        // How many moves there were before each import: its hashes are of texts after those.
+        let mut stages: HashMap<i64, usize> = HashMap::new();
         for &i in imports {
+            stages.insert(i, self.moves_before(i, &moves)?);
             if serde_json::from_str::<BodyRules>(&tx.query_row("SELECT body_rules FROM import WHERE id = ?1", [i], |r| r.get::<_, String>(0))?).is_ok_and(|b| b == self.body) {
                 same_rules.insert(i);
             }
@@ -401,13 +430,26 @@ impl Database {
              FROM entry e LEFT JOIN entry_origin o ON o.entry_id = e.id ORDER BY e.id, o.import_id, o.record",
         )?;
         let mut rows = s.query([])?;
+        // In the same order as the entries, so they are read side by side.
+        let mut moved = if moves.is_empty() { None } else { Some(tx.prepare("SELECT entry_id, move_id, before, after FROM moved_entry ORDER BY entry_id")?) };
+        let mut moved = moved.as_mut().map(|s| s.query([])).transpose()?;
+        let mut next: Option<(i64, MovedText)> = None;
+        let mut read_moved = || -> Result<Option<(i64, MovedText)>> {
+            let Some(r) = moved.as_mut().map(|m| m.next()).transpose()?.flatten() else { return Ok(None) };
+            let id: i64 = r.get(1)?;
+            let number = moves.iter().position(|m| m.id == id).ok_or_else(|| Error::Corrupt(format!("an entry was changed by move {id}, which is undone or missing")))?;
+            Ok(Some((r.get(0)?, MovedText { number, before: r.get(2)?, after: r.get(3)? })))
+        };
+        if !moves.is_empty() {
+            next = read_moved()?;
+        }
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
             let import = r.get::<_, Option<i64>>(5)?.filter(|i| imports.contains(i));
             let origin = match import {
                 Some(import) if r.get::<_, i64>(6)? != DETACHED => {
                     let hash: [u8; 8] = r.get(8)?;
-                    Some(Origin { import, record: r.get(6)?, headword: r.get(7)?, hash: same_rules.contains(&import).then_some(hash) })
+                    Some(Origin { import, stage: stages.get(&import).copied().unwrap_or(0), record: r.get(6)?, headword: r.get(7)?, hash: same_rules.contains(&import).then_some(hash) })
                 }
                 _ => None,
             };
@@ -419,7 +461,13 @@ impl Database {
             }
             check(job)?;
             last = id;
-            out.push(Compared { uid: uid_at(r, 1)?, headword: r.get(2)?, hash: r.get(3)?, seq: r.get(9)?, deleted: r.get(4)?, origin });
+            let mut moved = Vec::new();
+            while let Some((_, m)) = next.take_if(|n| n.0 <= id) {
+                moved.push(m);
+                next = read_moved()?;
+            }
+            moved.sort_unstable_by_key(|m: &MovedText| m.number);
+            out.push(Compared { uid: uid_at(r, 1)?, headword: r.get(2)?, hash: r.get(3)?, seq: r.get(9)?, deleted: r.get(4)?, origin, moved });
         }
         let mut redirects = Vec::new();
         let mut s = tx.prepare("SELECT uid, key, target, target_uid, deleted_at IS NOT NULL FROM redirect ORDER BY id")?;
@@ -429,7 +477,7 @@ impl Database {
             let target = r.get::<_, Option<String>>(2)?.map_or_else(|| uid_at(r, 3).map(Target::Entry), |h| Ok(Target::Headword(h)))?;
             redirects.push(ComparedRedirect { uid: uid_at(r, 0)?, key: r.get(1)?, target, deleted: r.get(4)? });
         }
-        Ok((out, redirects))
+        Ok((out, redirects, moves))
     }
 
     pub(crate) fn rules(&self) -> &BodyRules {
@@ -793,11 +841,80 @@ pub(crate) struct Compared {
     pub seq: i64,
     pub deleted: bool,
     pub origin: Option<Origin>,
+    /// What moves of markup did to its text, oldest first.
+    pub moved: Vec<MovedText>,
+}
+
+impl Compared {
+    /// Whether its text is still what was imported, apart from markup that was moved since. `None`:
+    /// that can't be told, because there are hashes made by other rules.
+    pub fn is_untouched(&self, moves: &[Move]) -> Option<bool> {
+        let o = self.origin.as_ref()?;
+        let mut hash = o.hash?;
+        if !moves[o.stage..].iter().all(|m| m.same_rules) {
+            return None;
+        }
+        for m in self.moved.iter().filter(|m| m.number >= o.stage) {
+            if m.before != hash {
+                // Changed before that move.
+                return Some(false);
+            }
+            hash = m.after;
+        }
+        Some(hash == self.hash)
+    }
+
+    /// When its text had this hash before a move, and only moves have changed it since: the number of
+    /// that move.
+    pub fn was(&self, hash: [u8; 8], moves: &[Move]) -> Option<usize> {
+        let mut now = self.hash;
+        for m in self.moved.iter().rev() {
+            if m.after != now || !moves[m.number..].iter().all(|m| m.same_rules) {
+                return None;
+            }
+            now = m.before;
+            if now == hash {
+                return Some(m.number);
+            }
+        }
+        None
+    }
+
+    /// Between which moves its text had this hash, whatever has happened since: after how many of them
+    /// at least and at most. A move that found nothing in the entry didn't change its hash.
+    pub fn stages_of(&self, hash: [u8; 8], moves: &[Move]) -> Option<(usize, usize)> {
+        let after = |n: usize| n.checked_sub(1).map_or(0, |n| self.moved[n].number + 1);
+        if hash == self.hash {
+            return Some((after(self.moved.len()), moves.len()));
+        }
+        let n = self.moved.iter().rposition(|m| m.before == hash && moves[m.number].same_rules)?;
+        Some((after(n), self.moved[n].number))
+    }
+}
+
+/// A move of markup into the templates.
+pub(crate) struct Move {
+    id: i64,
+    /// Its undo step. Later steps have higher numbers.
+    pub set: i64,
+    pub cut: SharedCut,
+    /// Its hashes were made by the present rules.
+    same_rules: bool,
+}
+
+/// The hashes of a text before and after a move.
+pub(crate) struct MovedText {
+    /// The number of the move, counted from 0 among those that aren't undone.
+    number: usize,
+    before: [u8; 8],
+    after: [u8; 8],
 }
 
 /// What an entry was when it was last imported.
 pub(crate) struct Origin {
     pub import: i64,
+    /// How many moves of markup there were before that import.
+    pub stage: usize,
     pub record: i64,
     pub headword: String,
     /// `None` when it was made by other rules than the present ones.

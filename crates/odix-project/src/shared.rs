@@ -143,6 +143,9 @@ struct Layer {
     start: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     end: String,
+    /// It went to a page part and not around every entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    on_page: bool,
 }
 
 // Reading HTML
@@ -469,7 +472,7 @@ impl<'a> Rest<'a> {
 
     /// The layers that could be taken off next.
     fn next(&self) -> Vec<Layer> {
-        let layer = |start: &str, end: &str| Layer { start: start.into(), end: end.into() };
+        let layer = |start: &str, end: &str| Layer { start: start.into(), end: end.into(), on_page: false };
         let mut out = match self.wrapper() {
             Some((start, end)) => vec![layer(start, end)],
             None => self.first().map(|f| layer(f.0, "")).into_iter().chain(self.last().map(|l| layer("", l.0))).collect(),
@@ -488,13 +491,28 @@ impl<'a> Rest<'a> {
 impl Cut {
     /// The entry's text without what it has of this; `None` when it has nothing of it.
     pub fn apply(&self, text: &str) -> Option<String> {
+        self.take_from(text).0
+    }
+
+    /// The same, and whether the text lacks something that the templates have around every entry since.
+    pub fn take_from(&self, text: &str) -> (Option<String>, bool) {
         let bare = without_loose(text, self.compact, &|n, end_script| if end_script { &self.end_scripts } else { &self.loose }.iter().any(|x| x == n));
         let mut rest = Rest::new(&bare.text, self.compact);
-        let mut had = bare.taken;
+        let (mut had, mut lacks) = (bare.taken, false);
         for l in &self.layers {
-            had |= rest.take(l);
+            let has = rest.take(l);
+            had |= has;
+            lacks |= !has && !l.on_page;
         }
-        had.then(|| rest.text().to_owned())
+        (had.then(|| rest.text().to_owned()), lacks)
+    }
+
+    /// For texts whose links are rewritten, as those of a source are.
+    pub fn with_links_rewritten(mut self) -> Cut {
+        for s in self.layers.iter_mut().flat_map(|l| [&mut l.start, &mut l.end]) {
+            *s = links::rewrite(s).into_owned();
+        }
+        self
     }
 }
 
@@ -694,7 +712,7 @@ impl Shared {
                     Some(name.clone())
                 }
                 Is::Layer(i) => {
-                    cut.layers.push(self.all.layers[*i].clone());
+                    cut.layers.push(Layer { on_page: c.place != Place::Entry, ..self.all.layers[*i].clone() });
                     if c.place == Place::Entry {
                         header.push_str(&p.start);
                         footer.insert_str(0, &p.end);
