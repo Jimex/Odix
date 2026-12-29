@@ -25,7 +25,7 @@ pub enum Error {
     Building(PathBuf),
     #[error("the project is open for reading only")]
     ReadOnly,
-    #[error("{0} was changed by another program since it was read")]
+    #[error("{0} was changed in the meantime")]
     ChangedOnDisk(PathBuf),
     #[error("the project was changed after it was compared with the source: {0}")]
     Outdated(String),

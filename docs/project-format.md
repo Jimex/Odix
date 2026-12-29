@@ -282,8 +282,10 @@ A row that undoing removes takes its origins with it. They are kept in the item 
 
 Markup that entries share at their start and end can be moved into the templates later too, not only by the import. `shared.rs` finds it and says how many entries have each part; the author chooses.
 
-- **What counts:** styles and script references before the first content of an entry or after the last, by what they load and their other attributes; and around the entry, from the outside inwards, whole elements, comments, scripts, and tags that enclose all of it. Those are listed when at least half of the entries have them. In compact HTML only what is before the first marker counts, and nothing at the end.
+- **What counts:** styles and script references before the first content of an entry or after the last, by what they load and their other attributes; and around the entry, from the outside inwards, whole elements, comments, scripts, and tags that enclose all of it. Those are listed when at least half of the entries have them. In compact HTML only what is before the first marker counts, and nothing at the end. Markdown and text have no such markup.
+- **What stays:** anything with `{{`, which would become a placeholder; markup that differs from entry to entry; and what repeats in the middle of entries, for which there is no template. A part can only be moved together with those around it. Styles and scripts are listed however few entries have them, but at most a hundred.
 - **Every page keeps its HTML** when parts go before and after each entry, except for white space at the ends of entries. A part that goes to a page part is there once per page instead. An entry that lacked a part gets it, because templates are around every entry.
+- **The part after all entries isn't shown by DictTango yet,** which takes only the page head and the entries (`odix_entries_html`). A script moved there does nothing in that app, so it is never the first place offered, and an editor has to say so.
 - **One step for undo.** `markup_move` says what was taken out and what each changed template was before and after, and `moved_entry` the hashes of each text. Undo removes the hashes and redo notes them again.
 - **Entries and files together:** the transaction that changes the entries also writes the new texts of the changed templates into `info`, as `templates`. Then the files are written and the row is deleted. As long as it is there, it counts instead of the files, for every reader. Whoever opens the project for writing next finishes the work.
 - **A template that was changed since** stops undo and redo, unless the program says to go back all the same. Then a snapshot is made first, as before every move.
@@ -744,6 +746,11 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - A database with another `project_id` is refused.
 - Adding a project to a Solution and removing it leaves every project file unchanged, and building it alone or through a Solution gives the same bytes.
 
+**Moving markup**
+- When only parts around entries are moved, every page has the same HTML as before, except for white space at the ends of entries.
+- Stopped at any point, a move, its undo or its redo leaves the state before or after, for builds and snapshots too.
+- A template that was changed since stops undo; going back all the same makes a snapshot first.
+
 **Changing many entries**
 - With random links and renamed headwords, every link leads to the same entries afterwards; those that led elsewhere, or to entries that weren't all renamed, are the same bytes. One undo restores the exact rows.
 - Links in each form: scheme, quotes, fragment, encoded or not, special characters, Markdown.
@@ -760,6 +767,7 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 
 - Importing into a project: headwords that were renamed in the source (they show as one gone and one new), mixing two texts, and the source's settings, templates and author's data.
 - A new project from an `.odix` file. `odix-cli export` and `project import` do it in two steps.
+- Moving markup from the templates back into the entries, other than by undo, and moving it with `odix-cli`.
 - Page entries: the format has them, but the pipeline doesn't write them yet.
 - A text form of the entries for Git, project packages.
 - Shared templates and numbered styles, libraries that use others, and commands that make or link a library.
