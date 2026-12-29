@@ -1,6 +1,7 @@
 //! Importing into a project that already has entries: a newer version of its source, another
-//! dictionary, or edits made in the project's own dictionary. [`compare`] says what is different and changes nothing; [`Project::update`] makes
-//! the changes chosen, as one step that can be undone.
+//! dictionary, or edits made in the project's own dictionary. [`look`] helps to say which it is,
+//! [`compare`] says what is different and changes nothing, and [`Project::update`] makes the changes
+//! chosen, as one step that can be undone.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use std::sync::Arc;
 
 use odix_core::render::{has_marker, Templates};
 use odix_core::{ContentType, NormProfile, Odix};
-use odix_tools::convert::{self, head_tags, page_head_keys, prepare, resolve_links, source_content, HeadTags, Link, Options, Prepared, Report};
+use odix_tools::convert::{self, head_tags, page_head_keys, prepare, resolve_links, source_content, HeadTags, Link, Options, Prepared, Report, Source};
 use odix_tools::job::{check, Job, Meter, Phase};
 use odix_tools::{links, TempFile};
 use rayon::prelude::*;
@@ -48,7 +49,7 @@ pub enum Relation {
 }
 
 /// How a record of the source and an entry of the project stand to each other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Group {
     /// Both can't be right at once, or it isn't known who changed what.
@@ -89,7 +90,8 @@ pub enum Reason {
     Marker,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Choice {
     /// Leaves the project as it is: a new record is left out, and a deleted entry stays deleted.
     Keep,
@@ -144,6 +146,18 @@ pub struct RedirectItem {
     mine: Option<usize>,
 }
 
+impl RedirectItem {
+    /// Whether this can be chosen here.
+    pub fn allows(&self, c: Choice) -> bool {
+        match c {
+            Choice::Keep => true,
+            Choice::Take => !self.deletes,
+            Choice::Beside => !self.deletes && self.mine.is_some(),
+            Choice::Delete => self.deletes,
+        }
+    }
+}
+
 /// What importing a source would change, and what is chosen for each difference. It keeps the
 /// source's texts in a temporary file in the project's `.work/`.
 pub struct Comparison {
@@ -153,7 +167,8 @@ pub struct Comparison {
     pub redirects: Vec<RedirectItem>,
     /// Redirects of the source that the project has.
     pub same_redirects: usize,
-    /// Redirects of the project that the source doesn't have. They stay.
+    /// Redirects of the project with keys that the source has nothing for, or has for another target
+    /// as well. They stay, and aren't among `redirects`.
     pub other_redirects: usize,
     /// The import this source is a newer version of.
     pub follows: Option<i64>,
@@ -222,6 +237,43 @@ pub struct Updated {
     pub redirects_deleted: usize,
     /// Media files packed into a new ZIP in `packages/`.
     pub media: usize,
+}
+
+/// What a source may be to a project, before it is compared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    /// It is the project's own dictionary with changes ([`Relation::Own`]); nothing has to be asked.
+    pub own: bool,
+    /// The imports it could be a newer version of: of each line of versions the newest one.
+    pub imports: Vec<Import>,
+    /// The one of them that its name or title suggests.
+    pub newer: Option<i64>,
+}
+
+/// Says what a source may be, from its files' names and its title.
+pub fn look(p: &Project, files: &[PathBuf]) -> Result<Look> {
+    let (own, (first, kind)) = (is_own(p, files)?, first_of(files)?);
+    let mut look = Look { own, imports: Vec::new(), newer: None };
+    if own {
+        return Ok(look);
+    }
+    // Versions often differ by a year or a number only.
+    let plain = |name: &str| stem(Path::new(name)).to_lowercase().chars().filter(|c| c.is_alphabetic()).collect::<String>();
+    let (all, name) = (p.db().imports()?, plain(&first.file_name().unwrap_or_default().to_string_lossy()));
+    look.imports = all.iter().filter(|i| !i.own && newest_of(&all, i.number) == Some(i.number)).cloned().collect();
+    let has_name = |i: &Import| line_of(&all, i.number).iter().any(|n| all.iter().any(|i| i.number == *n && i.files.iter().any(|f| plain(f) == name)));
+    look.newer = look.imports.iter().rev().find(|i| !name.is_empty() && has_name(i)).map(|i| i.number);
+    if look.newer.is_none() {
+        let title = match kind {
+            Kind::Odix => Odix::open(first).map_err(anyhow::Error::from)?.meta.title.clone(),
+            Kind::Mdx => convert::MdxSource::open(first)?.header().get("Title").cloned().unwrap_or_default(),
+            Kind::Text | Kind::Patch => String::new(),
+        };
+        if !title.trim().is_empty() && title.trim() == p.manifest().dictionary.title.trim() {
+            look.newer = p.db().made_by()?.and_then(|n| newest_of(&all, n));
+        }
+    }
+    Ok(look)
 }
 
 /// What is taken off an entry of the source.
@@ -882,6 +934,7 @@ impl Comparison {
                 out.push(RedirectItem { key: key.into(), target: target.into(), group, choice, deletes: false, mine });
             }
         }
+        same.extend(out.iter().filter_map(|r| r.mine));
         self.other_redirects = self.project_redirects.iter().enumerate().filter(|(i, r)| !r.deleted && !same.contains(i)).count();
         self.redirects = out;
         Ok(())
@@ -927,6 +980,53 @@ impl Comparison {
     /// The project's redirect that a conflict is about.
     pub fn redirect(&self, i: &RedirectItem) -> Option<&Target> {
         i.mine.map(|m| &self.project_redirects[m].target)
+    }
+
+    /// Takes over what was chosen in an earlier comparison with the same source, wherever both see
+    /// the same difference. For the project may have been edited since then.
+    pub fn choose_as(&mut self, old: &Comparison) {
+        if self.about.files != old.about.files || self.follows.is_some() != old.follows.is_some() {
+            return;
+        }
+        let uid = |c: &Comparison, i: &Item| i.entry.map(|e| c.entries[e as usize].uid);
+        let before: HashMap<(Option<u32>, Option<Uuid>), (Group, Choice)> = old.items.iter().map(|i| ((i.record, uid(old, i)), (i.group, i.choice))).collect();
+        for n in 0..self.items.len() {
+            let i = &self.items[n];
+            if let Some(&(group, choice)) = before.get(&(i.record, uid(self, i))) {
+                if group == i.group && i.allows(choice) {
+                    self.items[n].choice = choice;
+                }
+            }
+        }
+        let before: HashMap<(&str, &str, bool), (Group, Choice)> = old.redirects.iter().map(|r| ((&*r.key, &*r.target, r.deletes), (r.group, r.choice))).collect();
+        for r in &mut self.redirects {
+            if let Some(&(group, choice)) = before.get(&(&*r.key, &*r.target, r.deletes)) {
+                if group == r.group && r.allows(choice) {
+                    r.choice = choice;
+                }
+            }
+        }
+    }
+
+    /// What [`Project::update`] will have done with the present choices, but without a number. The
+    /// other value is false when there is nothing to write about entries and redirects: choices that
+    /// change nothing may still have to be remembered.
+    pub fn outcome(&self) -> (Updated, bool) {
+        let (p, mut u) = (self.plan(), Updated::default());
+        for c in &p.changes {
+            match c {
+                Change::Add(..) => u.added += 1,
+                Change::Take(e, _) if self.entries[*e as usize].deleted => u.brought_back += 1,
+                Change::Take(..) => u.changed += 1,
+                Change::Delete(_) => u.deleted += 1,
+                Change::LeaveOut(_) | Change::Detach(_) | Change::Origin(..) => {}
+            }
+        }
+        for r in p.redirects.iter().filter(|(_, left_out)| !left_out).map(|(n, _)| &self.redirects[*n]) {
+            *(if r.deletes { &mut u.redirects_deleted } else if r.mine.is_some() && r.choice == Choice::Take { &mut u.redirects_changed } else { &mut u.redirects_added }) += 1;
+        }
+        u.media = self.media.as_ref().map_or(0, Media::count);
+        (u, !p.changes.is_empty() || !p.redirects.is_empty())
     }
 
     /// Everything the choices come to, in the order it is done.

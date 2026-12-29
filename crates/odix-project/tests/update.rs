@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use odix_project::import::{import, ImportOptions};
-use odix_project::update::{compare, is_own, Choice, Comparison, Group, Reason, Relation, Updated};
+use odix_project::update::{compare, is_own, look, Choice, Comparison, Group, Reason, Relation, Updated};
 use odix_project::{snapshot, Database, Edit, Error, Mode, Project, Target, Uuid};
 use odix_core::Odix;
 use odix_tools::convert::{convert_source, Options, ResourcePlan};
@@ -12,7 +12,7 @@ use odix_tools::job::{Job, NoJob};
 use odix_tools::merge::{entry_hash, merge, MergeOptions};
 use odix_tools::resources::{for_each_member, ZipPacker};
 use odix_tools::source_text::TextSource;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 
 mod common;
 use common::{add, dump, files, redirect, write, CancelAt, Dir};
@@ -56,7 +56,15 @@ fn choose(c: &mut Comparison, group: Group, choice: Choice) {
 
 fn run(p: &mut Project, dir: &Path, source: &str, r: Relation) -> Updated {
     let c = comparison(p, dir, source, r);
-    p.update(&c, false, &NoJob).unwrap()
+    updated(p, &c)
+}
+
+/// Makes the changes, which has to come out as the comparison said.
+fn updated(p: &mut Project, c: &Comparison) -> Updated {
+    let (says, writes) = c.outcome();
+    let done = p.update(c, false, &NoJob).unwrap();
+    assert_eq!((Updated { number: done.number, ..says }, writes || says.media > 0), (done, done.number.is_some()));
+    done
 }
 
 fn texts(db: &Database, word: &str) -> Vec<String> {
@@ -103,7 +111,7 @@ fn the_same_source_again_changes_nothing() {
     let c = comparison(&p, &dir, "v1.txt", NEWER);
     assert_eq!((listed(&c), c.redirects.len(), c.same_redirects, c.follows, c.imported_before), (vec![], 0, 3, Some(1), Some(1)));
     assert!(c.warnings.is_empty() && !c.has_media, "{:?}", c.warnings);
-    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated::default());
+    assert_eq!(updated(&mut p, &c), Updated::default());
     drop(c);
     assert!(before == (p.db().revision().unwrap(), files(&dir.join("p"))), "not even a snapshot");
 
@@ -143,7 +151,7 @@ fn each_group_and_each_choice() {
     assert_eq!((listed(&c), c.count(Group::Same)), (want.map(String::from).to_vec(), 3), "the renamed entry is found");
     let r: Vec<_> = c.redirects.iter().map(|r| (r.key.as_str(), r.target.as_str(), r.group, r.choice)).collect();
     assert_eq!(r, [("hound", "wolf", Group::Conflict, Choice::Keep), ("chick", "hen", Group::New, Choice::Take)]);
-    assert_eq!((c.same_redirects, c.other_redirects), (1, 2));
+    assert_eq!((c.same_redirects, c.other_redirects), (1, 1), "hound is a conflict, so only reynard is left");
 
     // What is preselected.
     let done = p.update(&c, true, &NoJob).unwrap();
@@ -162,7 +170,7 @@ fn each_group_and_each_choice() {
     let c = comparison(&p, &dir, "v2.txt", NEWER);
     assert_eq!((c.follows, c.redirects.iter().filter(|r| r.group != Group::DeletedHere).count()), (Some(2), 0));
     assert_eq!(listed(&c), ["bee DeletedHere Keep", "cat ChangedHere Keep", "dog ChangedHere Keep", "emu DeletedHere Keep", "fox Gone Keep"]);
-    assert_eq!(p.update(&c, false, &NoJob).unwrap().number, None);
+    assert_eq!(updated(&mut p, &c).number, None);
 
     // Everything from the source.
     assert!(p.db_mut().undo().unwrap());
@@ -173,7 +181,7 @@ fn each_group_and_each_choice() {
     }
     choose(&mut c, Group::Gone, Choice::Delete);
     c.redirects.iter_mut().for_each(|r| r.choice = Choice::Take);
-    let done = p.update(&c, false, &NoJob).unwrap();
+    let done = updated(&mut p, &c);
     assert_eq!(done, Updated { number: Some(2), added: 2, changed: 3, brought_back: 1, deleted: 1, redirects_added: 1, redirects_changed: 1, ..Default::default() });
     assert_eq!((texts(p.db(), "bee"), texts(p.db(), "cat"), texts(p.db(), "dog"), texts(p.db(), "emu"), texts(p.db(), "fox")), (vec!["small".into(), "large".into(), "a letter".into()], vec!["pet, better".into()], vec!["barks".into()], vec!["bird, better".into()], vec![]));
     assert_eq!((uid(&p, "cat", 0), uid(&p, "emu", 0)), (cat, emu), "they stay the same entries");
@@ -184,7 +192,7 @@ fn each_group_and_each_choice() {
     let mut c = comparison(&p, &dir, "v2.txt", NEWER);
     choose(&mut c, Group::Conflict, Choice::Beside);
     c.redirects[0].choice = Choice::Beside;
-    p.update(&c, false, &NoJob).unwrap();
+    updated(&mut p, &c);
     assert_eq!(texts(p.db(), "cat"), ["my pet", "pet, better"]);
     assert!(!listed(&comparison(&p, &dir, "v2.txt", NEWER)).iter().any(|l| l.starts_with("cat")));
     shared(&dir, "v3.txt", &[("cat", "pet, best")]);
@@ -322,7 +330,7 @@ fn the_authors_work_is_never_lost() {
             let before = dump(&side(), TABLES);
             let c = comparison(&p, &dir, &name, NEWER);
             assert_eq!(c.items().iter().filter(|i| i.choice() == Choice::Delete).count(), 0);
-            let done = p.update(&c, false, &NoJob).unwrap();
+            let done = updated(&mut p, &c);
             for (uid, (headword, text)) in &keep {
                 let e = p.db().entry(*uid).unwrap().expect("no entry is deleted");
                 assert_eq!(e.headword, *headword);
@@ -374,7 +382,7 @@ fn everything_taken_equals_a_new_import() {
                     _ => choose(&mut c, g, Choice::Take),
                 }
             }
-            p.update(&c, false, &NoJob).unwrap();
+            updated(&mut p, &c);
             let fresh = Dir::new();
             let q = import(&[dir.join("next.txt")], &fresh.join("p"), &ImportOptions::default(), &NoJob).unwrap().0;
             assert_eq!(content(&p, true).0, content(&q, true).0, "seed {seed}, version {n}");
@@ -406,11 +414,11 @@ fn another_dictionary() {
     choose(&mut c, Group::HeadwordExists, Choice::Keep);
     c.choose(2, Choice::Keep).unwrap();
     c.redirects.iter_mut().filter(|r| r.key == "oxen").for_each(|r| r.choice = Choice::Keep);
-    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated { number: Some(2), added: 1, redirects_added: 1, ..Default::default() });
+    assert_eq!(updated(&mut p, &c), Updated { number: Some(2), added: 1, redirects_added: 1, ..Default::default() });
     let c = comparison(&p, &dir, "o2.txt", Relation::Newer(Some(2)));
     assert_eq!(listed(&c), ["ant HeadwordExists Keep", "yak ChangedInSource Take", "zebu New Keep", "rat New Keep"]);
     assert_eq!(c.redirects.iter().map(|r| (r.key.as_str(), r.choice)).collect::<Vec<_>>(), [("oxen", Choice::Keep), ("rats", Choice::Keep), ("cats", Choice::Keep)]);
-    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated { number: Some(3), changed: 1, ..Default::default() });
+    assert_eq!(updated(&mut p, &c), Updated { number: Some(3), changed: 1, ..Default::default() });
     assert_eq!(texts(p.db(), "yak"), ["<p class=o>very hairy</p>"]);
     let i = p.db().imports().unwrap();
     assert_eq!(i.iter().map(|i| (i.number, i.follows, i.partial)).collect::<Vec<_>>(), [(1, None, false), (2, None, true), (3, Some(2), true)]);
@@ -467,7 +475,7 @@ fn without_a_base_a_difference_is_a_conflict() {
     p.save_manifest(m, &NoJob).unwrap();
     let c = comparison(&p, &dir, "v3.txt", NEWER);
     assert_eq!((listed(&c), c.items()[1].reason), (vec!["b Conflict Keep".into()], Some(Reason::BaseUnknown)));
-    p.update(&c, false, &NoJob).unwrap();
+    updated(&mut p, &c);
     // From here on there is a base again.
     assert_eq!(listed(&comparison(&p, &dir, "v3.txt", NEWER)), ["b ChangedHere Keep"]);
 }
@@ -488,7 +496,7 @@ fn a_comparison_is_of_one_moment() {
     assert_eq!(e.code(), "outdated", "{e}");
     assert!(p.db().imports().unwrap().len() == 1 && files(&dir.join("p/data")).keys().eq(before.keys()));
     p.db_mut().undo().unwrap();
-    assert_eq!(p.update(&c, false, &NoJob).unwrap().changed, 1);
+    assert_eq!(updated(&mut p, &c).changed, 1);
     assert_eq!(p.update(&c, false, &NoJob).unwrap_err().code(), "outdated", "only once");
     assert_eq!(texts(p.db(), "cat"), ["my pet"]);
     drop(p);
@@ -509,7 +517,7 @@ fn undone_imports() {
     let side = rusqlite::Connection::open(dir.join("p/data/project.db")).unwrap();
     run(&mut p, &dir, "o1.txt", OTHER);
     let c = comparison(&p, &dir, "o2.txt", Relation::Newer(Some(2)));
-    p.update(&c, false, &NoJob).unwrap();
+    updated(&mut p, &c);
     let all = [TABLES, &["import", "import_file", "change_set"]].concat();
     let after = dump(&side, &all);
     assert!(p.db_mut().undo().unwrap() && p.db_mut().undo().unwrap() && !p.db_mut().undo().unwrap());
@@ -518,7 +526,7 @@ fn undone_imports() {
     assert!(p.db_mut().redo().unwrap() && p.db_mut().redo().unwrap());
     assert_eq!(dump(&side, &all), after);
     p.db_mut().undo().unwrap();
-    assert_eq!(p.update(&c, false, &NoJob).unwrap().number, Some(3), "in the place of the undone one");
+    assert_eq!(updated(&mut p, &c).number, Some(3), "in the place of the undone one");
     p.db_mut().undo().unwrap();
     p.db_mut().apply("mine", &[redirect(Uuid::now_v7(), "yaks", Target::Headword("yak".into()))]).unwrap();
     assert_eq!((p.db().imports().unwrap().len(), p.db().redo_label().unwrap()), (2, None));
@@ -679,7 +687,7 @@ fn an_odix_file_as_the_source() {
         let mut p = new_project(&dir, "v1.txt");
         let c = comparison(&p, &dir, "v1.odix", NEWER);
         assert_eq!((listed(&c), c.redirects.len(), c.unloaded.len(), &c.warnings), (vec![], 0, 0, &vec![]), "seed {seed}");
-        assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated::default());
+        assert_eq!(updated(&mut p, &c), Updated::default());
 
         let mut edits = Vec::new();
         p.db().for_each_entry(&mut |e| {
@@ -788,7 +796,7 @@ fn the_projects_own_file() {
     got.sort();
     assert_eq!(got, ["ant Conflict Keep", "bee Conflict Keep", "bee DeletedHere Keep", "cat HeadwordExists Take", "dog Conflict Keep", "emu DeletedHere Keep", "fox Gone Keep", "hen Gone Keep", "wildebeest ChangedHere Keep", "yak New Take"]);
     assert!(c.items().iter().filter(|i| i.group == Group::Conflict).all(|i| i.reason == Some(Reason::NoBase)));
-    let done = p.update(&c, false, &NoJob).unwrap();
+    let done = updated(&mut p, &c);
     assert_eq!(done, Updated { number: Some(2), added: 2, ..Default::default() });
     assert_eq!((texts(p.db(), "dog"), texts(p.db(), "ant"), texts(p.db(), "cat")), (vec!["my dog".into()], vec!["one".into()], vec!["pet".into(), "a whip".into()]));
     let i = &p.db().imports().unwrap()[1];
@@ -797,7 +805,7 @@ fn the_projects_own_file() {
     assert!(e.to_string().contains("own dictionary"), "{e}");
     let mut c = own(&p);
     choose(&mut c, Group::Conflict, Choice::Take);
-    p.update(&c, false, &NoJob).unwrap();
+    updated(&mut p, &c);
     assert_eq!((texts(p.db(), "ant"), texts(p.db(), "bee")), (vec!["one!".into()], vec!["large".into()]));
 }
 
@@ -850,13 +858,13 @@ fn a_patch_does_what_merge_does() {
         let r = merge(&file, &[dir.join("e.jsonl")], &MergeOptions { out: Some(dir.join("merged.odix")), strict: true, ..Default::default() }, &mut |w| panic!("{w}")).unwrap();
         let c = comparison(&p, &dir, "e.jsonl", Relation::Own);
         assert_eq!((c.count(Group::Conflict), c.not_found.len()), (0, 0), "seed {seed}: {:?}", listed(&c));
-        let done = p.update(&c, false, &NoJob).unwrap();
+        let done = updated(&mut p, &c);
         assert_eq!((done.added, done.changed, done.deleted), (r.added, r.replaced + r.noted, r.deleted), "seed {seed}");
         assert!(stored(&build(&p, &dir, "b2")) == stored(&dir.join("merged.odix")), "seed {seed}");
         // Again: nothing of it is new.
         let c = comparison(&p, &dir, "e.jsonl", Relation::Own);
         assert_eq!(c.imported_before, Some(2));
-        assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated::default(), "seed {seed}: {:?}", listed(&c));
+        assert_eq!(updated(&mut p, &c), Updated::default(), "seed {seed}: {:?}", listed(&c));
         p.db_mut().undo().unwrap();
         assert!(stored(&build(&p, &dir, "b3")) == stored(&file), "seed {seed}");
     }
@@ -919,7 +927,7 @@ fn a_patch_in_doubt() {
     let c = comparison(&p, &dir, "e.jsonl", Relation::Own);
     assert_eq!(listed(&c), ["cat Conflict Keep", "gnu Conflict Keep", "emu DeletedHere Keep"]);
     assert!(c.redirects.iter().all(|r| r.choice == Choice::Keep));
-    assert_eq!(p.update(&c, false, &NoJob).unwrap().number, None);
+    assert_eq!(updated(&mut p, &c).number, None);
 
     write(&dir, &[("app.json", "{\n  \"format\": \"dicttango-entry-edits\",\n  \"edits\": []\n}\n"), ("bad.jsonl", "{\"op\": \"add\", \"headword\": \"a\", \"html\": \"b\"}\n{\"op\": \"jump\"}\n"), ("md.txt", "a\nb\n</>\nc\nd\n</>\n"), ("md.meta.json", r#"{"title": "x", "content": "markdown", "casefold": "full"}"#)]);
     let e = compare(&p, &[dir.join("app.json")], Relation::Own, &NoJob).err().unwrap();
@@ -976,7 +984,7 @@ fn media_of_a_newer_version() {
     let m = c.media.as_ref().unwrap();
     assert_eq!((&m.added[..], &m.replaced[..], &m.kept[..]), (&["c.png".to_owned()][..], &["b.png".to_owned(), "s.css".into()][..], &["own.css".to_owned()][..]));
     // The entries are the same: only media are imported.
-    let done = p.update(&c, false, &NoJob).unwrap();
+    let done = updated(&mut p, &c);
     assert_eq!(done, Updated { number: Some(2), media: 4, ..Default::default() });
     assert_eq!(paths(&p), ["resources", "packages/x.zip", "packages/x.res.zip"]);
     let want: BTreeMap<String, String> = [("a.png", "a"), ("b.png", "B"), ("c.png", "c"), ("gone.png", "g"), ("own.css", "mine"), ("s.css", "new")].map(|(a, b)| (a.into(), b.into())).into();
@@ -986,7 +994,7 @@ fn media_of_a_newer_version() {
 
     // Again, and after undoing, which doesn't take media back: nothing more is packed.
     let c = with_media(&p, &v2, "x.txt", NEWER);
-    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated::default());
+    assert_eq!(updated(&mut p, &c), Updated::default());
     p.db_mut().undo().unwrap();
     let c = with_media(&p, &v2, "x.txt", NEWER);
     // Only the author's own file is in doubt: what it hides isn't known to be the new one any more.
@@ -998,10 +1006,10 @@ fn media_of_a_newer_version() {
     write(&v2, &[("s.css", "newest")]);
     let c = comparison(&p, &v2, "x.txt", NEWER);
     assert!(c.has_media && c.media.is_none());
-    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated::default());
+    assert_eq!(updated(&mut p, &c), Updated::default());
     drop(c);
     let c = with_media(&p, &v2, "x.txt", NEWER);
-    assert_eq!(p.update(&c, false, &NoJob).unwrap().media, 1);
+    assert_eq!(updated(&mut p, &c).media, 1);
     assert_eq!(paths(&p), ["resources", "packages/x 2.zip", "packages/x.zip", "packages/x.res.zip"]);
     assert_eq!(media_of(&p, &dir, "b2")["s.css"], "newest");
 
@@ -1029,7 +1037,7 @@ fn media_of_another_dictionary() {
     let c = with_media(&p, &b, "o.txt", OTHER);
     let m = c.media.as_ref().unwrap();
     assert_eq!((&m.added[..], &m.replaced[..], &m.kept[..]), (&["y.png".to_owned()][..], &[][..], &["s.css".to_owned()][..]));
-    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated { number: Some(2), added: 2, media: 1, ..Default::default() });
+    assert_eq!(updated(&mut p, &c), Updated { number: Some(2), added: 2, media: 1, ..Default::default() });
     assert_eq!(p.manifest().resources.last().unwrap().path, "packages/o.zip");
     assert_eq!(media_of(&p, &dir, "b1"), [("s.css", "mine"), ("y.png", "picture")].map(|(a, b)| (a.to_owned(), b.to_owned())).into());
 
@@ -1040,18 +1048,18 @@ fn media_of_another_dictionary() {
     let c = with_media(&p, &b, "o2.odix", Relation::Newer(Some(2)));
     let m = c.media.as_ref().unwrap();
     assert_eq!((&m.added[..], &m.replaced[..], &m.kept[..]), (&[][..], &["y.png".to_owned()][..], &["s.css".to_owned()][..]));
-    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated { number: Some(3), changed: 1, media: 2, ..Default::default() });
+    assert_eq!(updated(&mut p, &c), Updated { number: Some(3), changed: 1, media: 2, ..Default::default() });
     assert_eq!(p.manifest().resources.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["resources", "packages/x.res.zip", "packages/o2.zip", "packages/o.zip"]);
     assert_eq!(media_of(&p, &dir, "b2")["s.css"], "mine", "it never wins over the project's own");
     let c = with_media(&p, &b, "o2.odix", Relation::Newer(Some(3)));
-    assert_eq!(p.update(&c, false, &NoJob).unwrap(), Updated::default());
+    assert_eq!(updated(&mut p, &c), Updated::default());
 
     // After a crash that left the entries without their media, the same import brings them.
     let mut m = p.manifest().clone();
     m.resources.truncate(2);
     p.save_manifest(m, &NoJob).unwrap();
     let c = with_media(&p, &b, "o2.odix", Relation::Newer(Some(3)));
-    assert_eq!(p.update(&c, false, &NoJob).unwrap().media, 2);
+    assert_eq!(updated(&mut p, &c).media, 2);
 }
 
 #[test]
@@ -1081,4 +1089,87 @@ fn media_and_patches_cancelled_at_every_check() {
         };
         assert!(n > 10 && done.media == media && done.added > 0, "{n} {done:?}");
     }
+}
+
+/// Any choices come out as they were announced, and a comparison made anew takes them over.
+#[test]
+fn choices_and_their_outcome() {
+    const ALL: [Choice; 4] = [Choice::Keep, Choice::Take, Choice::Beside, Choice::Delete];
+    for seed in 400..424 {
+        let (dir, mut rng) = (Dir::new(), StdRng::seed_from_u64(seed));
+        let source = random_source(&mut rng, 60);
+        shared(&dir, "v1.txt", &as_refs(&source));
+        let mut p = new_project(&dir, "v1.txt");
+        let mut uids = Vec::new();
+        p.db().for_each_entry(&mut |e| { uids.push(e.uid); Ok(()) }).unwrap();
+        let mut edit = |p: &mut Project, rng: &mut StdRng| {
+            uids.shuffle(rng);
+            let edits: Vec<Edit> = uids.drain(..8).enumerate().map(|(n, u)| if n % 2 == 0 { set(u, "mine") } else { Edit::DeleteEntry { uid: u } }).collect();
+            p.db_mut().apply("mine", &edits).unwrap();
+        };
+        edit(&mut p, &mut rng);
+        shared(&dir, "v2.txt", &as_refs(&changed_source(&mut rng, &source)));
+        let r = [NEWER, OTHER][seed as usize % 2];
+        let mut c = comparison(&p, &dir, "v2.txt", r);
+        for n in 0..c.items().len() {
+            let choice = ALL[rng.gen_range(0..4)];
+            assert_eq!(c.items()[n].allows(choice), c.choose(n, choice).is_ok());
+        }
+        for r in &mut c.redirects {
+            let choice = ALL[rng.gen_range(0..4)];
+            if r.allows(choice) {
+                r.choice = choice;
+            }
+        }
+        let said = |c: &Comparison| (sorted(c), c.outcome());
+        let mut again = comparison(&p, &dir, "v2.txt", r);
+        again.choose_as(&c);
+        assert_eq!(said(&again), said(&c), "seed {seed}");
+
+        // Meanwhile the author goes on. Whatever is another difference now has to be chosen anew.
+        edit(&mut p, &mut rng);
+        let fresh = comparison(&p, &dir, "v2.txt", r);
+        let mut again = comparison(&p, &dir, "v2.txt", r);
+        again.choose_as(&c);
+        let of = |c: &Comparison| c.items().iter().map(|i| ((c.entry(i), c.headword(i).to_owned(), c.text(i).unwrap()), (i.group, i.choice()))).collect::<Vec<_>>();
+        let old = of(&c);
+        for ((key, (group, choice)), (_, fresh)) in of(&again).into_iter().zip(of(&fresh)) {
+            let before: Vec<Choice> = old.iter().filter(|o| o.0 == key && o.1.0 == group).map(|o| o.1.1).collect();
+            assert!(if before.is_empty() { choice == fresh.1 } else { before.contains(&choice) }, "seed {seed}: {key:?}");
+        }
+        updated(&mut p, &again);
+    }
+}
+
+#[test]
+fn what_a_source_may_be() {
+    let dir = Dir::new();
+    shared(&dir, "Words 2025.txt", V1);
+    shared(&dir, "words-2026.txt", V1);
+    shared(&dir, "other.txt", &[("yak", "hairy"), ("zebu", "ox")]);
+    let mut p = new_project(&dir, "Words 2025.txt");
+    let l = |p: &Project, name: &str| {
+        let l = look(p, &[dir.join(name)]).unwrap();
+        (l.own, l.imports.iter().map(|i| i.number).collect::<Vec<_>>(), l.newer)
+    };
+    assert_eq!(l(&p, "words-2026.txt"), (false, vec![1], Some(1)));
+    assert_eq!(l(&p, "other.txt"), (false, vec![1], None));
+    run(&mut p, &dir, "other.txt", OTHER);
+    shared(&dir, "words-2026.txt", &[("ant", "new")]);
+    run(&mut p, &dir, "words-2026.txt", NEWER);
+    write(&dir, &[("e.jsonl", "{\"op\": \"add\", \"headword\": \"a\", \"html\": \"b\"}\n")]);
+    run(&mut p, &dir, "e.jsonl", Relation::Own);
+    assert_eq!(l(&p, "e.jsonl"), (true, vec![], None));
+    // Only the newest of each line, and nothing can follow a patch.
+    assert_eq!(l(&p, "Words 2025.txt"), (false, vec![2, 3], Some(3)));
+    assert_eq!(l(&p, "other.txt"), (false, vec![2, 3], Some(2)));
+    // By its title, whatever the file is called.
+    std::fs::copy(dir.join("Words 2025.txt"), dir.join("x.txt")).unwrap();
+    let src = TextSource::open(&[dir.join("x.txt")], [("Title".to_owned(), "Words 2025".to_owned())].into()).unwrap();
+    convert_source(&src, "x", &ResourcePlan::Keep(Vec::new()), &dir, &Options::default()).unwrap();
+    assert_eq!(l(&p, "x.odix"), (false, vec![2, 3], Some(3)));
+    p.db_mut().undo().unwrap();
+    p.db_mut().undo().unwrap();
+    assert_eq!(l(&p, "x.odix"), (false, vec![1, 2], Some(1)));
+    assert!(look(&p, &[dir.join("missing.mdx")]).is_err());
 }

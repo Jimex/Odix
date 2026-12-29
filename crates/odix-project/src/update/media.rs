@@ -183,6 +183,11 @@ impl Media {
         !self.take.is_empty()
     }
 
+    /// How many files are packed.
+    pub(super) fn count(&self) -> usize {
+        self.take.len()
+    }
+
     /// Where in the manifest's list the new package goes.
     pub(super) fn place(&self, m: &Manifest) -> usize {
         place(m, &self.packages)

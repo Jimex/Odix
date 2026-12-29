@@ -601,6 +601,7 @@ pub(crate) struct NewEntry<'a> {
 }
 
 /// A file an import read its records from.
+#[derive(PartialEq, Eq)]
 pub(crate) struct ImportFile {
     pub name: String,
     pub size: u64,

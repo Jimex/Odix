@@ -373,12 +373,12 @@ A failed or cancelled import leaves no project behind.
 
 ## Importing into a project
 
-`project update` brings entries, redirects and media into a project that already has some. The source is one of three things:
+`project update` and ODIX Studio bring entries, redirects and media into a project that already has some. The source is one of three things:
 
 - **a newer version** of an earlier import, or **another dictionary**: an MDX file, source text or an `.odix` file. The author says which.
 - **changes to the project's own dictionary**: a [patch](#patches), or an `.odix` file with the project's own UUID, such as a build into which DictTango merged edits. These are recognised.
 
-First the source is compared, which changes nothing. Then the differences are taken as chosen, all in one step.
+First the source is compared, which changes nothing. Then the differences are taken as chosen, all in one step. **What the author did is never changed or deleted unless they choose it.** An import doesn't stop for open conflicts, which can be hundreds: they keep the author's text.
 
 ### Pairs
 
@@ -456,7 +456,7 @@ Files are compared by size and CRC-32. Older packages stay, because entries that
 
 1. If the disk hasn't enough space for a snapshot, the new texts and the media, the import stops.
 2. The new package is made in `.work/`, then a snapshot.
-3. All changes are made in one transaction, as the undo step "Import *file*". An entry that isn't what the comparison saw stops it, and nothing is written.
+3. All changes are made in one transaction, as the undo step "Import *file*". An entry that isn't what the comparison saw stops it, and nothing is written. A new comparison takes over the choices for all that is still the same difference.
 4. The package is moved into place and added to the manifest.
 
 A crash between the last two leaves the entries without their media; importing the file again brings them. **Undoing an import doesn't take its media back:** the package stays in `resources`, where the author can remove it.
@@ -646,6 +646,7 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - Random edits, then random newer sources, several times over: no text of the author is lost, nothing settled is asked again, and undo and redo restore the exact rows, origins too.
 - A project nobody edited, with everything taken, has the same texts for each headword as a new import of that source.
 - After a part of another dictionary was taken, its next version preselects nothing that was left out.
+- Any choices do exactly what was announced, and a new comparison takes them over.
 - Comparing, importing, undoing and redoing, cancelled at every check, leave the database as it was.
 - An `.odix` file compares exactly like the source text it was converted from.
 - A patch gives the entries that `odix-cli merge` makes of the built file, and importing it again changes nothing.
@@ -668,7 +669,8 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 
 ## Left for later
 
-- Importing into a project in ODIX Studio ([the plan](import-into-project.md#in-studio)).
+- Importing into a project: headwords that were renamed in the source (they show as one gone and one new), mixing two texts, and the source's settings, templates and author's data.
+- A new project from an `.odix` file. `odix-cli export` and `project import` do it in two steps.
 - Page entries: the format has them, but the pipeline doesn't write them yet.
 - A text form of the entries for Git, project packages.
 - Shared templates and numbered styles, libraries that use others, and commands that make or link a library.
