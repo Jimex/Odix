@@ -7,7 +7,10 @@ use anyhow::{bail, Result};
 use odix_project::build::{build, current, BuildOptions, Built, Generation};
 use odix_project::check::check;
 use odix_project::import::{import, ImportOptions};
-use odix_project::{Mode, Project};
+use odix_project::library::LibraryFile;
+use odix_project::manifest::ResourceKind;
+use odix_project::path::resolve;
+use odix_project::{media, Mode, Project};
 use odix_tools::job::NoJob;
 
 use crate::mb;
@@ -139,6 +142,9 @@ fn run_check(project: PathBuf) -> Result<()> {
     for s in &c.missing_sources {
         println!("  media source {s} is missing");
     }
+    for s in &c.library_problems {
+        println!("  {s}");
+    }
     if c.without_key != (0, 0) {
         println!("  {} entries and {} redirects have a blank headword or key, so no lookup finds them", c.without_key.0, c.without_key.1);
     }
@@ -161,7 +167,9 @@ fn run_info(project: PathBuf, json: bool) -> Result<()> {
     let (entries, redirects) = p.db().counts()?;
     let (imports, revision, modified) = (p.db().imports()?, p.db().revision()?, p.db().modified()?);
     let builds: Vec<(&String, Option<Generation>)> = m.profiles.keys().map(|n| Ok((n, current(p.folder(), n)?))).collect::<Result<_>>()?;
+    let libraries: Vec<(PathBuf, odix_project::Result<LibraryFile>)> = m.resources.iter().filter(|r| r.kind == ResourceKind::Library).map(|r| (resolve(p.folder(), &r.path), media::library(p.folder(), r))).collect();
     if json {
+        let libraries: Vec<_> = libraries.iter().map(|(path, l)| serde_json::json!({ "path": path, "name": l.as_ref().ok().map(|l| &l.get().name), "problem": l.as_ref().err().map(ToString::to_string) })).collect();
         let profiles: serde_json::Map<_, _> = builds
             .iter()
             .map(|(n, g)| {
@@ -172,7 +180,7 @@ fn run_info(project: PathBuf, json: bool) -> Result<()> {
         let v = serde_json::json!({
             "manifest": p.manifest_path(), "project_id": m.project_id, "file_name": m.file_name, "dictionary": d,
             "entries": entries, "redirects": redirects, "revision": revision, "modified": modified,
-            "imports": imports, "resources": m.resources, "default_profile": m.default_profile, "profiles": profiles,
+            "imports": imports, "resources": m.resources, "libraries": libraries, "default_profile": m.default_profile, "profiles": profiles,
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -187,8 +195,17 @@ fn run_info(project: PathBuf, json: bool) -> Result<()> {
     for i in &imports {
         println!("  imported   {} by {}", i.files.join(", "), i.tool);
     }
+    let mut library = libraries.iter();
     for r in &m.resources {
-        println!("  media      {}", r.path);
+        if r.kind != ResourceKind::Library {
+            println!("  media      {}", r.path);
+        } else if let Some((path, l)) = library.next() {
+            let part = r.only.as_ref().map_or(String::new(), |v| format!(", only {}", v.join(", ")));
+            match l {
+                Ok(l) => println!("  library    {} ({}{part})", path.display(), l.get().name),
+                Err(e) => println!("  library    {} (problem: {e})", path.display()),
+            }
+        }
     }
     for (n, g) in &builds {
         let default = if **n == m.default_profile { " (default)" } else { "" };

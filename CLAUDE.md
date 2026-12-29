@@ -96,10 +96,11 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 
 ### Projects
 
-[docs/project-format.md](docs/project-format.md) is the contract for `odix-project`, the editable form of a dictionary, and `odix-workspace`, Solutions; it also says what isn't implemented yet. The apps must not get SQLite: `odix-core`, `odix-tools` and `odix-ffi` never depend on `odix-project`, and CI checks this. The SQL in the document and `src/schema.sql` must be the same (a test compares them).
+[docs/project-format.md](docs/project-format.md) is the contract for `odix-project`, the editable form of a dictionary and the libraries of media that several share, and `odix-workspace`, Solutions; it also says what isn't implemented yet. The apps must not get SQLite: `odix-core`, `odix-tools` and `odix-ffi` never depend on `odix-project`, and CI checks this. The SQL in the document and `src/schema.sql` must be the same (a test compares them).
 
 - A project's build must equal what `convert` makes of the same source, except META `source.templates`; `crates/odix-project/tests/build.rs` compares every section. A new META field or section therefore has to reach projects too.
 - A build reads only its snapshot (`Snapshot` in [build.rs](crates/odix-project/src/build.rs)): the open read transaction and what was captured while the files stood still. Anything new it reads from the folder must be in that file list.
+- Where a project's media are is decided only in [media.rs](crates/odix-project/src/media.rs) (`parts`): build, check, `odix-cli` and Studio's preview all go through it, so a library means the same everywhere. No code here changes a library's files.
 - `crates/odix-project/src/snapshot.rs` makes and restores snapshots. What a project holds besides the database (now the manifest and the templates) has to be in its `files`, or going back leaves it as it is.
 - A project never knows about Solutions, and `odix-workspace` has no function that deletes or changes a project's files.
 

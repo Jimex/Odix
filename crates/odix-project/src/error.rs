@@ -27,6 +27,8 @@ pub enum Error {
     ReadOnly,
     #[error("{0} was changed by another program since it was read")]
     ChangedOnDisk(PathBuf),
+    #[error("the library {0} can't be used: {1}")]
+    Library(PathBuf, String),
     #[error("{0}")]
     Invalid(String),
     #[error("no entry or redirect {0}")]
@@ -59,6 +61,7 @@ impl Error {
             Error::Building(_) => "building",
             Error::ReadOnly => "read-only",
             Error::ChangedOnDisk(_) => "changed-on-disk",
+            Error::Library(..) => "library",
             Error::Invalid(_) => "invalid",
             Error::NotFound(_) => "not-found",
             Error::Corrupt(_) => "corrupt",

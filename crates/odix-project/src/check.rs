@@ -7,12 +7,14 @@ use odix_core::resource::resource_path;
 use odix_core::ContentType;
 use odix_tools::convert::{resolve_links, Link, Source};
 use odix_tools::job::{Job, Meter, Phase};
-use odix_tools::{links, resources, templates};
+use odix_tools::{links, templates};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::build::read_templates;
 use crate::db::Database;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::manifest::{ManifestFile, ResourceKind};
+use crate::media;
 use crate::source::ProjectSource;
 use crate::text::BodyRules;
 
@@ -44,6 +46,8 @@ pub struct Check {
     /// Media sources of the manifest that don't exist. `resources` may be missing, because Git
     /// doesn't keep an empty folder.
     pub missing_sources: Vec<String>,
+    /// What is wrong with the libraries the project uses, a sentence each.
+    pub library_problems: Vec<String>,
     /// The keys or hashes were made by other rules than the manifest's. This doesn't change what
     /// is built, and opening the project for writing puts it right, so it isn't a problem.
     pub stale: bool,
@@ -51,7 +55,7 @@ pub struct Check {
 
 impl Check {
     pub fn problems(&self) -> usize {
-        self.nowhere.len() + self.circles.len() + self.without_key.0 + self.without_key.1 + self.control_characters.len() + self.missing_media.len() + self.missing_sources.len()
+        self.nowhere.len() + self.circles.len() + self.without_key.0 + self.without_key.1 + self.control_characters.len() + self.missing_media.len() + self.missing_sources.len() + self.library_problems.len()
     }
 }
 
@@ -84,12 +88,26 @@ pub fn check(manifest: &Path, job: &dyn Job) -> Result<Check> {
 
     let mut names = HashSet::new();
     for r in &m.resources {
-        let p = folder.join(&r.path);
-        if p.exists() {
-            names.extend(resources::member_names(&p)?);
-        } else if r.kind == ResourceKind::Zip || r.path != "resources" {
-            out.missing_sources.push(r.path.clone());
+        let parts = match media::parts(folder, r) {
+            Err(e @ Error::Library(..)) => {
+                out.library_problems.push(e.to_string());
+                continue;
+            }
+            p => p?,
+        };
+        let mut taken = HashSet::new();
+        for p in &parts {
+            if !p.is_missing() {
+                taken.extend(p.names()?);
+            } else if r.kind == ResourceKind::Library {
+                out.library_problems.push(format!("the library {} has no {}, one of its media sources", r.path, p.name));
+            } else {
+                out.missing_sources.push(p.name.clone());
+            }
         }
+        let nothing = r.only.iter().flatten().map(|o| o.nfc().collect::<String>()).filter(|o| !taken.iter().any(|n| media::covers(o, n)));
+        out.library_problems.extend(nothing.map(|o| format!("the library {} has nothing at {o}", r.path)));
+        names.extend(taken);
     }
     let mut missing: BTreeMap<String, MissingMedia> = BTreeMap::new();
     if matches!(d.content, ContentType::Html | ContentType::HtmlCompact) {

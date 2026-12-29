@@ -837,3 +837,37 @@ mod tempdir {
         }
     }
 }
+
+/// A project that uses a library: info names it, a build packs it, and check says what is wrong.
+#[test]
+fn project_with_a_library() {
+    let dir = tempdir::Dir::new("cli-library");
+    let root = dir.path();
+    std::fs::write(root.join("x.txt"), "a\n<img src=\"a.png\">\n</>\n").unwrap();
+    ok(&["project", "import", s(&root.join("x.txt")), s(&root.join("p"))]);
+    let m = root.join("p/x.odixproj");
+    let id = "0197b000-0000-7000-8000-00000000000b";
+    std::fs::create_dir_all(root.join("shared/resources")).unwrap();
+    std::fs::write(root.join("shared/resources/a.png"), "png").unwrap();
+    let library = serde_json::json!({ "format": "odix-library", "format_version": 1, "library_id": id, "name": "Shared", "resources": [{ "kind": "folder", "path": "resources" }] });
+    std::fs::write(root.join("shared/s.odixlib"), library.to_string()).unwrap();
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&m).unwrap()).unwrap();
+    v["requires"] = serde_json::json!(["library"]);
+    v["resources"] = serde_json::json!([{ "kind": "library", "path": "../shared/s.odixlib", "id": id, "only": ["a.png"] }]);
+    std::fs::write(&m, v.to_string()).unwrap();
+
+    assert!(ok(&["project", "check", s(&m)]).trim_end().ends_with("OK"));
+    let out = ok(&["project", "info", s(&m)]);
+    assert!(out.contains("s.odixlib (Shared, only a.png)"), "{out}");
+    let info = || -> serde_json::Value { serde_json::from_str(&ok(&["project", "info", s(&m), "--json"])).unwrap() };
+    let path = PathBuf::from(info()["libraries"][0]["path"].as_str().unwrap());
+    assert!(path.is_absolute() && path.is_file() && !path.components().any(|c| c.as_os_str() == ".."), "{path:?}");
+    ok(&["project", "build", s(&m)]);
+    assert!(ok(&["res", "list", s(&root.join("p/build/draft/1/x.res.zip"))]).contains("a.png"));
+
+    std::fs::rename(root.join("shared"), root.join("away")).unwrap();
+    assert!(fails(&["project", "check", s(&m)]).contains("s.odixlib can't be used: there is no such file"));
+    assert!(fails(&["project", "build", s(&m)]).contains("s.odixlib can't be used"));
+    assert!(ok(&["project", "info", s(&m)]).contains("problem: "));
+    assert!(info()["libraries"][0]["name"].is_null());
+}

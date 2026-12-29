@@ -12,8 +12,12 @@ pub const FORMAT: &str = "odix-solution";
 pub const FORMAT_VERSION: u32 = 1;
 pub const EXTENSION: &str = "odixsln";
 
-/// The only `kind` of project this version knows.
+/// A `kind` of item: a dictionary project.
 pub const DICTIONARY: &str = "dictionary";
+
+/// A `kind` of item: a shared library, listed so that the author sees it. Projects find their
+/// libraries by their own links.
+pub const LIBRARY: &str = "library";
 
 /// The features of `requires` this version knows.
 const FEATURES: &[&str] = &[];
@@ -50,17 +54,18 @@ pub struct Group {
     pub unknown: Map<String, Value>,
 }
 
-/// A project in a Solution.
+/// A project or library in a Solution.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Item {
-    /// Its `project_id`.
+    /// Its `project_id` or `library_id`.
     pub id: Uuid,
     pub kind: String,
     /// The manifest, from the Solution's folder; see [`crate::path`].
     pub path: String,
     #[serde(default)]
     pub group: Option<String>,
-    /// Whether "Build All" builds it.
+    /// Whether "Build All" builds it. For a library it means nothing and is `false`, because
+    /// versions without libraries would try to build one.
     #[serde(default = "yes")]
     pub build_all: bool,
     #[serde(flatten)]
@@ -112,6 +117,11 @@ impl Solution {
 
     pub fn project(&self, id: Uuid) -> Option<&Item> {
         self.projects.iter().find(|p| p.id == id)
+    }
+
+    /// What "Build All" builds, in this order.
+    pub fn to_build(&self) -> impl Iterator<Item = &Item> {
+        self.projects.iter().filter(|p| p.build_all && p.kind != LIBRARY)
     }
 }
 

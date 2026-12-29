@@ -15,6 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+unicode-normalization.workspace = true
 uuid = { workspace = true, features = ["v7", "serde"] }
 xxhash-rust.workspace = true
 zstd.workspace = true

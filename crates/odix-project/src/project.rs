@@ -146,10 +146,11 @@ impl Project {
     /// Saves changed settings and, if they change the rules for keys or text, computes those
     /// again. When only that fails or is cancelled, the settings are saved all the same, and the
     /// next save or opening for writing finishes the work.
-    pub fn save_manifest(&mut self, manifest: Manifest, job: &dyn Job) -> Result<()> {
+    pub fn save_manifest(&mut self, mut manifest: Manifest, job: &dyn Job) -> Result<()> {
         if !self.is_writable() {
             return Err(Error::ReadOnly);
         }
+        manifest.settle();
         self.manifest.save(manifest)?;
         let d = &self.manifest.get().dictionary;
         self.db.set_rules(d.key_rules(), BodyRules::new(d.content), job)

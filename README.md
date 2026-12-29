@@ -27,7 +27,7 @@ A file starts with the 9-byte magic `ODIX\0\r\n\x1a\n` and a 64-byte header (for
 | `crates/odix-ffi` | The apps' native library: JNI bindings for the DictTango Android app (`cn.jimex.dict.engine.odix.OdixNative`, `libodix_ffi.so`, built with `bench/build-android-ffi.sh`) and a C API for the Windows app (`odix_ffi.dll`, declared in [`include/odix.h`](crates/odix-ffi/include/odix.h), built with `bench/build-windows-ffi.sh`). |
 | `crates/mdx` | MDict MDX/MDD reader (1.2 and 2.0, key-index encryption, zlib/LZO), used by the converter and as the MDX baseline. |
 | `crates/odix-tools` | The library behind `odix-cli` (convert, build, export, merge, resource ZIPs), which `odix-ffi` uses too. |
-| `crates/odix-project` | Dictionary projects, the editable form of a dictionary: import, undo, build and check ([docs/project-format.md](docs/project-format.md)). |
+| `crates/odix-project` | Dictionary projects, the editable form of a dictionary: import, undo, shared libraries of media, build and check ([docs/project-format.md](docs/project-format.md)). |
 | `crates/odix-workspace` | Solutions (`.odixsln`), lists of dictionary projects for an editor. |
 | `crates/odix-cli` | The `odix-cli` command (see below). |
 | `crates/odix-prefix-bench` | The multi-dictionary prefix-search benchmark (desktop and Android). |
@@ -80,8 +80,8 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli res verify <x.mdd or x.zip…> [--for x.odix]` | Reads every file (ZIP CRCs are checked) and checks the ZIP's UUID comment. |
 | `odix-cli project import <x.mdx or source.txt…> <folder>` | Makes a [dictionary project](#dictionary-projects) from an MDX file or MDict source text, in a new or empty folder. `--expand-compact` expands compact HTML markers. |
 | `odix-cli project build <x.odixproj> [--profile name] [-o folder]` | Builds a project into a new folder `build/<profile>/<number>`, or into the folder given with `-o`, which must not exist yet. |
-| `odix-cli project check <x.odixproj>` | Reports redirects that lead nowhere or in circles, media that are linked but missing, and headwords no lookup can find. |
-| `odix-cli project info <x.odixproj> [--json]` | A project's settings, its counts, where it came from and the paths of its newest builds. |
+| `odix-cli project check <x.odixproj>` | Reports redirects that lead nowhere or in circles, media that are linked but missing, shared libraries that can't be used, and headwords no lookup can find. |
+| `odix-cli project info <x.odixproj> [--json]` | A project's settings, its counts, where it came from, and the paths of its libraries and newest builds. |
 | `odix-cli solution build <x.odixsln> [--profile name]` | Builds the projects of a Solution one after another, each as `project build` does. Fails when one of them was not built. |
 | `odix-cli info <x.odix> [--json]` | Header, META, templates, sections and the resource ZIPs (present, UUID matching). Also the user data items. |
 | `odix-cli user list <x.odix> [--json]` | The user data items (the author's own data in the `USER` section): size, stored size and name. |
@@ -149,7 +149,9 @@ odix-cli project check example/example.odixproj
 odix-cli project build example/example.odixproj --profile release
 ```
 
-A new project has two profiles: `draft`, the default, is quick and has no full-text index; `release` compresses more, has the index and checks the result. Each build goes to a new numbered folder, and the highest number is the current build. An unchanged project always gives the same bytes. A Solution (`.odixsln`) is a list of projects, and `solution build` builds those marked for it, with the profile it names. [docs/project-format.md](docs/project-format.md) describes the format.
+A new project has two profiles: `draft`, the default, is quick and has no full-text index; `release` compresses more, has the index and checks the result. Each build goes to a new numbered folder, and the highest number is the current build.
+
+Media that several dictionaries use, such as a stylesheet or fonts, can be in one shared library (`.odixlib`). A project names it in its settings, and each build packs its files as they are then. See [Shared libraries](docs/project-format.md#shared-libraries). An unchanged project always gives the same bytes. A Solution (`.odixsln`) is a list of projects, and `solution build` builds those marked for it, with the profile it names. [docs/project-format.md](docs/project-format.md) describes the format.
 
 ### Patches for `odix-cli merge`
 

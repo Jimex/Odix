@@ -162,7 +162,7 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
             let packages = folder.join("packages");
             std::fs::create_dir_all(&packages).at(&packages)?;
             rep.media = Some(resources::write_zip(first, &packed, &folder.join(&path), &m.dictionary.uuid.to_string(), job)?);
-            m.resources.push(Resource { kind: ResourceKind::Zip, path, unknown: Default::default() });
+            m.resources.push(Resource::new(ResourceKind::Zip, &path));
         }
         job::check(job)?;
         Project::finish(folder, m, db, lock)

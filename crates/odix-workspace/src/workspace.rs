@@ -3,23 +3,26 @@
 use std::path::{Path, PathBuf};
 
 use odix_project::file::Stored;
+use odix_project::library::{self, LibraryFile};
 use odix_project::manifest::ManifestFile;
-use odix_project::{Document, Error, Manifest, Result, Uuid};
+use odix_project::path::{absolute, relative, resolve};
+use odix_project::{Document, Error, Library, Manifest, Result, Uuid};
 
-use crate::path::{relative, resolve};
-use crate::solution::{Group, Item, Solution, DICTIONARY};
+use crate::solution::{Group, Item, Solution, DICTIONARY, LIBRARY};
 
-/// Whether a project of a Solution can be used. One that can't stays in the list.
+/// Whether a project or library of a Solution can be used. One that can't stays in the list.
 #[derive(Debug)]
 pub enum State {
     Available(Box<Manifest>),
+    /// A library that can be used.
+    Library(Box<Library>),
     /// There is no file at its path.
     Missing,
-    /// Another project is at its path; this is that one's id.
+    /// Another project or library is at its path; this is that one's id.
     Other(Uuid),
     /// A kind of project this version doesn't know.
     UnknownKind,
-    /// Its manifest can't be read or used.
+    /// Its file can't be read or used.
     Unusable(Error),
 }
 
@@ -97,29 +100,32 @@ impl Workspace {
         Ok(())
     }
 
-    /// Adds a project at the end of its group and returns its id. The project isn't touched.
+    /// Adds a project or a library at the end of its group and returns its id. Its files aren't
+    /// touched.
     pub fn add(&mut self, manifest: &Path, group: Option<&str>) -> Result<Uuid> {
         let target = absolute(manifest)?;
-        let id = ManifestFile::open(&target)?.get().project_id;
+        let kind = if is_library(&target) { LIBRARY } else { DICTIONARY };
+        let id = id_of(kind, &target)?;
         let path = self.path_to(self.folder(), &target)?;
-        let item = Item { id, kind: DICTIONARY.into(), path, group: group.map(str::to_owned), build_all: true, unknown: Default::default() };
+        let item = Item { id, kind: kind.into(), path, group: group.map(str::to_owned), build_all: kind == DICTIONARY, unknown: Default::default() };
         self.edit_list(|s| s.projects.push(item))?;
         Ok(id)
     }
 
-    /// Takes a project off the list. Its files stay as they are.
+    /// Takes a project or library off the list. Its files stay as they are.
     pub fn remove(&mut self, id: Uuid) -> Result<()> {
         self.solution.project(id).ok_or(Error::NotFound(id))?;
         self.edit(|s| s.projects.retain(|p| p.id != id))
     }
 
-    /// Says where a project is now, after its folder was moved.
+    /// Says where a project or library is now, after its folder was moved.
     pub fn locate(&mut self, id: Uuid, manifest: &Path) -> Result<()> {
-        self.solution.project(id).ok_or(Error::NotFound(id))?;
+        let kind = &self.solution.project(id).ok_or(Error::NotFound(id))?.kind;
         let target = absolute(manifest)?;
-        let found = ManifestFile::open(&target)?.get().project_id;
+        let found = id_of(kind, &target)?;
         if found != id {
-            return Err(Error::Invalid(format!("{} is another project (its project_id is {found}, not {id})", target.display())));
+            let (what, field) = if kind == LIBRARY { ("library", "library_id") } else { ("project", "project_id") };
+            return Err(Error::Invalid(format!("{} is another {what} (its {field} is {found}, not {id})", target.display())));
         }
         let path = self.path_to(self.folder(), &target)?;
         self.edit(|s| s.projects.iter_mut().filter(|p| p.id == id).for_each(|p| p.path.clone_from(&path)))
@@ -172,19 +178,22 @@ impl Workspace {
         })
     }
 
-    /// Where a project's manifest should be.
+    /// Where the file of a project or library should be.
     pub fn manifest_path(&self, item: &Item) -> PathBuf {
         resolve(self.folder().unwrap_or(Path::new("")), &item.path)
     }
 
-    /// Looks whether a project can be used.
+    /// Looks whether a project or library can be used.
     pub fn state(&self, item: &Item) -> State {
-        if item.kind != DICTIONARY {
-            return State::UnknownKind;
-        }
-        match ManifestFile::open(&self.manifest_path(item)) {
-            Ok(f) if f.get().project_id == item.id => State::Available(Box::new(f.get().clone())),
-            Ok(f) => State::Other(f.get().project_id),
+        let path = self.manifest_path(item);
+        let found = match item.kind.as_str() {
+            DICTIONARY => ManifestFile::open(&path).map(|f| (f.get().project_id, State::Available(Box::new(f.get().clone())))),
+            LIBRARY => LibraryFile::open(&path).map(|f| (f.get().library_id, State::Library(Box::new(f.get().clone())))),
+            _ => return State::UnknownKind,
+        };
+        match found {
+            Ok((id, state)) if id == item.id => state,
+            Ok((id, _)) => State::Other(id),
             Err(Error::Io(_, e)) if e.kind() == std::io::ErrorKind::NotFound => State::Missing,
             Err(e) => State::Unusable(e),
         }
@@ -219,8 +228,11 @@ impl Workspace {
     }
 }
 
-/// The absolute path, without `.` and `..`.
-fn absolute(p: &Path) -> Result<PathBuf> {
-    let a = std::path::absolute(p).map_err(|e| Error::Io(p.into(), e))?;
-    Ok(resolve(&a, ""))
+fn is_library(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case(library::EXTENSION))
+}
+
+/// The id in the file of a project or library.
+fn id_of(kind: &str, path: &Path) -> Result<Uuid> {
+    Ok(if kind == LIBRARY { LibraryFile::open(path)?.get().library_id } else { ManifestFile::open(path)?.get().project_id })
 }

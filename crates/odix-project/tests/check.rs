@@ -34,7 +34,7 @@ fn a_check_finds_what_an_author_must_repair() {
     }], &dir.join("p/m.zip"), None)
     .unwrap();
     let mut m = p.manifest().clone();
-    m.resources.push(Resource { kind: ResourceKind::Zip, path: "m.zip".into(), unknown: Default::default() });
+    m.resources.push(Resource::new(ResourceKind::Zip, "m.zip"));
     p.save_manifest(m.clone(), &NoJob).unwrap();
     p.db_mut().apply("delete", &[Edit::DeleteEntry { uid: c }]).unwrap();
 

@@ -15,6 +15,7 @@ use odix_tools::{templates, user_data};
 use crate::db::Database;
 use crate::error::{At, Error, Result};
 use crate::manifest::{Manifest, ManifestFile, Profile, ResourceKind};
+use crate::media;
 use crate::project::take_lock;
 use crate::source::ProjectSource;
 use crate::text::BodyRules;
@@ -247,19 +248,11 @@ impl Snapshot {
         let source_note = db.source_note()?.unwrap_or_else(|| serde_json::json!({}));
         let user = folder.join("user");
         let user_data = if has_files(&user)? { Some(user_data::encode_dir(&user)?) } else { None };
-        let mut sources = Vec::new();
+        let mut parts = Vec::new();
         for r in &m.resources {
-            let p = folder.join(&r.path);
-            // Git keeps no empty folders, so a missing one counts as empty.
-            if r.kind == ResourceKind::Zip || has_files(&p)? {
-                sources.push(p);
-            }
+            parts.extend(media::parts(folder, r)?);
         }
-        let zip = new.join(resources::res_zip_name(&m.file_name));
-        let media = match &sources[..] {
-            [] => None,
-            s => Some(resources::pack_with(s, &zip, Some(&d.uuid.to_string()), job, |_| {})?),
-        };
+        let media = media::pack(&parts, &new.join(resources::res_zip_name(&m.file_name)), &d.uuid.to_string(), job)?;
         Ok(Snapshot { profile: m.profile(profile)?.clone(), source: ProjectSource::new(db, m)?, modified, source_note, templates: read_templates(folder)?, user_data, media, manifest: m.clone() })
     }
 
@@ -320,7 +313,12 @@ fn list(folder: &Path, m: &Manifest) -> Result<Listing> {
     }
     add(&folder.join("user"), &mut out)?;
     for r in &m.resources {
-        add(&folder.join(&r.path), &mut out)?;
+        if r.kind == ResourceKind::Library {
+            add(&media::library(folder, r)?.path, &mut out)?;
+        }
+        for p in media::parts(folder, r)? {
+            add(&p.path, &mut out)?;
+        }
     }
     Ok(out)
 }

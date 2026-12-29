@@ -241,3 +241,44 @@ fn paths_between_a_solution_and_its_projects() {
         assert_eq!(resolve(Path::new("C:\\s"), &other), Path::new("D:\\a\\x.odixproj"));
     }
 }
+
+#[test]
+fn libraries_are_listed_but_never_built() {
+    let dir = Dir::new();
+    let ((a, _), (b, pb)) = (project(&dir, "a"), project(&dir, "b"));
+    let lib = odix_project::library::create(&dir.join("shared"), "Shared").unwrap();
+    let id = lib.get().library_id;
+    let mut w = Workspace::new("s");
+    w.save_as(&dir.join("s.odixsln")).unwrap();
+    w.add(&dir.join("a/a.odixproj"), None).unwrap();
+    assert_eq!(w.add(&dir.join("shared/shared.odixlib"), None).unwrap(), id);
+    w.add(&pb, None).unwrap();
+    assert!(matches!(w.add(&lib.path, None), Err(Error::Invalid(_))), "twice");
+    w.save().unwrap();
+    let text = std::fs::read_to_string(dir.join("s.odixsln")).unwrap();
+    assert!(text.contains(&format!("\"id\": \"{id}\",\n      \"kind\": \"library\",\n      \"path\": \"shared/shared.odixlib\",\n      \"group\": null,\n      \"build_all\": false")), "{text}");
+    assert!(matches!(w.state(w.solution().project(id).unwrap()), State::Library(l) if l.name == "Shared"));
+
+    // Ordered and grouped like a project, and left out of Build All whatever the file says.
+    let g = w.add_group("g", None).unwrap();
+    w.move_project(id, Some(&g), None).unwrap();
+    assert_eq!(names(&w), ["shared", "a", "b"]);
+    w.edit(|s| s.projects[0].build_all = true).unwrap();
+    let done = w.build_all(Some("draft"), &NoJob, &mut |i, _| assert_ne!(i.id, id));
+    assert_eq!(done.iter().map(|(i, o)| (i.id, matches!(o, Outcome::Built(_)))).collect::<Vec<_>>(), [(a, true), (b, true)]);
+
+    // Moved, and something else in its place.
+    std::fs::rename(dir.join("shared"), dir.join("moved")).unwrap();
+    let state = |w: &Workspace| w.state(w.solution().project(id).unwrap());
+    assert!(matches!(state(&w), State::Missing));
+    let other = odix_project::library::create(&dir.join("shared"), "Other").unwrap();
+    assert!(matches!(state(&w), State::Other(o) if o == other.get().library_id));
+    assert!(matches!(w.locate(id, &other.path), Err(Error::Invalid(why)) if why.contains("another library")));
+    assert!(w.locate(id, &pb).is_err() && w.locate(a, &other.path).is_err());
+    w.locate(id, &dir.join("moved/shared.odixlib")).unwrap();
+    assert!(matches!(state(&w), State::Library(_)));
+    let before = files(&dir.join("moved"));
+    w.remove(id).unwrap();
+    w.save().unwrap();
+    assert_eq!(files(&dir.join("moved")), before);
+}

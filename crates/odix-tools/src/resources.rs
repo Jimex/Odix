@@ -226,6 +226,14 @@ impl ZipPacker {
         })
     }
 
+    /// [`ZipPacker::add_source`] for the members whose name `want` accepts. The others aren't read.
+    pub fn add_source_if(&mut self, path: &Path, want: &dyn Fn(&str) -> bool, meter: &mut Meter) -> Result<()> {
+        for_each_member_if(path, want, |name, data| {
+            meter.add(1)?;
+            self.add(name, data).map(|_| ())
+        })
+    }
+
     /// Writes the comment (`ODIX-UUID=…` when a UUID is given) and moves the ZIP into place.
     pub fn finish(mut self, uuid: Option<&str>) -> Result<ResReport> {
         if let Some(u) = uuid {
@@ -265,13 +273,18 @@ pub fn source_kind(path: &Path) -> Result<SourceKind> {
 /// Calls `f(name, data)` for every member of an MDD, every file of a ZIP, or every file
 /// under a folder (names relative to it). Names are cleaned (forward slashes, no leading
 /// slash) and NFC, as they are stored in a resource ZIP.
-pub fn for_each_member(path: &Path, mut f: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<()> {
+pub fn for_each_member(path: &Path, f: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<()> {
+    for_each_member_if(path, &|_| true, f)
+}
+
+/// [`for_each_member`] for the members whose name `want` accepts. The others aren't read.
+pub fn for_each_member_if(path: &Path, want: &dyn Fn(&str) -> bool, mut f: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<()> {
     match source_kind(path)? {
         SourceKind::Mdd => {
             let mdd = mdx::Mdx::open(path, mdx::Inflater::Libdeflate).with_context(|| format!("opening {}", path.display()))?;
             mdd.for_each_record(|i, data| {
                 let name: String = clean_path(&mdd.keys[i].key).nfc().collect();
-                f(&name, data)
+                if want(&name) { f(&name, data) } else { Ok(()) }
             })
         }
         SourceKind::Zip => {
@@ -284,6 +297,9 @@ pub fn for_each_member(path: &Path, mut f: impl FnMut(&str, &[u8]) -> Result<()>
                     continue;
                 }
                 let name: String = clean_path(m.name()).nfc().collect();
+                if !want(&name) {
+                    continue;
+                }
                 buf.clear();
                 std::io::Read::read_to_end(&mut m, &mut buf).with_context(|| format!("reading {name} in {}", path.display()))?;
                 f(&name, &buf)?;
@@ -297,6 +313,9 @@ pub fn for_each_member(path: &Path, mut f: impl FnMut(&str, &[u8]) -> Result<()>
             for p in files {
                 let rel = p.strip_prefix(path).unwrap().to_string_lossy().replace('\\', "/");
                 let name: String = rel.nfc().collect();
+                if !want(&name) {
+                    continue;
+                }
                 let data = std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?;
                 f(&name, &data)?;
             }

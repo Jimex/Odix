@@ -1,9 +1,9 @@
-//! Paths from a Solution to its projects: relative, with forward slashes, or absolute when the
-//! project is on another drive.
+//! Paths from a Solution to its projects and from a project to its libraries: relative, with
+//! forward slashes, or absolute when the file is on another drive.
 
 use std::path::{Component, Path, PathBuf};
 
-use odix_project::{Error, Result};
+use crate::error::{At, Error, Result};
 
 /// `path` without `.` and `..`, starting from `folder` unless it is absolute. Links aren't followed.
 pub fn resolve(folder: &Path, path: &str) -> PathBuf {
@@ -17,6 +17,11 @@ pub fn resolve(folder: &Path, path: &str) -> PathBuf {
         }
     }
     out
+}
+
+/// The absolute path, without `.` and `..`.
+pub fn absolute(p: &Path) -> Result<PathBuf> {
+    Ok(resolve(&std::path::absolute(p).at(p)?, ""))
 }
 
 /// How a file in `folder` names `target`. Both must be absolute and without `..`.
@@ -43,5 +48,5 @@ fn same_name(a: &Component, b: &Component) -> bool {
 }
 
 fn as_text(p: &Path) -> Result<String> {
-    p.to_str().map(str::to_owned).ok_or_else(|| Error::Invalid(format!("{} can't be written in a Solution: the path is not valid Unicode", p.display())))
+    p.to_str().map(str::to_owned).ok_or_else(|| Error::Invalid(format!("{} can't be named in another file: the path is not valid Unicode", p.display())))
 }

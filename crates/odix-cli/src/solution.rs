@@ -37,7 +37,7 @@ fn run_build(solution: PathBuf, profile: Option<String>) -> Result<()> {
     let start = std::time::Instant::now();
     let w = Workspace::open(&solution)?;
     let profile = profile.as_deref().unwrap_or(&w.solution().build_all.profile);
-    let total = w.solution().projects.iter().filter(|p| p.build_all).count();
+    let total = w.solution().to_build().count();
     if total == 0 {
         bail!("no project of {} is marked for Build All", solution.display());
     }

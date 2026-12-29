@@ -28,7 +28,7 @@ impl Workspace {
         let profile = profile.unwrap_or(&settings.profile);
         let mut stopped = false;
         let mut out = Vec::new();
-        for item in self.solution().projects.iter().filter(|p| p.build_all) {
+        for item in self.solution().to_build() {
             let outcome = if stopped {
                 Outcome::Skipped
             } else {
@@ -54,7 +54,7 @@ impl Workspace {
             State::Available(_) => build(&path, &BuildOptions { profile: Some(profile.into()), out: None }, job),
             State::Missing => Err(Error::NotAProject(path, "there is no such file".into())),
             State::Other(id) => Err(Error::NotAProject(path, format!("it is project {id}, not {}", item.id))),
-            State::UnknownKind => Err(Error::Invalid(format!("this version can't build a project of the kind {:?}", item.kind))),
+            State::Library(_) | State::UnknownKind => Err(Error::Invalid(format!("this version can't build a project of the kind {:?}", item.kind))),
             State::Unusable(e) => Err(e),
         }
     }

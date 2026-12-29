@@ -2,14 +2,14 @@
 
 **Status: implemented,** except what is under [Left for later](#left-for-later). Nothing is released yet, so names and formats may still change. What is still undecided is under [Open questions](#open-questions).
 
-A project is the editable form of one dictionary: a folder that an editor (ODIX Studio) or `odix-cli` builds into a `.odix` file and its `.res.zip`. This page defines the folder, the manifest (`.odixproj`), the database (`project.db`), and how projects are imported and built. It also covers what a Solution (`.odixsln`) needs from a project.
+A project is the editable form of one dictionary: a folder that an editor (ODIX Studio) or `odix-cli` builds into a `.odix` file and its `.res.zip`. This page defines the folder, the manifest (`.odixproj`), the database (`project.db`), and how projects are imported and built. It also covers [shared libraries](#shared-libraries) (`.odixlib`) of media, and what a Solution (`.odixsln`) needs from a project.
 
 ## Rules
 
-1. **A project works alone.** Everything a build needs is in its folder. It never mentions a Solution.
+1. **A project works alone.** Everything a build needs is in its folder or in the [libraries](#shared-libraries) its manifest names. It never mentions a Solution.
 2. **Each fact has one home.** Settings are in the manifest, entries in the database, templates and media in files. No transaction covers both the manifest and the database, so nothing is stored in both, except the ID that ties them together.
 3. **The project is the source, the `.odix` file is output.** It can always be made again.
-4. **The same project gives the same bytes,** in Studio and on the command line, whatever else is open.
+4. **The same project, with its libraries, gives the same bytes,** in Studio and on the command line, whatever else is open.
 5. **Nothing the author wrote is changed or dropped silently.** That includes redirects that lead nowhere and manifest fields this version doesn't know.
 
 ## The folder
@@ -72,14 +72,14 @@ UTF-8 JSON. The field names are those of `META` and of the `.meta.json` files th
 | Field | Meaning |
 |---|---|
 | `format_version` | A program refuses a newer version. |
-| `requires` | Features a program must know to build the project correctly, like critical sections in `.odix`. An unknown one is refused with its name. Version 1 defines none. |
+| `requires` | Features a program must know to build the project correctly, like critical sections in `.odix`. An unknown one is refused with its name. Version 1 defines one, `library`: the project uses a [shared library](#shared-libraries). |
 | `project_id` | Identifies the project. The database holds the same value; when they differ, the project isn't built or changed, because the database may be another project's. |
 | `file_name` | Name of the built files, without an extension. |
 | `dictionary` | Goes into `META` and the header. `uuid` and `created` are set once and stay, so resource ZIPs still pair with every build. |
-| `resources` | Media sources in search order; the first one that has a path wins. Loose files therefore override imported packages. |
+| `resources` | Media sources in search order; the first one that has a path wins. Loose files therefore override imported packages. `kind` is `folder`, `zip` or [`library`](#shared-libraries). |
 | `profiles` | Named build settings. The names are the author's own, but each is also the name of a folder in `build/`: no `/`, no leading `.`, and no two that differ only in case. |
 
-- **Paths** are relative to the manifest, use `/`, and stay inside the folder; `..` and absolute paths are refused.
+- **Paths** are relative to the manifest, use `/`, and stay inside the folder; `..` and absolute paths are refused. Only a library's file may be elsewhere.
 - **Unknown fields** at any level are kept when the file is saved. They have no effect; a field that must have one also needs an entry in `requires`.
 - **Saving** writes a new file and renames it over the old one. If the file changed on disk since it was read, saving stops and says so.
 - **Text is written the same way each time:** fields in the order above, unknown ones after them by name, two-space indents, LF.
@@ -259,6 +259,63 @@ Templates, media and the manifest are plain files, so this history doesn't cover
 
 Lists of links between entries, search indexes and check results can all be computed again. They go in `.work/`, so the project format doesn't change when they do.
 
+## Shared libraries
+
+Dictionaries of one author often use the same stylesheet, scripts, fonts, pictures or sounds. A library holds such files once, and projects name the libraries they use. A build packs the files into the project's own `.res.zip`, so the `.odix` format, the readers and the apps know nothing of libraries.
+
+### The library
+
+```text
+example-shared/
+├── example-shared.odixlib    the manifest
+├── resources/                loose files
+└── packages/                 ZIPs, for example of many sounds
+```
+
+```json
+{
+  "format": "odix-library",
+  "format_version": 1,
+  "requires": [],
+  "library_id": "0197b000-0000-7000-8000-00000000000b",
+  "name": "Example shared files",
+  "resources": [
+    {"kind": "folder", "path": "resources"}
+  ]
+}
+```
+
+`format_version`, `requires`, unknown fields and saving work as in a project's manifest, and `resources` has the same rules: `folder` or `zip`, paths inside the library's folder, the first one wins. A library can't use another library. It has no database, history or builds, and it isn't locked: its manifest and each file are replaced whole, and a build notices when something changes meanwhile.
+
+### The link
+
+```json
+{
+  "kind": "library",
+  "path": "../example-shared/example-shared.odixlib",
+  "id": "0197b000-0000-7000-8000-00000000000b",
+  "only": ["style.css", "fonts/"]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `path` | The library's manifest: relative to the project's with `/`, or absolute on another drive. A network share (`//server/…`) is refused unless the project is on it too: opening a project must not contact a computer its author chose. |
+| `id` | Its `library_id`. Another library at that place isn't used. |
+| `only` | Optional: the files and folders to take. A folder ends in `/`; there are no wildcards, and case counts, as in links. Without it all files are taken. An empty list is refused. |
+
+- **It is used as it is at the time of the build.** Nothing of it is copied into the project, so nothing can be out of date.
+- **Its place in `resources` decides.** Below the project's own media it is the default, and the project can replace single files. Above them, the library wins, which matters for imported dictionaries whose ZIP has old copies in it.
+- **Files keep their paths:** a library's `style.css` is `res://style.css` in every project.
+- **`requires`** gets `library` with the first link and loses it with the last. A project can link a library once.
+- **Missing, another one or unreadable:** the project opens, but a build fails and names the library. An `only` item that matches nothing stops no build. `project check` reports all of these.
+- **Its manifest and files are among the files a build watches.** Build All takes no lock on libraries, so one that changes in the middle reaches only the dictionaries built after that; each of them is whole in itself.
+- **Snapshots** hold the link, but not the library's files, as they hold no media.
+- **What a project can reach:** a link needs a manifest with the right `id`, and from a library only what is in its `resources`, and in `only`, can be built in or previewed. A project from a stranger can't read a folder that its owner didn't make a library.
+- **Moving a project** takes more than its folder now: copy the library too, at the same relative place, or make an own copy first.
+
+**An own copy** is a ZIP in `packages/` with the files the project takes, also those another source hides, in the link's place in the list. The built files stay the same, byte for byte.
+
 ## Opening
 
 - **One writer.** Opening for writing takes an operating system lock on `.work/lock`. A second window opens the project read-only. The lock ends with its process, so a crash leaves nothing to clean up.
@@ -303,7 +360,7 @@ One build runs at a time in a project; it holds an operating system lock on `.wo
 
 A build must see the project as it was at one moment, even while it is being edited. SQLite gives this for the database but nothing does for files, so the build checks that the files stood still:
 
-1. Read the manifest. List every input file with its size and modification time: the manifest, `templates/`, `user/` and the manifest's resources.
+1. Read the manifest. List every input file with its size and modification time: the manifest, `templates/`, `user/`, the manifest's resources, and the manifests and resources of its libraries.
 2. Open a read transaction on the database and read `info`. The read fixes the snapshot; `BEGIN` alone doesn't.
 3. Read the templates and USER items into memory, and pack the media into the new `.res.zip`.
 4. List the files again. If the lists are the same, no file changed between steps 1 and 4, so what was read belongs to the moment of step 2. If not, throw the capture away and start again.
@@ -363,11 +420,12 @@ odix-cli project info <x.odixproj> [--json]
 odix-cli solution build <x.odixsln> [--profile release]
 ```
 
-`build` prints the paths of the new files, and `info` those of each profile's current generation. `check` changes nothing, and fails when it finds a problem:
+`build` prints the paths of the new files, and `info` those of each profile's current generation and of the libraries. `check` changes nothing, and fails when it finds a problem:
 
 - redirects that lead nowhere or in circles
 - media that are linked but missing, in entries, templates and compact styles (HTML only; names are compared with case)
 - media sources of the manifest that are missing
+- libraries that can't be used, and items of `only` that match nothing
 - blank headwords and keys, and ones with control characters
 
 Stale keys are only mentioned, because they don't change what is built.
@@ -376,7 +434,7 @@ Stale keys are only mentioned, because they don't change what is built.
 
 ## Solutions
 
-A Solution is a list of projects. It knows its projects; they don't know it.
+A Solution is a list of projects, and of the libraries they share if the author wants to see those too. It knows its projects; they don't know it.
 
 ```json
 {
@@ -406,7 +464,8 @@ All it needs from a project is `project_id` and the manifest's path, and both ex
 - A missing project, or an unknown `kind`, stays in the list and is shown as unavailable.
 - "Build All" builds the projects marked for it one after another, in the list's order, each as it is built alone. One that is missing or has no such profile fails. `on_error` says whether the rest is still built (`continue`) or not (`stop`). Cancelling stops it in any case; what was built before stays.
 - Removing a group moves what was in it to the group around it.
-- Later features between projects, such as shared media or composite dictionaries, are declared in the project that uses them, with an entry in `requires`.
+- A [library](#shared-libraries) is listed with its `library_id`, `"kind": "library"` and `"build_all": false`. Versions without libraries would otherwise try to build it. Build All ignores it whatever that field says. Projects find their libraries by their own links, so the list is only for the author's overview, and removing a library from it changes no project.
+- Later features between projects, such as composite dictionaries, are declared in the project that uses them, with an entry in `requires`.
 
 ## Crates
 
@@ -446,6 +505,12 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - A build stopped at every step of publishing leaves a current generation whose two files belong together, and the next build cleans up. An old generation that is open in a reader survives and is removed later.
 - A build without media after one with media has no ZIP.
 
+**Libraries**
+- A project with a library builds to the same bytes as one with an own copy of it, with and without `only`, and in either order.
+- A missing library, another `library_id`, a path that leads out of a library, and a file that `only` leaves out are refused.
+- Changing a library, or only its manifest, during the capture gives a build of the state before or after the change, never a mixture.
+- Adding a library and removing it again leaves the project's manifest as it was.
+
 **Hashes**
 - A hash of 2^63 or more is stored and read back unchanged, and `lower(hex(body_hash))` equals what `odix_entry_hash` returns for the built HTML entry.
 - `base_hash` for each content type equals that of the built file, including compact markers and an entry whose text ends with a space.
@@ -478,4 +543,5 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 
 - Importing into an existing project, `.odix` files and DictTango edits as import sources.
 - Page entries: the format has them, but the pipeline doesn't write them yet.
-- A text form of the entries for Git, project packages, shared media libraries.
+- A text form of the entries for Git, project packages.
+- Shared templates and numbered styles, libraries that use others, and commands that make or link a library.

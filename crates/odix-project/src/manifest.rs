@@ -7,19 +7,25 @@ use odix_core::normalize::char_list;
 use odix_core::{CaseFold, ContentType, NormProfile};
 use odix_tools::convert::parse_stylesheet;
 use odix_tools::export::stylesheet_text;
+use odix_tools::resources::safe_member_name;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
 use crate::file::{read_json, Document, Stored};
+use crate::library::{self, LibraryFile};
+use crate::path;
 
 pub const FORMAT: &str = "odix-project";
 pub const FORMAT_VERSION: u32 = 1;
 pub const EXTENSION: &str = "odixproj";
 
+/// Needed by a project that uses a library.
+const LIBRARY: &str = "library";
+
 /// The features of `requires` this version knows.
-const FEATURES: &[&str] = &[];
+const FEATURES: &[&str] = &[LIBRARY];
 
 pub type ManifestFile = Stored<Manifest>;
 
@@ -78,8 +84,15 @@ pub struct Dictionary {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Resource {
     pub kind: ResourceKind,
-    /// Relative to the manifest, with forward slashes.
+    /// Relative to the manifest, with forward slashes. Only a library's file may be outside the
+    /// project's folder, and then on another drive too; see [`crate::path`].
     pub path: String,
+    /// For a library, its `library_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    /// For a library, the files and folders (`fonts/`) to take. Without it all are taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<String>>,
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
 }
@@ -89,6 +102,13 @@ pub struct Resource {
 pub enum ResourceKind {
     Folder,
     Zip,
+    Library,
+}
+
+impl Resource {
+    pub fn new(kind: ResourceKind, path: &str) -> Resource {
+        Resource { kind, path: path.into(), id: None, only: None, unknown: Map::new() }
+    }
 }
 
 /// Settings for one kind of build.
@@ -135,10 +155,35 @@ impl Manifest {
                 custom: Map::new(),
                 unknown: Map::new(),
             },
-            resources: vec![Resource { kind: ResourceKind::Folder, path: "resources".into(), unknown: Map::new() }],
+            resources: vec![Resource::new(ResourceKind::Folder, "resources")],
             profiles: BTreeMap::from([("draft".into(), profile(3, false)), ("release".into(), profile(19, true))]),
             default_profile: "draft".into(),
             unknown: Map::new(),
+        }
+    }
+
+    /// The source that is this library.
+    pub fn library(&self, id: Uuid) -> Option<&Resource> {
+        self.resources.iter().find(|r| r.kind == ResourceKind::Library && r.id == Some(id))
+    }
+
+    /// Adds a library as the last source. `folder` is the project's, `file` the library's file.
+    pub fn add_library(&mut self, folder: &Path, file: &Path) -> Result<()> {
+        let file = path::absolute(file)?;
+        let id = LibraryFile::open(&file)?.get().library_id;
+        let mut r = Resource::new(ResourceKind::Library, &path::relative(&path::absolute(folder)?, &file)?);
+        r.id = Some(id);
+        self.resources.push(r);
+        self.check()
+    }
+
+    /// Brings `requires` in line with what is used, so that a program that can't build the project
+    /// correctly refuses it.
+    pub(crate) fn settle(&mut self) {
+        let used = self.resources.iter().any(|r| r.kind == ResourceKind::Library);
+        if used != self.requires.iter().any(|f| f == LIBRARY) {
+            self.requires.retain(|f| f != LIBRARY);
+            self.requires.extend(used.then(|| LIBRARY.to_owned()));
         }
     }
 
@@ -167,8 +212,31 @@ impl Document for Manifest {
         if !is_file_name(&self.file_name) {
             return invalid(format!("file_name {:?} can't be used as a file name on every system", self.file_name));
         }
-        if let Some(r) = self.resources.iter().find(|r| !r.path.split('/').all(is_file_name)) {
-            return invalid(format!("resource path {:?} must be relative, inside the project's folder and written with forward slashes", r.path));
+        let (libraries, own): (Vec<_>, Vec<_>) = self.resources.iter().cloned().partition(|r| r.kind == ResourceKind::Library);
+        check_inside(&own)?;
+        let mut ids = HashSet::new();
+        for r in &libraries {
+            let Some(id) = r.id else { return invalid(format!("the library {:?} has no id", r.path)) };
+            if !ids.insert(id) {
+                return invalid(format!("the project uses the library {:?} already", r.path));
+            }
+            // A project from a stranger must not make this computer talk to theirs.
+            if r.path.starts_with("//") {
+                return invalid(format!("the library {:?} is on a network share, which only works with a drive letter, or when the project is there too", r.path));
+            }
+            if r.path.contains('\\') || !Path::new(&r.path).extension().is_some_and(|e| e.eq_ignore_ascii_case(library::EXTENSION)) {
+                return invalid(format!("the library path {:?} must name an .{} file, with forward slashes", r.path, library::EXTENSION));
+            }
+            let bad = |s: &String| !safe_member_name(s.strip_suffix('/').unwrap_or(s));
+            match &r.only {
+                Some(v) if v.is_empty() => return invalid(format!("the project takes no file from the library {:?}", r.path)),
+                Some(v) => {
+                    if let Some(s) = v.iter().find(|s| bad(s)) {
+                        return invalid(format!("{s:?} can't be a file or folder of the library {:?}", r.path));
+                    }
+                }
+                None => {}
+            }
         }
         // Each profile has a folder of that name for its builds.
         let mut names = HashSet::new();
@@ -194,6 +262,22 @@ impl Document for Manifest {
         }
         Ok(())
     }
+}
+
+/// Refuses media sources that aren't a folder or ZIP inside the folder of their manifest.
+pub(crate) fn check_inside(resources: &[Resource]) -> Result<()> {
+    for r in resources {
+        if r.kind == ResourceKind::Library {
+            return Err(Error::Invalid(format!("a library can't use another one ({:?})", r.path)));
+        }
+        if !r.path.split('/').all(is_file_name) {
+            return Err(Error::Invalid(format!("resource path {:?} must be relative, inside the project's folder and written with forward slashes", r.path)));
+        }
+        if r.id.is_some() || r.only.is_some() {
+            return Err(Error::Invalid(format!("resource {:?} has an id or a list of files, which only a library can have", r.path)));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `s` can name a file or folder on Windows, macOS and Linux. `.` and `..` can't.

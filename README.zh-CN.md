@@ -29,7 +29,7 @@ ODIX（Open Dictionary Index & Text，开放词典索引与文本格式）是一
 | `crates/odix-ffi` | 应用使用的原生库：供 DictTango Android 应用使用的 JNI 绑定（`cn.jimex.dict.engine.odix.OdixNative`、`libodix_ffi.so`，用 `bench/build-android-ffi.sh` 构建），以及供 Windows 应用使用的 C API（`odix_ffi.dll`，声明见 [`include/odix.h`](crates/odix-ffi/include/odix.h)，用 `bench/build-windows-ffi.sh` 构建）。 |
 | `crates/mdx` | MDict MDX/MDD 读取器（1.2 和 2.0 版，支持键索引加密和 zlib/LZO），供转换器使用，也用作 MDX 基准。 |
 | `crates/odix-tools` | `odix-cli` 背后的库（转换、构建、导出、合并、资源 ZIP），`odix-ffi` 也使用该库。 |
-| `crates/odix-project` | 词典项目，即词典的可编辑形式：导入、撤销、构建和检查（见 [docs/project-format.md](docs/project-format.md)）。 |
+| `crates/odix-project` | 词典项目，即词典的可编辑形式：导入、撤销、共享媒体库、构建和检查（见 [docs/project-format.md](docs/project-format.md)）。 |
 | `crates/odix-workspace` | 解决方案（`.odixsln`），供编辑器使用的词典项目列表。 |
 | `crates/odix-cli` | `odix-cli` 命令（见下文）。 |
 | `crates/odix-prefix-bench` | 多词典前缀搜索基准测试（桌面和 Android）。 |
@@ -82,8 +82,8 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli res verify <x.mdd or x.zip…> [--for x.odix]` | 读取每个文件（检查 ZIP 的 CRC），并检查 ZIP 的 UUID 注释。 |
 | `odix-cli project import <x.mdx 或 source.txt…> <folder>` | 从 MDX 文件或 MDict 源文本创建[词典项目](#词典项目)，放在新文件夹或空文件夹中。`--expand-compact` 会展开紧凑 HTML 标记。 |
 | `odix-cli project build <x.odixproj> [--profile 名称] [-o folder]` | 把项目构建到新文件夹 `build/<配置>/<编号>`，或构建到 `-o` 指定的文件夹（该文件夹必须尚不存在）。 |
-| `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件，以及任何查询都查不到的词头。 |
-| `odix-cli project info <x.odixproj> [--json]` | 项目的设置、词条数量、来源，以及最新构建的路径。 |
+| `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件、无法使用的共享库，以及任何查询都查不到的词头。 |
+| `odix-cli project info <x.odixproj> [--json]` | 项目的设置、词条数量、来源，以及共享库和最新构建的路径。 |
 | `odix-cli solution build <x.odixsln> [--profile 名称]` | 依次构建解决方案中的项目，每个项目的构建方式与 `project build` 相同。只要有项目未能构建，命令就会失败。 |
 | `odix-cli info <x.odix> [--json]` | 文件头、META、模板、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 还会列出作者数据条目。 |
 | `odix-cli user list <x.odix> [--json]` | 列出作者数据条目（`USER` 段中作者自己的数据）：大小、存储大小和名称。 |
@@ -151,7 +151,9 @@ odix-cli project check example/example.odixproj
 odix-cli project build example/example.odixproj --profile release
 ```
 
-新项目有两个构建配置：默认的 `draft` 速度快，不含全文索引；`release` 压缩率更高，包含全文索引，并会检查结果。每次构建都写入新的编号文件夹，编号最大的就是当前构建。项目不变时，每次构建的结果逐字节相同。解决方案（`.odixsln`）是一个项目列表，`solution build` 按其中指定的配置构建已标记的项目。格式说明见 [docs/project-format.md](docs/project-format.md)。
+新项目有两个构建配置：默认的 `draft` 速度快，不含全文索引；`release` 压缩率更高，包含全文索引，并会检查结果。每次构建都写入新的编号文件夹，编号最大的就是当前构建。
+
+多部词典共用的媒体文件（如样式表或字体）可以放在一个共享库（`.odixlib`）中。项目在设置中引用它，每次构建都会打包库中当时的文件。见[共享库](docs/project-format.md#shared-libraries)。项目不变时，每次构建的结果逐字节相同。解决方案（`.odixsln`）是一个项目列表，`solution build` 按其中指定的配置构建已标记的项目。格式说明见 [docs/project-format.md](docs/project-format.md)。
 
 ### `odix-cli merge` 的补丁
 
