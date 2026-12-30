@@ -62,6 +62,13 @@ struct ImportArgs {
     /// Expand compact HTML markers instead of keeping html-compact.
     #[arg(long)]
     expand_compact: bool,
+    /// Leave what all entries share in the entries, instead of moving it into the templates.
+    #[arg(long)]
+    no_templates: bool,
+    /// Lay the entries' HTML out in indented lines. Newer versions of the source are laid out the
+    /// same way when they are compared.
+    #[arg(long)]
+    format: bool,
 }
 
 #[derive(clap::Args)]
@@ -123,6 +130,13 @@ struct BuildArgs {
     /// Write the files to this folder, which must not exist yet, instead of build/.
     #[arg(short, long, value_name = "FOLDER")]
     out: Option<PathBuf>,
+    /// Leave out white space and comments that don't show. The entries then have another base_hash
+    /// than in a build without this, so readers' own edits of it no longer fit.
+    #[arg(long)]
+    minify: bool,
+    /// Don't pack the media: only the .odix file is made.
+    #[arg(long)]
+    no_media: bool,
 }
 
 pub fn run(a: Args) -> Result<()> {
@@ -136,7 +150,7 @@ pub fn run(a: Args) -> Result<()> {
 }
 
 fn run_import(a: ImportArgs) -> Result<()> {
-    let (p, r) = import(&a.sources, &a.folder, &ImportOptions { expand_compact: a.expand_compact }, &NoJob)?;
+    let (p, r) = import(&a.sources, &a.folder, &ImportOptions { expand_compact: a.expand_compact, find_shared: !a.no_templates, format: a.format }, &NoJob)?;
     println!("Imported {}", a.sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     println!("  {} entries, {} redirects", r.entries, r.redirects);
     for f in &r.found {
@@ -314,9 +328,12 @@ fn print_update(a: &UpdateArgs, relation: Relation, c: &Comparison, done: Option
 
 fn run_build(a: BuildArgs) -> Result<()> {
     let start = std::time::Instant::now();
-    let b = build(&a.project, &BuildOptions { profile: a.profile, out: a.out, check: false }, &NoJob)?;
+    let b = build(&a.project, &BuildOptions { profile: a.profile, out: a.out, minify: a.minify, no_media: a.no_media, check: false }, &NoJob)?;
     println!("Built {} ({})", a.project.display(), b.profile);
     print_built(&b);
+    if a.minify && !b.minified {
+        println!("  not minified: the entries aren't plain HTML");
+    }
     println!("  {:.2} s", start.elapsed().as_secs_f64());
     Ok(())
 }

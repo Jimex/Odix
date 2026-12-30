@@ -190,7 +190,7 @@ fn building_all_is_building_each() {
         s.projects[3].build_all = false;
     })
     .unwrap();
-    let alone = build(&paths[0], &BuildOptions { profile: Some("draft".into()), out: Some(dir.join("alone")), check: false }, &NoJob).unwrap();
+    let alone = build(&paths[0], &BuildOptions { profile: Some("draft".into()), out: Some(dir.join("alone")), check: false, ..Default::default() }, &NoJob).unwrap();
     let run = |w: &Workspace, job: &dyn Job| -> String {
         // A turn is told before its outcome, and one that is skipped has none.
         let mut told = String::new();

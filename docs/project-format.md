@@ -264,6 +264,19 @@ For anything but `html`, a program computes `base_hash` with `odix-core` when it
 
 **Versions.** `info.body_rules` holds the function's name and whether the content is HTML, for example `{"name": "odix-body-1", "html": true}`. When this differs from what the program and the manifest say, `body_hash` is computed again for all entries that have text when the project is next opened for writing. A change to the function needs a new name. Hashes made under different rules are never compared; that is why each import records its own.
 
+### Layout and minifying
+
+Two functions change white space in HTML and are used only when the author asks for it. Their rules have one name together, `odix-layout-1`; a change to what either returns needs a new one.
+
+- **`format`**, for an import: blocks that follow each other directly begin new lines, indented by their depth, and so does what comes after a `<br>`. Where text or an inline tag touches a tag, nothing changes.
+- **`minify`**, for a build: comments go, and white space in a row becomes one character, a line break where there was one. That one stays, because a stylesheet decides whether it shows.
+
+Neither looks into styles, scripts, `<pre>`, `<svg>` and the like, or elements whose `style` sets `white-space`. Doing either twice changes nothing more. Both are only for content of type `html`: the style table of `html-compact` may hold a `<pre>`.
+
+- **What can show:** with `white-space: pre`, `pre-wrap`, `pre-line` or `break-spaces` in a stylesheet both can. The import and the check before publishing name the stylesheets that have it. `format` can also show where a stylesheet makes blocks flow like text, such as `li { display: inline }`.
+- **`format` changes the stored text,** so the entries' hashes are of the laid out text. The import notes `"format": "odix-layout-1"` in its `options`, and a newer version of its source is laid out the same way before it is compared, after its shared markup is cut off and before [moved markup](#after-a-move) is. That import notes it again.
+- **`minify` changes only the built file.** The project's texts and `body_hash` stay. `base_hash` in that file is of the minified text, so DictTango's users lose sight of edits they made on a build without it, and the other way round. `META` says `source.minified`: `"odix-layout-1"`.
+
 ### Key rules
 
 `norm_key` is computed by `odix-core` and by nothing else. `info.key_rules` holds the rules it was computed with, including the Unicode version. When they differ from the manifest's, for example after a hand edit, the project recomputes the column when it is next opened for writing.
@@ -399,6 +412,13 @@ Templates are found once, here, and are then the author's. A later build doesn't
 
 Compact HTML keeps its markers and style table unless the import is told to expand them.
 
+Two more things can be chosen:
+
+- **Not looking for shared markup.** Entries then keep all of theirs, and no templates are made. Source text that comes with a `.templates` folder keeps those either way. The import notes `"find_shared": false`. A newer version is compared as [below](#the-shared-markup), which finds out by itself that nothing was cut off.
+- **[Laying out](#layout-and-minifying) the entries' HTML.**
+
+With either, a build isn't what `convert` makes of the same source.
+
 A failed or cancelled import leaves no project behind.
 
 ## Importing into a project
@@ -446,6 +466,7 @@ An `.odix` file holds its entries without the shared markup, and says what that 
 
 - It knows only where a redirect ends. A redirect of the project that goes there by way of others is the same.
 - A redirect to one of several entries with the same headword leads to the headword here, with a warning. Pages are left out, with a warning.
+- **A file that was built minified** is compared with what the project's texts are when they are minified. A text taken from it is stored as it is there, without the layout. If markup was moved into the templates since, its entries may look changed.
 - **The project's own file** has no base: it doesn't say from which build it comes, or who changed what. So every text that differs is a conflict, and an entry it doesn't have is kept. One that the author only renamed is recognised by its text. Its media aren't looked at, since they came from the project.
 
 ### Patches
@@ -453,6 +474,7 @@ An `.odix` file holds its entries without the shared markup, and says what that 
 A patch is JSON Lines, as `odix-cli merge` reads and DictTango exports it. Its changes are made one after another to a list of the project's entries, as `merge` does, and the result is compared. Several files are read in order.
 
 - **With `base_hash`**, the entry is the one that has this text: at `index`, or else elsewhere under the headword. The change is then preselected, a deletion too. If no entry has the text, one that already has the change is the same, and one that the author deleted stays deleted. Otherwise the entry at `index` is a conflict.
+- **A `base_hash` of a minified build** is recognised too, for entries that weren't changed or deleted since. The new text is stored without the layout, as the patch has it.
 - **Without it,** as for edits of an MDX file, a text that differs is a conflict. Notes are added, since they overwrite nothing.
 - A new text loses the project's header and footer when it has them.
 - `redirect` adds a redirect. `unlink` is a conflict, because nothing says what the redirect was. Deleting a headword deletes its redirects too.
@@ -549,6 +571,7 @@ A build must see the project as it was at one moment, even while it is being edi
 After three failed tries the build stops and names the files that keep changing. Edits to entries never cause a new try. From step 4 on, only the captured data and the open transaction are read, also by the check at the end.
 
 - **Limit:** a file rewritten with the same size and the same modification time isn't noticed.
+- **Media that didn't change aren't packed again.** `.work/media.json` holds, for each profile's ZIP, a hash of what it was made from: the UUID, the media sources in their order with `only`, and every file's path in them, size and modification time, all from the list of step 1. When a ZIP in `build/` has the same hash, and still its own size, time and UUID, the new generation gets it, as a second name of the same file where the disk allows that. A file changed within three seconds before it was packed could change again without a new time, so such a ZIP isn't used again. The note is a cache: without it the media are packed.
 - **One moment isn't one intention.** If the author has renamed an image but not yet the link to it, the snapshot holds just that. `project check` reports the missing file.
 
 ### What is built
@@ -564,6 +587,8 @@ The pipeline gets a `Source` with the entries in list order, as built text, then
 | Resources | The ZIP packed in the snapshot |
 | USER section | `user/` |
 | Level, full-text index, check | The profile |
+
+A build can be told to [minify](#layout-and-minifying) the entries, and to leave the media out. These aren't in the manifest: a program that didn't know them would build something else without saying so.
 
 A build whose check finds a mistake isn't published. An entry or redirect with a blank headword or key, which only an import can bring, isn't such a mistake: no lookup can find it, and `project check` reports it.
 
@@ -587,6 +612,7 @@ The next build deletes a leftover `.new` and `.old-…`, which is safe because i
 
 - **Files in use:** Windows refuses to rename a folder while a file in it is open. An old generation that a reader has open stays until a later build. If something else, such as a virus scanner, holds the new one, the rename is retried for a few seconds; then the build fails and the old generation stays current.
 - **No media:** the generation has no ZIP, so an older one can't be taken for it.
+- **Media left out:** neither has it one. `META` still names the ZIP, because a reader with one from an earlier build can go on using it: they pair by UUID. The next build with media packs them again, unless another profile's generation has them.
 - **`-o folder`** publishes one generation to a folder of the author's choice, in the same way. The folder must not exist yet.
 
 `convert`, `odix-cli build` and `merge` write their files as before.
@@ -596,7 +622,7 @@ The next build deletes a leftover `.new` and `.old-…`, which is safe because i
 An editor can check a project, build it and put the finished files in a folder outside it (`publish` in `odix-project`):
 
 1. **Check and build from one snapshot.** What `project check` looks for is looked for in exactly what is built, and the built file is always compared with the project, whatever the profile says. The result is an ordinary generation in `build/`.
-2. **The author decides** when there are problems. Editing can go on meanwhile. Some facts are only mentioned: no author, licence or language, entries marked draft or needs review, links to words that nothing has, no full-text index.
+2. **The author decides** when there are problems. Editing can go on meanwhile. Some facts are only mentioned: no author, licence or language, entries marked draft or needs review, links to words that nothing has, no full-text index, media that were left out, and stylesheets with which minifying may show.
 3. **That generation is copied,** not a new one built. If another build has removed it, publishing stops and says so. The build lock is held during the copy.
 
 Each publication is a new folder in the chosen one, `example-english 2026-12-29`, then `example-english 2026-12-29 (2)`. The files are copied to `.odix-<project_id>.new` there, flushed, compared with the generation, and then the folder gets its name. So a publication appears completely or not at all, and nothing that was there is replaced.
@@ -608,11 +634,11 @@ Each publication is a new folder in the chosen one, `example-english 2026-12-29`
 ## Commands
 
 ```text
-odix-cli project import <x.mdx | source.txt…> <folder> [--expand-compact]
+odix-cli project import <x.mdx | source.txt…> <folder> [--expand-compact] [--no-templates] [--format]
 odix-cli project update <x.odixproj> <x.mdx | x.odix | source.txt…> (--newer[=import] | --other) [--dry-run] [--json]
     [--conflicts keep|take|beside] [--gone keep|delete] [--no-media] [--review]
 odix-cli project update <x.odixproj> <patch.jsonl… | own.odix> [the same options]
-odix-cli project build <x.odixproj> [--profile release] [-o folder]
+odix-cli project build <x.odixproj> [--profile release] [-o folder] [--minify] [--no-media]
 odix-cli project check <x.odixproj>
 odix-cli project info <x.odixproj> [--json]
 odix-cli solution build <x.odixsln> [--profile release]
@@ -704,6 +730,12 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - Changing the manifest, a template, a media file or a USER item during the capture gives a build of the state before or after the change, never a mixture. A file that keeps changing stops the build with its name, and the old generation stays.
 - A build stopped at every step of publishing leaves a current generation whose two files belong together, and the next build cleans up. An old generation that is open in a reader survives and is removed later.
 - A build without media after one with media has no ZIP.
+- Unchanged media are packed once, also for another profile. Any change to them, their order or the UUID packs them again, and so does a damaged or missing note or ZIP. The ZIP is the same, byte for byte, either way, and can be used again while a reader has it open.
+
+**Layout and minifying**
+- Random pieces of HTML keep their tags and words and what a reader sees of them, and a second time changes nothing.
+- In a project that was laid out, the same source has no differences, a newer version only its own, also after markup was moved.
+- Of a minified build that is compared with its project, and of patches made on it, every entry is found.
 
 **Libraries**
 - A project with a library builds to the same bytes as one with an own copy of it, with and without `only`, and in either order.

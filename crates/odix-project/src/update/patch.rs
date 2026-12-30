@@ -17,6 +17,7 @@ use super::{content_name, line_of, links_rewritten, moved_cuts, newest_of, tempo
 use crate::db::{Compared, ComparedRedirect, Cut, Move, Target};
 use crate::error::{Error, Result};
 use crate::import::hash_file;
+use crate::layout;
 use crate::project::Project;
 
 /// An entry a change is about: one of the project, or one the patch adds.
@@ -150,9 +151,22 @@ impl<'a> Model<'a> {
     /// Whether this `base_hash` is of the entry's text, as it is or as it was before markup was moved
     /// out of it.
     fn fits(&self, e: u32, base: &str) -> Result<bool> {
+        if self.base_hash(e)?.eq_ignore_ascii_case(base) || self.is_minified(e, base)? {
+            return Ok(true);
+        }
         // In a compact dictionary the noted hashes are of another text than DictTango's.
         let was = |h| self.entries[e as usize].was(h, self.moves).is_some();
-        Ok(self.base_hash(e)?.eq_ignore_ascii_case(base) || self.styles.is_none() && parse_hash(base).is_some_and(was))
+        Ok(self.styles.is_none() && parse_hash(base).is_some_and(was))
+    }
+
+    /// Whether this `base_hash` is of the entry's text in a file that was built without white space and
+    /// comments that don't show. The text of a deleted entry is gone.
+    fn is_minified(&self, e: u32, base: &str) -> Result<bool> {
+        if self.styles.is_some() || self.entries[e as usize].deleted {
+            return Ok(false);
+        }
+        let rules = self.p.db().rules();
+        Ok(parse_hash(base) == Some(rules.hash(&layout::minify(&rules.built_text(&self.mine(e)?)))))
     }
 
     fn is_live(&self, at: At) -> bool {
@@ -306,6 +320,7 @@ impl<'a> Model<'a> {
                     let cut = |from| Cutter { header: String::new(), footer: String::new(), from, ..self.cuts[0].clone() }.cut(body.clone(), &tags);
                     return Ok((least..most).map(cut).find(|c| !c.1).unwrap_or_else(|| cut(most)));
                 }
+                None if self.is_minified(e, base.unwrap_or_default())? => return Ok((self.all_fits(html, self.moves.len()).swap_remove(0), false)),
                 None => {}
             }
         }

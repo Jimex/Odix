@@ -9,6 +9,7 @@ use odix_tools::export::SourceMeta;
 
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::layout::minify;
 use crate::manifest::Manifest;
 
 /// The entries in list order, then the redirects.
@@ -26,10 +27,12 @@ pub(crate) struct ProjectSource {
     /// Redirects to entries that were deleted, as `key → entry`. The pipeline can't be told of
     /// them: a headword would lead to other entries.
     pub to_deleted: Vec<String>,
+    /// The texts come without what doesn't show.
+    pub minify: bool,
 }
 
 impl ProjectSource {
-    pub fn new(db: Database, m: &Manifest) -> Result<ProjectSource> {
+    pub fn new(db: Database, m: &Manifest, minify: bool) -> Result<ProjectSource> {
         let d = &m.dictionary;
         let header = SourceMeta {
             title: d.title.clone(),
@@ -64,7 +67,7 @@ impl ProjectSource {
             keys.push(key);
             links.push(link);
         }
-        Ok(ProjectSource { db: Mutex::new(db), header, file_name: m.file_name.clone(), keys, records, links, to_deleted })
+        Ok(ProjectSource { db: Mutex::new(db), header, file_name: m.file_name.clone(), keys, records, links, to_deleted, minify })
     }
 
     pub fn entry_count(&self) -> usize {
@@ -94,7 +97,7 @@ impl ProjectSource {
             // Both are sorted by id.
             let record = next.by_ref().find(|r| r.0 >= id).filter(|r| r.0 == id).ok_or_else(|| Error::Corrupt(format!("there is a text without an entry ({id})")))?;
             seen += 1;
-            f(record.1, text)
+            f(record.1, if self.minify { minify(&text) } else { text })
         })?;
         if seen != self.records.len() {
             return Err(Error::Corrupt(format!("{} entries have no text", self.records.len() - seen)).into());

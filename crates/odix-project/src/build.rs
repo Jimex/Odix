@@ -15,8 +15,10 @@ use odix_tools::{templates, user_data};
 use crate::check::{self, Check, MediaNames, Remarks};
 use crate::db::Database;
 use crate::error::{At, Error, Result};
+use crate::layout;
 use crate::manifest::{Manifest, ManifestFile, Profile, ResourceKind};
 use crate::media;
+use crate::packed::{self, Packed};
 use crate::project::take_lock;
 use crate::source::ProjectSource;
 use crate::text::BodyRules;
@@ -34,6 +36,11 @@ pub struct BuildOptions {
     /// Look for what the author has to repair, as [`crate::check::check`] does but in exactly what
     /// is built, and compare the built file with the project, whatever the profile says.
     pub check: bool,
+    /// Leave the media out: the generation has no ZIP, and readers need one from an earlier build.
+    pub no_media: bool,
+    /// Leave out white space and comments that don't show ([`layout::minify`]). The entries then
+    /// have other hashes than the project's. Only for HTML that isn't compact.
+    pub minify: bool,
 }
 
 /// A dictionary and its resource ZIP that belong together.
@@ -42,7 +49,7 @@ pub struct Generation {
     /// The number in `build/<profile>/`; `None` for a folder of the author's choice.
     pub number: Option<u64>,
     pub odix: PathBuf,
-    /// `None` when the dictionary has no media.
+    /// `None` when the dictionary has no media, or was built without them.
     pub zip: Option<PathBuf>,
 }
 
@@ -51,8 +58,14 @@ pub struct Built {
     pub generation: Generation,
     /// Its paths are those the files were made under; use the ones in `generation`.
     pub report: Report,
+    /// The dictionary has media; [`BuildOptions::no_media`] left them out if there is no ZIP.
+    pub has_media: bool,
     /// What [`BuildOptions::check`] found.
     pub checked: Option<(Check, Remarks)>,
+    /// The media are those of an earlier build, which haven't changed since.
+    pub media_reused: bool,
+    /// What doesn't show was left out.
+    pub minified: bool,
 }
 
 /// Builds the project with this manifest. It may be open for writing elsewhere: the build sees it
@@ -72,7 +85,9 @@ pub fn build(manifest: &Path, opts: &BuildOptions, job: &dyn Job) -> Result<Buil
         None => Place::numbered(&folder, &profile)?,
         Some(out) => Place::chosen(out)?,
     };
-    let snap = Snapshot::take(&manifest, &folder, &profile, &place.new, opts.check, job)?;
+    let mut snap = Snapshot::take(&manifest, &folder, &profile, &place, opts, job)?;
+    let (packed, has_media, minified) = (snap.packed.take(), snap.has_media, snap.source.minify);
+    let media_reused = packed.as_ref().is_some_and(|p| p.reused);
     let (snap, checked) = snap.check(job)?;
     let (stem, report) = snap.build(&place.new, job)?;
     // From here on the job can't be cancelled.
@@ -80,7 +95,10 @@ pub fn build(manifest: &Path, opts: &BuildOptions, job: &dyn Job) -> Result<Buil
     let (number, dir) = place.publish()?;
     let odix = dir.join(format!("{stem}.odix"));
     let zip = report.resources.as_ref().map(|_| dir.join(resources::res_zip_name(&stem)));
-    Ok(Built { profile, generation: Generation { number, odix, zip }, report, checked })
+    if let (Some(p), Some(zip), Some(_)) = (packed, &zip, number) {
+        packed::remember(&folder, &profile, zip, &p);
+    }
+    Ok(Built { profile, generation: Generation { number, odix, zip }, report, has_media, checked, media_reused, minified })
 }
 
 /// The newest build of a profile, if there is one.
@@ -214,19 +232,25 @@ struct Snapshot {
     templates: Templates,
     user_data: Option<Vec<u8>>,
     media: Option<ResReport>,
+    /// Stylesheets with which it may show that the entries were minified.
+    keeps_space: Vec<String>,
+    /// The dictionary has media, whether or not they are packed for this build.
+    has_media: bool,
+    /// What `media` was made from; `None` without media, or when they are left out.
+    packed: Option<Packed>,
     /// For a build that checks the project too: the names of its media, and whether its keys are stale.
     to_check: Option<(MediaNames, bool)>,
 }
 
 /// A file or folder the build reads, and what shows that it changed.
-type Listing = BTreeMap<PathBuf, (u64, Option<SystemTime>)>;
+pub(crate) type Listing = BTreeMap<PathBuf, (u64, Option<SystemTime>)>;
 
 impl Snapshot {
-    fn take(path: &Path, folder: &Path, profile: &str, new: &Path, check: bool, job: &dyn Job) -> Result<Snapshot> {
+    fn take(path: &Path, folder: &Path, profile: &str, place: &Place, opts: &BuildOptions, job: &dyn Job) -> Result<Snapshot> {
         for n in 1.. {
             let file = ManifestFile::open(path)?;
             let before = list(folder, file.get())?;
-            let taken = Snapshot::capture(folder, file.get(), profile, new, check, job);
+            let taken = Snapshot::capture(folder, file.get(), profile, place, opts, &before, job);
             if matches!(taken, Err(Error::Cancelled(_))) {
                 return taken;
             }
@@ -247,15 +271,20 @@ impl Snapshot {
         unreachable!()
     }
 
-    fn capture(folder: &Path, m: &Manifest, profile: &str, new: &Path, check: bool, job: &dyn Job) -> Result<Snapshot> {
+    fn capture(folder: &Path, m: &Manifest, profile: &str, place: &Place, opts: &BuildOptions, files: &Listing, job: &dyn Job) -> Result<Snapshot> {
         job::check(job)?;
         let d = &m.dictionary;
         let db = Database::open(&folder.join("data").join("project.db"), m.project_id, d.key_rules(), BodyRules::new(d.content), false)?;
         db.freeze()?;
         let modified = db.modified()?;
-        let to_check = if check { Some((MediaNames::read(folder, m)?, db.is_stale()?)) } else { None };
+        let to_check = if opts.check { Some((MediaNames::read(folder, m)?, db.is_stale()?)) } else { None };
         // `{}` for a project that wasn't imported: nothing is known of where it came from.
-        let source_note = db.source_note()?.unwrap_or_else(|| serde_json::json!({}));
+        let mut source_note = db.source_note()?.unwrap_or_else(|| serde_json::json!({}));
+        let minify = opts.minify && layout::applies_to(d.content);
+        if let (true, Some(note)) = (minify, source_note.as_object_mut()) {
+            // So that the project knows its own entries in the file.
+            note.insert(layout::MINIFIED.into(), layout::LAYOUT.into());
+        }
         let user = folder.join("user");
         let user_data = if has_files(&user)? { Some(user_data::encode_dir(&user)?) } else { None };
         let mut parts = Vec::new();
@@ -263,8 +292,14 @@ impl Snapshot {
             parts.extend(media::parts(folder, r)?);
         }
         let templates = templates_of(folder, &db)?;
-        let media = media::pack(&parts, &new.join(resources::res_zip_name(&m.file_name)), &d.uuid.to_string(), job)?;
-        Ok(Snapshot { profile: m.profile(profile)?.clone(), source: ProjectSource::new(db, m)?, modified, source_note, templates, user_data, media, to_check, manifest: m.clone() })
+        let (media, packed) = if opts.no_media {
+            (None, None)
+        } else {
+            packed::pack(folder, &parts, files, &place.new.join(resources::res_zip_name(&m.file_name)), &d.uuid.to_string(), place.numbered, job)?
+        };
+        let keeps_space = if minify && opts.check { layout::styles_that_keep_space(&parts, &templates)? } else { Vec::new() };
+        let has_media = if opts.no_media { media::any(&parts)? } else { media.is_some() };
+        Ok(Snapshot { profile: m.profile(profile)?.clone(), source: ProjectSource::new(db, m, minify)?, keeps_space, modified, source_note, templates, user_data, media, has_media, packed, to_check, manifest: m.clone() })
     }
 
     /// Looks for what has to be repaired, if that was asked for.
@@ -275,7 +310,7 @@ impl Snapshot {
         let blank = |s: &Option<String>| s.as_ref().is_none_or(|s| s.trim().is_empty());
         let unset = [("author", blank(&d.author)), ("licence", blank(&d.licence)), ("languages", d.languages.is_empty())];
         let (draft, needs_review) = self.source.unfinished()?;
-        let remarks = Remarks { unset: unset.into_iter().filter(|u| u.1).map(|u| u.0).collect(), draft, needs_review, no_full_text: !self.profile.fts };
+        let remarks = Remarks { unset: unset.into_iter().filter(|u| u.1).map(|u| u.0).collect(), draft, needs_review, no_full_text: !self.profile.fts, keeps_space: std::mem::take(&mut self.keeps_space), no_media: self.has_media && self.media.is_none() };
         let found = check::run(&self.manifest, &self.source, &self.templates, media, stale, job)?;
         Ok((self, Some((found, remarks))))
     }
@@ -303,7 +338,7 @@ impl Snapshot {
         };
         o.settings.level = self.profile.level;
         o.settings.fts = self.profile.fts;
-        let plan = ResourcePlan::Keep(self.media.iter().map(|_| resources::res_zip_name(&m.file_name)).collect());
+        let plan = ResourcePlan::Keep(self.has_media.then(|| resources::res_zip_name(&m.file_name)).into_iter().collect());
         let mut report = convert_source_with(&self.source, &m.file_name, &plan, new, &o, job)?;
         report.resources = self.media;
         report.dangling_redirects.extend(self.source.to_deleted.iter().cloned());

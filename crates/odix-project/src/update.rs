@@ -21,6 +21,7 @@ use crate::db::{line_of, newest_of, Compared, ComparedRedirect, Cut, EntryStatus
 use crate::error::{At, Error, Result};
 use crate::import::{cut_of, first_of, open_source, stem, Kind, Opened};
 use crate::manifest::{as_file_name, Resource, ResourceKind};
+use crate::layout;
 use crate::media::free_name;
 use crate::project::Project;
 use crate::shared::Cut as SharedCut;
@@ -293,6 +294,8 @@ struct Cutter {
     around: Option<(String, String)>,
     /// Head tags to take off; `None`: all.
     tags: Option<Arc<HashSet<String>>>,
+    /// Then the text is laid out, as that of the import before was.
+    format: bool,
     /// The markup that was moved into the templates, which goes after all this: from the move with
     /// this number on.
     moves: Arc<Vec<SharedCut>>,
@@ -308,6 +311,9 @@ impl Cutter {
     /// The same; `f` gets the text before each move, with the move's number.
     fn cut_in_steps(&self, body: String, tags: &HeadTags, f: &mut dyn FnMut(usize, &str)) -> (String, bool) {
         let (mut text, mut lacks) = self.cut_import(body, tags);
+        if self.format {
+            text = layout::format(&text);
+        }
         for (n, cut) in self.moves.iter().enumerate().skip(self.from) {
             f(n, &text);
             let (less, l) = cut.take_from(&text);
@@ -317,7 +323,7 @@ impl Cutter {
         (text, lacks)
     }
 
-    /// The text as an import stores it, without the moves.
+    /// The text as an import stores it, without the moves and before it is laid out.
     fn cut_import(&self, body: String, tags: &HeadTags) -> (String, bool) {
         let mut kept = String::new();
         let mut taken = false;
@@ -373,7 +379,7 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
     };
     let partial = follows.is_some_and(|f| imports.iter().any(|i| i.number == f && i.partial));
 
-    let Opened { src, kind, files: hashed, given, mut warnings, single, .. } = open_source(files, job)?;
+    let Opened { src, kind, files: hashed, given, mut warnings, single, minified, .. } = open_source(files, job)?;
     let imported_before = db.import_of(&hashed)?;
     let (content, styles) = source_content(src.header());
     let expand_compact = content == ContentType::HtmlCompact && !own && !(d.content == ContentType::HtmlCompact && same_styles(&styles, &d.compact_styles));
@@ -385,6 +391,16 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
         return Err(Error::Invalid(format!("the source holds {}, but the project's entries are {}; for source text, <name>.meta.json beside it says what it holds", content_name(content), content_name(d.content))));
     }
 
+    let format = match follows.map(|f| db.import_layout(f)).transpose()?.flatten() {
+        Some(l) if l == layout::LAYOUT => true,
+        Some(l) => {
+            warnings.push(format!("the entries were laid out by rules this version doesn't know ({l}), so most look changed"));
+            false
+        }
+        None => false,
+    };
+    // A build says that it was minified, but one by other rules can't be told from edits.
+    let minified = own && layout::applies_to(d.content) && minified.is_some_and(|l| l == layout::LAYOUT);
     if single > 0 && !own {
         warnings.push(format!("{single} redirects lead to only one of several entries with the same headword in the source; here they lead to all of them"));
     }
@@ -423,7 +439,10 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
     if follows.is_some() {
         // The markup is taken off as it was in the project: by the first import, then by each move.
         let from = line.last().map_or(Ok(0), |first| db.moves_before(*first, &c.moves))?;
-        candidates.iter_mut().for_each(|c| (c.moves, c.from) = (cuts.clone(), from));
+        candidates.iter_mut().for_each(|c| (c.moves, c.from, c.format) = (cuts.clone(), from, format));
+    }
+    if minified {
+        hash_minified(p, &mut c.entries, job)?;
     }
     let facts = c.source.read(candidates, &words, &c.entries, &c.body, d.content == ContentType::HtmlCompact && c.source.prepared.content == ContentType::Html, job)?;
     c.pair(&words, &facts);
@@ -466,6 +485,22 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
         c.about.noted.head_tags.extend(loaded.iter().filter(|t| !seen.contains(*t)).cloned());
     }
     Ok(c)
+}
+
+/// Computes the hashes the entries have in a file built with [`crate::build::BuildOptions::minify`].
+fn hash_minified(p: &Project, entries: &mut [Compared], job: &dyn Job) -> Result<()> {
+    let changed = || Error::Invalid("the project was changed while it was compared; compare again".into());
+    let mut live = entries.iter_mut().filter(|e| !e.deleted);
+    p.db().for_each_built_text(&mut |_, text| {
+        check(job)?;
+        let e = live.next().ok_or_else(changed)?;
+        if p.db().rules().hash(&text) != e.hash {
+            return Err(changed().into());
+        }
+        e.in_file = p.db().rules().hash(&layout::minify(&text));
+        Ok(())
+    })?;
+    if live.next().is_some() { Err(changed()) } else { Ok(()) }
 }
 
 /// What the moves took out, for texts of a source.
@@ -643,7 +678,7 @@ impl SourceTexts {
             before.extend(words.entries.iter().filter_map(|&(w, e)| {
                 let e = &entries[e as usize];
                 let then = e.origin.as_ref().and_then(|o| Some((w, o.stage, o.hash?)));
-                then.or((!e.deleted && (words.own || e.origin.is_some())).then_some((w, last, e.hash)))
+                then.or((!e.deleted && (words.own || e.origin.is_some())).then_some((w, last, e.in_file)))
             }));
         }
         let mut word_of = vec![0u32; self.keys.len()];
@@ -770,7 +805,7 @@ fn own_pairs(records: &[u32], source: &SourceTexts, ours: &[u32], entries: &[Com
     let (mut deleted, mut live): (Vec<u32>, Vec<u32>) = ours.iter().partition(|e| entry(e).deleted);
     live.sort_by_key(|e| entry(e).seq);
     let (mut left, mut out) = (records.to_vec(), Vec::new());
-    pair_same(&mut left, source, &mut live, &|e| Some((usize::MAX, entry(e).hash)), &mut out);
+    pair_same(&mut left, source, &mut live, &|e| Some((usize::MAX, entry(e).in_file)), &mut out);
     pair_same(&mut left, source, &mut deleted, &|e| Some((usize::MAX, entry(e).hash)), &mut out);
     if live.is_empty() {
         // The author changed and then deleted them.
@@ -888,7 +923,7 @@ impl Comparison {
                     }
                     (Some(_), None) => (Group::Gone, None, Choice::Keep),
                     (Some(e), Some(_)) if e.deleted => if unsure { conflict(Reason::Unsure) } else { (Group::DeletedHere, None, Choice::Keep) },
-                    (Some(e), Some(t)) if t == e.hash => (Group::Same, None, Choice::Keep),
+                    (Some(e), Some(t)) if t == e.in_file => (Group::Same, None, Choice::Keep),
                     (Some(_), _) if same_source => (Group::ChangedHere, None, Choice::Keep),
                     _ if unsure => conflict(Reason::Unsure),
                     (Some(_), _) if untouched == Some(true) => match bad {
@@ -918,7 +953,7 @@ impl Comparison {
     fn find_renamed(&mut self) {
         let mut gone: HashMap<[u8; 8], Vec<u32>> = HashMap::new();
         for e in self.items.iter().filter(|i| i.group == Group::Gone).filter_map(|i| i.entry) {
-            gone.entry(self.entries[e as usize].hash).or_default().push(e);
+            gone.entry(self.entries[e as usize].in_file).or_default().push(e);
         }
         let mut found = HashSet::new();
         for i in self.items.iter_mut().filter(|i| i.entry.is_none()) {
@@ -1347,6 +1382,9 @@ impl Project {
             options.insert("own".into(), true.into());
         } else if plan.left_out {
             options.insert("partial".into(), true.into());
+        }
+        if c.source.cut.format {
+            options.insert(layout::OPTION.into(), layout::LAYOUT.into());
         }
         if let Some((name, ..)) = &packed {
             options.insert("package".into(), format!("packages/{name}").into());

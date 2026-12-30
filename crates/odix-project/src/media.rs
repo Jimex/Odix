@@ -22,7 +22,7 @@ pub struct Part {
     /// Whether it is in a library.
     pub shared: bool,
     /// The files and folders the project takes; all when missing.
-    only: Option<Vec<String>>,
+    pub(crate) only: Option<Vec<String>>,
 }
 
 impl Part {
@@ -93,6 +93,16 @@ pub(crate) fn pack(parts: &[Part], out: &Path, uuid: &str, job: &dyn Job) -> Res
     }
     std::fs::remove_file(out).at(out)?;
     Ok(None)
+}
+
+/// Whether [`pack`] makes a ZIP of these.
+pub(crate) fn any(parts: &[Part]) -> Result<bool> {
+    for p in parts {
+        if p.is_zip && !p.shared || !p.names()?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn pack_all(parts: &[Part], out: &Path, uuid: &str, job: &dyn Job) -> Result<ResReport> {

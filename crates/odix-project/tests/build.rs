@@ -20,7 +20,7 @@ use common::{add, files, ids, redirect, write, CancelAt, Dir};
 const NAME: &str = "example.odixproj";
 
 fn try_build(dir: &Path, name: &str, profile: &str, job: &dyn Job) -> odix_project::Result<Built> {
-    build(&dir.join("p").join(name), &BuildOptions { profile: Some(profile.into()), out: None, check: false }, job)
+    build(&dir.join("p").join(name), &BuildOptions { profile: Some(profile.into()), out: None, check: false, ..Default::default() }, job)
 }
 
 fn draft(dir: &Path) -> Generation {
@@ -38,11 +38,11 @@ fn raw(o: &Odix, word: &str) -> Vec<String> {
 /// Imports and builds `sources`, and compares with what `convert_source` makes of them. Only
 /// META `source.templates` may differ, and with it the header's checksums and later offsets.
 fn same_as_convert(dir: &Path, sources: &[PathBuf], src: &dyn Source, expand_compact: bool, mut o: Options) {
-    let (p, _) = import(sources, &dir.join("p"), &ImportOptions { expand_compact }, &NoJob).unwrap();
+    let (p, _) = import(sources, &dir.join("p"), &ImportOptions { expand_compact, ..Default::default() }, &NoJob).unwrap();
     let m = p.manifest().clone();
     let path = p.manifest_path().to_owned();
     // The writer stays open.
-    let ours = build(&path, &BuildOptions { profile: Some("release".into()), out: None, check: false }, &NoJob).unwrap();
+    let ours = build(&path, &BuildOptions { profile: Some("release".into()), out: None, check: false, ..Default::default() }, &NoJob).unwrap();
     assert!(ours.report.verify.is_some());
     o.uuid = Some(*m.dictionary.uuid.as_bytes());
     o.created = Some(m.dictionary.created.clone());
@@ -289,7 +289,7 @@ fn builds_are_numbered_and_replace_the_older_ones() {
     let r = try_build(&dir, NAME, "release", &NoJob).unwrap();
     assert_eq!((r.generation.number, r.report.verify.is_some()), (Some(1), true));
     assert!(matches!(try_build(&dir, NAME, "beta", &NoJob), Err(Error::Invalid(_))));
-    let out = BuildOptions { profile: None, out: Some(dir.join("out/here")), check: false };
+    let out = BuildOptions { profile: None, out: Some(dir.join("out/here")), check: false, ..Default::default() };
     let b = build(p.manifest_path(), &out, &NoJob).unwrap();
     assert_eq!((b.profile.as_str(), b.generation.number, &b.generation.odix), ("draft", None, &dir.join("out/here/example.odix")));
     assert_eq!(bytes(&b.generation), bytes(&g));
@@ -324,7 +324,7 @@ fn a_cancelled_or_failed_build_changes_nothing() {
         assert!(n > 20, "only {n} checks");
     }
     let before = files(&dir);
-    let out = BuildOptions { profile: None, out: Some(dir.join("out")), check: false };
+    let out = BuildOptions { profile: None, out: Some(dir.join("out")), check: false, ..Default::default() };
     assert!(matches!(build(&dir.join("p").join(NAME), &out, &CancelAt::new(9)), Err(Error::Cancelled(_))));
     assert!(files(&dir) == before);
 

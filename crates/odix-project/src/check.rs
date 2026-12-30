@@ -49,6 +49,10 @@ pub struct Remarks {
     pub needs_review: usize,
     /// The profile makes no full-text index.
     pub no_full_text: bool,
+    /// Stylesheets that keep white space as it is written, so that leaving some out may show.
+    pub keeps_space: Vec<String>,
+    /// The media were left out, though the dictionary has some.
+    pub no_media: bool,
 }
 
 #[derive(Debug, Default)]
@@ -97,7 +101,7 @@ pub fn check(manifest: &Path, job: &dyn Job) -> Result<Check> {
     let stale = db.is_stale()?;
     let media = MediaNames::read(folder, m)?;
     let templates = templates_of(folder, &db)?;
-    run(m, &ProjectSource::new(db, m)?, &templates, media, stale, job)
+    run(m, &ProjectSource::new(db, m, false)?, &templates, media, stale, job)
 }
 
 /// The names of a project's media, and what is wrong with where they come from.

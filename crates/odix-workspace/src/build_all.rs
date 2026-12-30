@@ -51,7 +51,7 @@ impl Workspace {
         job::check(job)?;
         let path = self.manifest_path(item);
         match self.state(item) {
-            State::Available(_) => build(&path, &BuildOptions { profile: Some(profile.into()), out: None, check: false }, job),
+            State::Available(_) => build(&path, &BuildOptions { profile: Some(profile.into()), out: None, check: false, ..Default::default() }, job),
             State::Missing => Err(Error::NotAProject(path, "there is no such file".into())),
             State::Other(id) => Err(Error::NotAProject(path, format!("it is project {id}, not {}", item.id))),
             State::Library(_) | State::UnknownKind => Err(Error::Invalid(format!("this version can't build a project of the kind {:?}", item.kind))),

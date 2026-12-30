@@ -15,19 +15,34 @@ use odix_tools::source_text::TextSource;
 use odix_tools::{templates, user_data};
 use sha2::{Digest, Sha256};
 
+use crate::build::read_templates;
 use crate::db::{Cut, Database, ImportFile, ImportInfo, NewEntry};
 use crate::error::{At, Error, Result};
+use crate::layout;
 use crate::manifest::{as_file_name, Manifest, Resource, ResourceKind};
+use crate::media;
 use crate::project::{in_new_folder, lock, Project};
 use crate::text::BodyRules;
 
 /// Texts read back and stored at a time.
 const BATCH_BYTES: usize = 8 << 20;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct ImportOptions {
     /// Expand compact HTML instead of keeping its markers and style table.
     pub expand_compact: bool,
+    /// Move what all entries share into the templates: styles and scripts at their start, and the
+    /// same beginning and end. Source text that comes with templates keeps those either way.
+    pub find_shared: bool,
+    /// Lay the entries out in lines, as [`layout::format`] does. Newer versions of the source are
+    /// laid out the same way when they are compared. Only for HTML that isn't compact.
+    pub format: bool,
+}
+
+impl Default for ImportOptions {
+    fn default() -> ImportOptions {
+        ImportOptions { expand_compact: false, find_shared: true, format: false }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -60,6 +75,7 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
     let stem = stem(first);
     let mut rep = ImportReport { warnings, ..Default::default() };
     let was_given = given.is_some();
+    let given = given.or_else(|| (!opts.find_shared).then(Templates::default));
     let o = Options { expand_compact: opts.expand_compact, given_templates: given, ..Default::default() };
     let user = Some(first.with_extension("user")).filter(|p| p.is_dir()).inspect(|p| found.push(p.clone()));
     rep.found = found;
@@ -85,6 +101,10 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
             }
         }
         let body = BodyRules::new(m.dictionary.content);
+        let format = opts.format && layout::applies_to(m.dictionary.content);
+        if opts.format && !format {
+            rep.warnings.push("the entries aren't laid out, because they aren't plain HTML; compact HTML can be when its styles are written out in every entry".into());
+        }
         let packed = resources::mdx_resources(first);
         let package = (!packed.is_empty() || resources::has_loose_files(first)).then(|| format!("packages/{}", resources::res_zip_name(&m.file_name)));
 
@@ -94,6 +114,12 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
             rep.redirects = prepared.links.iter().flatten().count();
             let cut = if was_given { Cut::default() } else { cut_of(&prepared.templates) };
             let mut options: serde_json::Map<_, _> = [("expand_compact".to_owned(), opts.expand_compact.into())].into_iter().collect();
+            if !opts.find_shared && !was_given {
+                options.insert("find_shared".into(), false.into());
+            }
+            if format {
+                options.insert(layout::OPTION.into(), layout::LAYOUT.into());
+            }
             options.extend(package.iter().map(|p| ("package".to_owned(), p.clone().into())));
             let id = bulk.import(&ImportInfo { kind, options, source_note: &source_note(src, rep.redirects), files: &origins, follows: None, cut: &cut })?;
             let mut meter = Meter::new(job, Phase::Write, Some(src.len() as u64))?;
@@ -112,6 +138,7 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
                         if body.built_text(&text) != text {
                             rep.warnings.push(format!("{:?}: the shared page markup ends inside a link, which will be written differently than `convert` does", src.key(i)));
                         }
+                        let text = if format { layout::format(&text) } else { text };
                         let seq = last.entry(src.key(i)).and_modify(|n| *n += 1).or_insert(0);
                         bytes += text.len();
                         batch.push(NewEntry { headword: src.key(i), seq: *seq, record: i, text });
@@ -151,6 +178,16 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
             rep.media = Some(resources::write_zip(first, &packed, &folder.join(&path), &m.dictionary.uuid.to_string(), job)?);
             m.resources.push(Resource::new(ResourceKind::Zip, &path));
         }
+        if format {
+            let mut parts = Vec::new();
+            for r in &m.resources {
+                parts.extend(media::parts(folder, r)?);
+            }
+            let styles = layout::styles_that_keep_space(&parts, &read_templates(folder)?)?;
+            if !styles.is_empty() {
+                rep.warnings.push(format!("white space shows as it is written with the style sheet {}, so the new line breaks may show; compare some entries in the preview", styles.join(", ")));
+            }
+        }
         job::check(job)?;
         Project::finish(folder, m, db, lock)
     })?;
@@ -172,6 +209,8 @@ pub(crate) struct Opened {
     /// Redirects of an `.odix` file that lead to only one of several entries, which here lead to
     /// the headword.
     pub single: usize,
+    /// The rules by which an `.odix` file was minified.
+    pub minified: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -214,11 +253,12 @@ pub(crate) fn open_source(files: &[PathBuf], job: &dyn Job) -> Result<Opened> {
             warnings.push(format!("{} pages were left out; a project can't hold them", src.pages));
         }
         let single = src.single;
+        let minified = src.odix.meta.source.as_ref().and_then(|s| Some(s.get(layout::MINIFIED)?.as_str()?.to_owned()));
         let given = Some(src.odix.templates().map_err(anyhow::Error::from)?.clone());
-        return Ok(Opened { src: Box::new(src), kind: "odix", files: hashes, settings: None, given, found: Vec::new(), warnings, single });
+        return Ok(Opened { src: Box::new(src), kind: "odix", files: hashes, settings: None, given, found: Vec::new(), warnings, single, minified });
     }
     if kind == Kind::Mdx {
-        return Ok(Opened { src: Box::new(MdxSource::open(first)?), kind: "mdx", files: hashes, settings: None, given: None, found: Vec::new(), warnings: Vec::new(), single: 0 });
+        return Ok(Opened { src: Box::new(MdxSource::open(first)?), kind: "mdx", files: hashes, settings: None, given: None, found: Vec::new(), warnings: Vec::new(), single: 0, minified: None });
     }
     let mut found = Vec::new();
     let mut take = |ext, exists: fn(&Path) -> bool| Some(sidecar(first, ext)).filter(|p| exists(p)).inspect(|p| found.push(p.clone()));
@@ -229,7 +269,7 @@ pub(crate) fn open_source(files: &[PathBuf], job: &dyn Job) -> Result<Opened> {
     let given = take("templates", Path::is_dir).map(|d| templates::read_dir(&d)).transpose()?;
     let src = TextSource::open(files, meta.to_header())?;
     let warnings = src.warnings.clone();
-    Ok(Opened { src: Box::new(src), kind: "text", files: hashes, settings: Some(meta), given, found, warnings, single: 0 })
+    Ok(Opened { src: Box::new(src), kind: "text", files: hashes, settings: Some(meta), given, found, warnings, single: 0, minified: None })
 }
 
 pub(crate) fn stem(p: &Path) -> String {

@@ -370,6 +370,11 @@ impl Database {
         Ok(Some(Cut { header, footer, head_tags: history(row.2)?.unwrap_or_default() }))
     }
 
+    /// How the texts of an import were laid out: the name of the rules.
+    pub(crate) fn import_layout(&self, id: i64) -> Result<Option<String>> {
+        Ok(self.conn.query_row(&format!("SELECT options ->> '{}' FROM import WHERE id = ?1", crate::layout::OPTION), [id], |r| r.get(0))?)
+    }
+
     /// The newest import that isn't undone and read exactly these files.
     pub(crate) fn import_of(&self, files: &[ImportFile]) -> Result<Option<i64>> {
         for i in self.imports()?.iter().rev().filter(|i| !i.undone) {
@@ -467,7 +472,8 @@ impl Database {
                 next = read_moved()?;
             }
             moved.sort_unstable_by_key(|m: &MovedText| m.number);
-            out.push(Compared { uid: uid_at(r, 1)?, headword: r.get(2)?, hash: r.get(3)?, seq: r.get(9)?, deleted: r.get(4)?, origin, moved });
+            let hash = r.get(3)?;
+            out.push(Compared { uid: uid_at(r, 1)?, headword: r.get(2)?, hash, in_file: hash, seq: r.get(9)?, deleted: r.get(4)?, origin, moved });
         }
         let mut redirects = Vec::new();
         let mut s = tx.prepare("SELECT uid, key, target, target_uid, deleted_at IS NOT NULL FROM redirect ORDER BY id")?;
@@ -837,6 +843,8 @@ pub(crate) struct Compared {
     pub uid: Uuid,
     pub headword: String,
     pub hash: [u8; 8],
+    /// The hash of its text in the file it is compared with: the same, unless that was minified.
+    pub in_file: [u8; 8],
     /// Its place among the entries of its headword.
     pub seq: i64,
     pub deleted: bool,

@@ -18,7 +18,7 @@ use common::{add, files, ids, redirect, write, CancelAt, Dir};
 const DAY: &str = "2026-12-29";
 
 fn checked(p: &Project, profile: &str, job: &dyn Job) -> Built {
-    build(p.manifest_path(), &BuildOptions { profile: Some(profile.into()), out: None, check: true }, job).unwrap()
+    build(p.manifest_path(), &BuildOptions { profile: Some(profile.into()), out: None, check: true, ..Default::default() }, job).unwrap()
 }
 
 fn text(g: &Generation, word: &str) -> String {
@@ -43,7 +43,7 @@ fn a_checked_build_says_what_an_author_may_want_to_know() {
     let b = checked(&p, "draft", &NoJob);
     let (found, remarks) = b.checked.unwrap();
     assert_eq!((found.problems(), found.dead_links.len()), (0, 0));
-    assert_eq!(remarks, Remarks { unset: vec!["author", "licence", "languages"], draft: 0, needs_review: 0, no_full_text: true });
+    assert_eq!(remarks, Remarks { unset: vec!["author", "licence", "languages"], draft: 0, needs_review: 0, no_full_text: true, ..Default::default() });
     assert!(b.report.verify.is_some(), "it is compared with the project although the profile doesn't ask for it");
     let without = build(p.manifest_path(), &BuildOptions::default(), &NoJob).unwrap();
     assert!(without.checked.is_none() && without.report.verify.is_none());
@@ -57,7 +57,7 @@ fn a_checked_build_says_what_an_author_may_want_to_know() {
     p.db_mut().apply("delete", &[Edit::DeleteEntry { uid: gone }]).unwrap();
     let b = checked(&p, "release", &NoJob);
     let (found, remarks) = b.checked.unwrap();
-    assert_eq!(remarks, Remarks { unset: vec!["licence"], draft: 1, needs_review: 1, no_full_text: false });
+    assert_eq!(remarks, Remarks { unset: vec!["licence"], draft: 1, needs_review: 1, no_full_text: false, ..Default::default() });
     let alone = check(p.manifest_path(), &NoJob).unwrap();
     assert_eq!(format!("{found:?}"), format!("{alone:?}"));
     assert_eq!((found.problems(), found.missing_media[0].links), (1, 3));
@@ -87,7 +87,7 @@ fn what_is_checked_is_what_is_built() {
         write(p.folder(), &[("templates/entry_header.html", "<img src=\"lost.png\">")]);
         let job = RepairAt(AtomicU64::new(0), at, Mutex::new(&mut p));
         let path = dir.join("p/example.odixproj");
-        let b = build(&path, &BuildOptions { profile: None, out: None, check: true }, &job).unwrap();
+        let b = build(&path, &BuildOptions { profile: None, out: None, check: true, ..Default::default() }, &job).unwrap();
         if job.0.into_inner() <= at {
             break;
         }

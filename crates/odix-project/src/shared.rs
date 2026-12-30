@@ -151,12 +151,12 @@ struct Layer {
 // Reading HTML
 
 /// White space as HTML means it. A no-break space is text.
-fn is_space(c: char) -> bool {
+pub(crate) fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tag {
+pub(crate) enum Tag {
     /// Text, and whatever isn't understood.
     Text,
     Open,
@@ -230,7 +230,7 @@ fn tokens(text: &str) -> Vec<Token> {
 }
 
 /// The tag or comment at `at`, where a `<` is: what it is, its name and its end.
-fn markup(text: &str, at: usize) -> Option<(Tag, &str, usize)> {
+pub(crate) fn markup(text: &str, at: usize) -> Option<(Tag, &str, usize)> {
     let rest = &text[at..];
     if let Some(comment) = rest.strip_prefix("<!--") {
         return Some((Tag::Comment, "", at + 4 + comment.find("-->")? + 3));
@@ -293,7 +293,7 @@ fn tag_end(text: &str, from: usize) -> Option<usize> {
 }
 
 /// The attributes of an opening tag, names in lower case.
-fn attributes(tag: &str) -> Vec<(String, &str)> {
+pub(crate) fn attributes(tag: &str) -> Vec<(String, &str)> {
     let mut rest = tag.trim_start_matches('<').trim_start_matches(|c: char| !is_space(c) && c != '/' && c != '>');
     let mut out = Vec::new();
     loop {

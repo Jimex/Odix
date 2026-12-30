@@ -24,7 +24,7 @@ const STORED: &[&str] = &[
 /// Loose files next to the MDX that MDict readers load alongside it.
 const LOOSE: &[&str] = &["css", "js", "ini", "ttf", "otf", "woff", "woff2", "png", "jpg", "jpeg", "gif", "svg", "webp"];
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ResReport {
     pub members: u64,
     pub stored: u64,

@@ -352,7 +352,7 @@ The entry header and footer may use all four placeholders; page parts may use on
 
 Template text is not included in full-text search.
 
-Converters either find the templates in the entries (shared head tags and the text every entry starts and ends with) or take them as given by the author. Given templates are stored as written, with links rewritten as in the entries, and the converter sets `"templates": "given"` in META `"source"`. Tools that rebuild the file, such as a merge or an export to source text, then keep the templates apart from the entries instead of finding them again.
+Converters either find the templates in the entries (shared head tags and the text every entry starts and ends with) or take them as given by the author. Given templates are stored as written, with links rewritten as in the entries, and the converter sets `"templates": "given"` in META `"source"`. Tools that rebuild the file, such as a merge or an export to source text, then keep the templates apart from the entries instead of finding them again. A tool that leaves out white space and comments that don't show notes the name of its rules there as `"minified"`.
 
 ### Display models
 
