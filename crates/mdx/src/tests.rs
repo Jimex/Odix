@@ -48,11 +48,31 @@ impl Random {
     }
 }
 
+/// A file with these bytes. It has to be a real one where `release_block` lets the system drop
+/// pages: Linux reads those of a file again, but fills other memory with zeros.
+#[cfg(unix)]
+fn mapped(bytes: &[u8]) -> Mmap {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!("mdx-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    std::fs::write(&path, bytes).unwrap();
+    // SAFETY: nobody else knows the file.
+    let m = unsafe { Mmap::map(&File::open(&path).unwrap()) };
+    // What is mapped stays readable.
+    let _ = std::fs::remove_file(&path);
+    m.unwrap()
+}
+
+/// In memory, which is much faster on Windows, where no pages are dropped.
+#[cfg(not(unix))]
+fn mapped(bytes: &[u8]) -> Mmap {
+    let mut m = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
+    m.copy_from_slice(bytes);
+    m.make_read_only().unwrap()
+}
+
 fn mdx(bytes: &[u8], is_mdd: bool, inflater: Inflater) -> Result<Mdx> {
-    let mut m = memmap2::MmapMut::map_anon(bytes.len().max(1)).unwrap();
-    m[..bytes.len()].copy_from_slice(bytes);
     // Only an empty file is shown as one zero byte.
-    Mdx::parse(m.make_read_only().unwrap(), Path::new("made-up"), is_mdd, inflater)
+    Mdx::parse(mapped(if bytes.is_empty() { &[0] } else { bytes }), Path::new("made-up"), is_mdd, inflater)
 }
 
 /// Every key with its record, read in every way there is; `par`: also on several threads.
