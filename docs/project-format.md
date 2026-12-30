@@ -314,7 +314,7 @@ Markup that entries share at their start and end can be moved into the templates
 - **`record` -1** means that from this import on the entry isn't compared with the source any more, because the source's text was added beside it.
 - **A record left out** of a newer version is a deleted entry without text that has an origin, and a redirect left out is a deleted redirect. So they aren't offered again.
 - **Hashes made by other body rules** (`import.body_rules`) say nothing about the present texts. The base is then unknown.
-- `header`, `footer` and `head_tags` in `options` say what was cut from the entries. They are empty when nothing was, and `header` and `footer` are NULL in imports of format 1. `"partial": true` in `options` says that only a part of the source was taken, without remembering the rest. `"own": true` marks changes to the project's own dictionary, which no later import can follow. `package` is the path of the package its media are in.
+- `header`, `footer` and `head_tags` in `options` say what was cut from the entries. They are empty when nothing was, and `header` and `footer` are NULL in imports of format 1. `"partial": true` in `options` says that only a part of the source was taken, without remembering the rest. `"own": true` marks changes to the project's own dictionary, which no later import can follow. `package` is the path of the package its media are in. `compact_styles` are the source's numbered styles, where its entries kept their markers.
 
 ### Not in the database
 
@@ -506,7 +506,9 @@ This holds for imports into the project. `odix-cli merge` knows only the `.odix`
 
 ### Content types
 
-Compact HTML keeps its markers when the project has the same styles; otherwise they are expanded with the source's styles. HTML in a compact project is a conflict where it holds something that reads as a marker. HTML, Markdown and text can't be mixed.
+Compact HTML keeps its markers when the source has the same styles as the project, or, for a newer version, as the import it follows; otherwise they are expanded with the source's styles. So an author can change a style, and the next version of the source shows only its own changes. The project's styles stay as they are, and a style that it lacks and the source has is mentioned.
+
+The import notes the source's styles as `compact_styles` in its `options`. Imports from before this have no note: the first time the manifest is saved with other styles, they get those the project had until then. HTML in a compact project is a conflict where it holds something that reads as a marker. HTML, Markdown and text can't be mixed.
 
 ### Media
 
@@ -757,6 +759,7 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - Reversing the entries of one headword changes the built file's order and nothing else about them.
 
 **Importing into a project**
+- After the author changed a numbered style, once or more, a newer version shows only what changed in it, also in a project whose imports have no note of the styles.
 - The same source again changes nothing, not even the revision; also after the templates were changed, and with a new entry that lacks the shared header.
 - Each group with each choice; entries of one headword that were changed, moved, added or left out on either side.
 - Random edits, then random newer sources, several times over: no text of the author is lost, nothing settled is asked again, and undo and redo restore the exact rows, origins too.

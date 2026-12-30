@@ -561,7 +561,7 @@ pub(super) fn compare(p: &Project, files: &[PathBuf], job: &dyn Job) -> Result<C
     let prepared = prepare(&texts, &o, &temporary_file(p.folder())?, &mut Report::default(), job)?;
     let note = serde_json::json!({ "files": hashed.iter().map(|f| &f.name).collect::<Vec<_>>() });
     let source = SourceTexts { earlier: Vec::new(), hashes: texts.of.iter().map(|(_, t)| db.rules().hash(t)).collect(), cut: Cutter { bare: true, tags: Some(Default::default()), ..Default::default() }, prepared, keys: texts.of.iter().map(|(k, _)| k.as_str().into()).collect() };
-    let mut c = Comparison::new(p, files, (entries, redirects, moves), source, About { kind: "patch", files: hashed, note, noted: Cut::default() });
+    let mut c = Comparison::new(p, files, (entries, redirects, moves), source, About { kind: "patch", files: hashed, note, noted: Cut::default(), styles: None });
     (c.own, c.imported_before, c.redirects, c.same_redirects, c.not_found) = (true, imported_before, items, same_redirects, not_found);
 
     // Entries that a new one can't be: those the patch is known to change, which leaves out what it

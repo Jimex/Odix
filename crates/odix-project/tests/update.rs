@@ -463,6 +463,48 @@ fn content_types_that_meet() {
     assert!(e.to_string().contains("Markdown"), "{e}");
 }
 
+/// A newer version is compared with the styles that came with the import, not with what the author
+/// made of them.
+#[test]
+fn styles_the_author_changed() {
+    let dir = Dir::new();
+    let source = |name: &str, styles: &str, records: &[(&str, &str)]| {
+        plain(&dir, &format!("{name}.txt"), records);
+        write(&dir, &[(&format!("{name}.meta.json"), &format!(r#"{{"title": "x", "content": "html-compact", "casefold": "full", "compact_styles": {styles}}}"#))]);
+    };
+    let (old, v) = (r#"{"1": ["<b>", "</b>"], "2": ["<a href='y.html'>", "</a>"]}"#, [("a", "`1`one`2`x"), ("b", "`1`two"), ("c", "`1`three")]);
+    source("v1", old, &v);
+    source("v2", old, &[v[0], ("b", "`1`2"), v[2]]);
+    source("v3", r#"{"1": ["<i>", "</i>"], "2": ["<a href='y.html'>", "</a>"]}"#, &v);
+    let mut p = new_project(&dir, "v1.txt");
+    let file = p.manifest_path().to_owned();
+    let used = odix_project::styles::usage(&file, &[2, 9].into(), &NoJob).unwrap();
+    assert_eq!((used.entries, used.any_of), ([(1, 3), (2, 1)].into(), 1));
+    // A project from before the styles were noted.
+    drop(p);
+    dir.sqlite().execute("UPDATE import SET options = json_remove(options, '$.compact_styles')", []).unwrap();
+    p = Project::open(&file, Mode::Write).unwrap();
+    for text in ["<em>", "<strong>"] {
+        let mut m = p.manifest().clone();
+        m.dictionary.compact_styles.get_mut("1").unwrap()[0] = text.into();
+        p.save_manifest(m, &NoJob).unwrap();
+    }
+    let c = comparison(&p, &dir, "v2.txt", NEWER);
+    assert_eq!((listed(&c), c.warnings.len()), (vec!["b ChangedInSource Take".to_owned()], 0), "{:?}", c.warnings);
+    updated(&mut p, &c);
+    assert_eq!((texts(p.db(), "b"), p.manifest().dictionary.compact_styles["1"][0].as_str()), (vec!["`1`2".to_owned()], "<strong>"));
+    // The next one follows that import, which has its own note.
+    assert_eq!(listed(&comparison(&p, &dir, "v2.txt", NEWER)), Vec::<String>::new());
+    let c = comparison(&p, &dir, "v3.txt", NEWER);
+    assert!(c.count(Group::ChangedInSource) == 3 && c.warnings.iter().any(|w| w.contains("other compact styles")), "{:?}", c.warnings);
+    // With a style less.
+    let mut m = p.manifest().clone();
+    m.dictionary.compact_styles.remove("2");
+    p.save_manifest(m, &NoJob).unwrap();
+    let c = comparison(&p, &dir, "v2.txt", NEWER);
+    assert!(listed(&c).is_empty() && c.warnings.iter().any(|w| w.contains("no compact style 2")), "{:?}", c.warnings);
+}
+
 /// After the content type was changed, the hashes of what was imported mean nothing.
 #[test]
 fn without_a_base_a_difference_is_a_conflict() {

@@ -120,6 +120,9 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
             if format {
                 options.insert(layout::OPTION.into(), layout::LAYOUT.into());
             }
+            if m.dictionary.content == ContentType::HtmlCompact {
+                options.insert("compact_styles".into(), serde_json::json!(m.dictionary.compact_styles));
+            }
             options.extend(package.iter().map(|p| ("package".to_owned(), p.clone().into())));
             let id = bulk.import(&ImportInfo { kind, options, source_note: &source_note(src, rep.redirects), files: &origins, follows: None, cut: &cut })?;
             let mut meter = Meter::new(job, Phase::Write, Some(src.len() as u64))?;

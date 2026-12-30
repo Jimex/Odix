@@ -1,6 +1,6 @@
 //! The project database, `data/project.db`: entries, redirects and their history.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -373,6 +373,19 @@ impl Database {
     /// How the texts of an import were laid out: the name of the rules.
     pub(crate) fn import_layout(&self, id: i64) -> Result<Option<String>> {
         Ok(self.conn.query_row(&format!("SELECT options ->> '{}' FROM import WHERE id = ?1", crate::layout::OPTION), [id], |r| r.get(0))?)
+    }
+
+    /// The compact styles the source of an import had, if its entries came with their markers.
+    pub(crate) fn import_styles(&self, id: i64) -> Result<Option<BTreeMap<String, [String; 2]>>> {
+        let text: Option<String> = self.conn.query_row("SELECT options ->> 'compact_styles' FROM import WHERE id = ?1", [id], |r| r.get(0))?;
+        text.map(|t| serde_json::from_str(&t).map_err(|e| Error::Corrupt(format!("compact_styles of import {id}: {e}")))).transpose()
+    }
+
+    /// Notes the styles the project has had until now with the imports made before that was done.
+    pub(crate) fn note_styles(&mut self, styles: &BTreeMap<String, [String; 2]>) -> Result<()> {
+        let tx = write(&mut self.conn, self.writable)?;
+        tx.execute("UPDATE import SET options = json_set(options, '$.compact_styles', json(?1)) WHERE options ->> 'compact_styles' IS NULL", [json(styles)])?;
+        Ok(tx.commit()?)
     }
 
     /// The newest import that isn't undone and read exactly these files.

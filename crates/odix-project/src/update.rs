@@ -213,6 +213,8 @@ struct About {
     files: Vec<ImportFile>,
     note: serde_json::Value,
     noted: Cut,
+    /// The source's compact styles, when its markers are kept.
+    styles: Option<Styles>,
 }
 
 /// The source's records with the markup cut off.
@@ -382,7 +384,14 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
     let Opened { src, kind, files: hashed, given, mut warnings, single, minified, .. } = open_source(files, job)?;
     let imported_before = db.import_of(&hashed)?;
     let (content, styles) = source_content(src.header());
-    let expand_compact = content == ContentType::HtmlCompact && !own && !(d.content == ContentType::HtmlCompact && same_styles(&styles, &d.compact_styles));
+    // The author may have changed the project's styles since; the markers still mean the same.
+    let as_imported = follows.map(|f| db.import_styles(f)).transpose()?.flatten();
+    let known = same_styles(&styles, &d.compact_styles) || as_imported.is_some_and(|s| same_styles(&styles, &s));
+    let expand_compact = content == ContentType::HtmlCompact && !own && !(d.content == ContentType::HtmlCompact && known);
+    let lacking: Vec<&str> = styles.keys().filter(|n| !d.compact_styles.contains_key(*n)).map(String::as_str).collect();
+    if content == ContentType::HtmlCompact && !own && !expand_compact && !lacking.is_empty() {
+        warnings.push(format!("the project has no compact style {}, which the source has, so new or changed entries that use it lose its formatting", lacking.join(", ")));
+    }
     if expand_compact && d.content == ContentType::HtmlCompact && follows.is_some() {
         warnings.push("the source has other compact styles than the project, so its markers are expanded and most entries look changed; to avoid that, change the project's styles first and compare again".into());
     }
@@ -420,10 +429,11 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
     let templates = links_rewritten(&p.templates()?);
     let loaded = page_head_keys(&templates.page_head);
     let source = SourceTexts { hashes: Vec::new(), earlier: Vec::new(), cut: Cutter::default(), prepared, keys };
-    let mut c = Comparison::new(p, files, (entries, project_redirects, moves), source, About { kind, files: hashed, note, noted: Cut::default() });
+    let mut c = Comparison::new(p, files, (entries, project_redirects, moves), source, About { kind, files: hashed, note, noted: Cut::default(), styles: None });
     (c.follows, c.imported_before, c.warnings, c.own) = (follows, imported_before, warnings, own);
     (c.remember, c.partial) = (follows.is_some() && !partial, partial);
     c.has_media = !own && media::has_any(files)?;
+    c.about.styles = (content == ContentType::HtmlCompact && !own && !expand_compact).then_some(styles);
 
     let words = Words::new(&c.source, &c.entries, own);
     let theirs = &c.source.prepared.templates;
@@ -1385,6 +1395,9 @@ impl Project {
         }
         if c.source.cut.format {
             options.insert(layout::OPTION.into(), layout::LAYOUT.into());
+        }
+        if let Some(s) = &c.about.styles {
+            options.insert("compact_styles".into(), serde_json::json!(s));
         }
         if let Some((name, ..)) = &packed {
             options.insert("package".into(), format!("packages/{name}").into());

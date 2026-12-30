@@ -41,6 +41,16 @@ pub fn has_marker(body: &str) -> bool {
     next_marker(body.as_bytes(), 0).is_some()
 }
 
+/// The numbers of the style markers in a text, in their order, as [`expand_compact`] reads them.
+pub fn markers(body: &str) -> impl Iterator<Item = u32> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let (_, end, n) = next_marker(body.as_bytes(), at)?;
+        at = end;
+        Some(n)
+    })
+}
+
 /// Expands compact HTML style markers, matching MDict: text before the first
 /// marker is unchanged; each later piece becomes opening + piece + closing,
 /// with a trailing line break moved after the closing string.
@@ -240,6 +250,7 @@ mod tests {
         s.insert(2, ("<i>".into(), "</i>".into()));
         assert_eq!(expand_compact("a`1`bold\n`2`it", &s), "a<b>bold</b>\n<i>it</i>");
         assert_eq!(expand_compact("plain", &s), "plain");
+        assert_eq!(markers("a`1`b`20``3`c`x`4`1234``007`").collect::<Vec<_>>(), [1, 20, 3, 4, 7]);
     }
 
     #[test]

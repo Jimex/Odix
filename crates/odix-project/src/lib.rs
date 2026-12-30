@@ -22,6 +22,7 @@ pub mod publish;
 pub mod shared;
 pub mod snapshot;
 mod source;
+pub mod styles;
 pub mod text;
 pub mod update;
 

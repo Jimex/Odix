@@ -4,6 +4,7 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use odix_core::render::Templates;
+use odix_core::ContentType;
 use odix_tools::job::{Job, NoJob};
 use odix_tools::templates::{self, PARTS};
 
@@ -217,6 +218,11 @@ impl Project {
             return Err(Error::ReadOnly);
         }
         manifest.settle();
+        let old = &self.manifest.get().dictionary;
+        if old.content == ContentType::HtmlCompact && old.compact_styles != manifest.dictionary.compact_styles {
+            // A newer version of a source is compared with the styles that came with it.
+            self.db.note_styles(&old.compact_styles)?;
+        }
         self.manifest.save(manifest)?;
         let d = &self.manifest.get().dictionary;
         self.db.set_rules(d.key_rules(), BodyRules::new(d.content), job)
