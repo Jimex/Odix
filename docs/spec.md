@@ -137,6 +137,7 @@ Every key is normalized before it is stored or looked up. The profile is declare
 - Redirects resolve with the same rules lookups use. A target still not found is a dangling redirect; a converter may report a diagnostic-only match found with MDict's punctuation ignored, without changing the redirect or the keys.
 - The Unicode version is recorded because case-folding tables change between versions.
 - Keys are sorted by the bytes of their normalized UTF-8 form. Entry ids follow the same order, so entry 0 is alphabetically first.
+- Entries with the same key are ordered by the UTF-8 bytes of their display headword, and those with the same headword, byte for byte, keep the order of the source: the order of an MDX's key list, or of the entries in source text, one file after another. Builders must not reorder them, because that order is the author's and lookups show it.
 
 ### Case folding
 
