@@ -71,20 +71,20 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 
 | 命令 | 作用 |
 |---|---|
-| `odix-cli convert <x.mdx> [-o folder]` | MDX（及其 MDD 文件，或其 `x.res.zip` 文件）→ `x.odix` + `x.res.zip`，未给出 `-o` 时放在 MDX 旁边，然后对照 MDX 做完整检查。选项：块大小、zstd 训练字典大小和压缩级别、`--no-fts`、`--expand-compact`、`--casefold`（默认跟随 MDX 的 KeyCaseSensitive）、`--strip-chars`（键中要忽略的字符；默认不忽略任何字符，见[键](#键)）、`--no-redirect-hints`、`--no-templates`、`--no-resources`、`--no-verify`、`--json report.json`，以及覆盖 `.odix` 的 `--force`。 `--user-data <文件夹>`（或 MDX 旁边的 `x.user` 文件夹）会把该文件夹中的每个文件存入 [`USER` 段](docs/spec.zh-CN.md#作者数据user)，即作者自己的数据。 |
-| `odix-cli build <source.txt…> [-o x.odix]` | MDict 源文本（MdxBuilder 读取的格式）→ `.odix`，然后像 `convert` 一样对照源文本检查。设置依次来自 `--like x.odix`、`--meta x.meta.json`，或存在时的 `<source>.meta.json`（其中的 `custom` 对象可放任意 JSON，会原样写入 META，见 [META `custom`](docs/spec.zh-CN.md#构建器输出)），再由以下选项覆盖：`--title`、`--description` 或 `--description-file`、`--stylesheet`（MDict 紧凑 HTML 样式表）、`--format html, text or markdown`、`--languages`、`--author`、`--licence`、`convert` 的键选项、`--templates <文件夹>`（页面和词条模板，见[模板](#模板)），以及生成 `<名称>.res.zip` 的 `--resources <sources…>`（来源写法同 `odix-cli res pack`）。 作者数据依次来自 `--user-data <文件夹>`、`<source>.user` 文件夹或 `--like` 指定的文件。 |
-| `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict 源文本：先是所有词条，然后把每个变体键或重定向键写成 `@@@LINK=` 词条，UTF-8 编码，CRLF 换行。`res://` 链接还原为 MDict 使用的相对链接和 `sound://` 链接，共用的样式表和脚本链接也放回每个词条开头（用 `--keep-links`、`--no-page-head` 可保持原样）。同时在旁边写出 `x.meta.json`（`build` 读取的设置），紧凑 HTML 词典还会写出 `x.stylesheet.txt`，并打印可重新生成该词典的 `build` 命令。用给出的模板构建的词典会写成不含模板的词条，外加 `x.templates` 文件夹。 作者数据写入 `x.user` 文件夹，每个条目一个文件。 |
+| `odix-cli convert <x.mdx> [-o folder]` | MDX（及其 MDD 文件，或其 `x.res.zip` 文件）→ `x.odix` + `x.res.zip`，未给出 `-o` 时放在 MDX 旁边，然后对照 MDX 做完整检查。选项：块大小、zstd 训练字典大小和压缩级别、`--no-fts`、`--expand-compact`、`--casefold`（默认跟随 MDX 的 KeyCaseSensitive）、`--strip-chars`（键中要忽略的字符；默认不忽略任何字符，见[键](#键)）、`--link-anchors keep` 或 `ignore`（默认 keep，见[重定向](#键)）、`--no-redirect-hints`、`--no-templates`、`--no-resources`、`--no-verify`、`--json report.json`，以及覆盖 `.odix` 的 `--force`。 `--user-data <文件夹>`（或 MDX 旁边的 `x.user` 文件夹）会把该文件夹中的每个文件存入 [`USER` 段](docs/spec.zh-CN.md#作者数据user)，即作者自己的数据。 |
+| `odix-cli build <source.txt…> [-o x.odix]` | MDict 源文本（MdxBuilder 读取的格式）→ `.odix`，然后像 `convert` 一样对照源文本检查。设置依次来自 `--like x.odix`、`--meta x.meta.json`，或存在时的 `<source>.meta.json`（其中的 `custom` 对象可放任意 JSON，会原样写入 META，见 [META `custom`](docs/spec.zh-CN.md#构建器输出)），再由以下选项覆盖：`--title`、`--description` 或 `--description-file`、`--stylesheet`（MDict 紧凑 HTML 样式表）、`--format html, text or markdown`、`--languages`、`--author`、`--licence`、`convert` 的键选项和 `--link-anchors`、`--templates <文件夹>`（页面和词条模板，见[模板](#模板)），以及生成 `<名称>.res.zip` 的 `--resources <sources…>`（来源写法同 `odix-cli res pack`）。 作者数据依次来自 `--user-data <文件夹>`、`<source>.user` 文件夹或 `--like` 指定的文件。 |
+| `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict 源文本：先是所有词条，然后把每个变体键或重定向键写成 `@@@LINK=` 词条（连同锚点），UTF-8 编码，CRLF 换行。`res://` 链接还原为 MDict 使用的相对链接和 `sound://` 链接，共用的样式表和脚本链接也放回每个词条开头（用 `--keep-links`、`--no-page-head` 可保持原样）。同时在旁边写出 `x.meta.json`（`build` 读取的设置），紧凑 HTML 词典还会写出 `x.stylesheet.txt`，并打印可重新生成该词典的 `build` 命令。用给出的模板构建的词典会写成不含模板的词条，外加 `x.templates` 文件夹。 作者数据写入 `x.user` 文件夹，每个条目一个文件。 |
 | `odix-cli merge <x.odix> <patch…> [-o out.odix]` | 应用修改并原地重建文件，旧文件保留为 `x.odix.bak`（`--no-backup` 则不保留）。UUID、设置、给出的模板、`created` 日期、`source` 说明和资源 ZIP 保持不变；META 会加上 `modified` 日期，并在 `source.merges` 中记录这次合并。补丁按顺序应用（见下文）。`--dry-run` 只报告不写入，`--strict` 在有修改找不到目标或冲突时什么也不写，`--force` 会应用 `base_hash` 已不匹配的修改，`--resources-add <sources…>` 向资源 ZIP 添加文件。结果检查不通过时，不替换任何文件。 作者数据保持不变。 |
 | `odix-cli lookup <x.odix> <word> [--brief] [--html] [--json] [--prefix n] [--page]` | 按词典的键规则查词，并按查询顺序以文本形式打印查到的每个词条：保留段落、换行和列表项，去掉标签。每个词条的标题行给出词条编号和 JSON Lines 修改可携带的 `base_hash`。查不到时会列出单词列表中最接近的词。`--brief` 只列出词条而不打印内容，`--html` 打印存储的 HTML，`--json` 输出编号、词头、`base_hash` 和文本。`--prefix n` 则改为列出单词列表的前 n 行，与应用中显示的一样；`--page` 则改为打印整个页面，即套上模板的词条。 |
 | `odix-cli res pack <sources…> (-o x.zip or --for x.odix)` | 把 MDD 文件（含其 `.1.mdd`、`.2.mdd` 分卷）、MDX 的资源（其 MDD 文件及旁边零散的 css、js、字体和图片文件）、ZIP 和文件夹打包成一个资源 ZIP。多个来源中有同名文件时，以先出现的为准。`--for` 在 ODIX 文件旁边写出带 `ODIX-UUID=` 注释的 `<名称>.res.zip`；`--uuid` 可手动设置该注释。没有 `--force` 时不覆盖已有文件。 |
 | `odix-cli res list <x.mdd, x.zip or folder> [--json]` | 列出文件及其大小。 |
 | `odix-cli res extract <x.mdd or x.zip…> -o folder [--force]` | 解压到文件夹。名称中含 `..`、盘符或以斜杠开头的文件会被略过；已存在的文件也会跳过，除非指定 `--force`。 |
 | `odix-cli res verify <x.mdd or x.zip…> [--for x.odix]` | 读取每个文件（检查 ZIP 的 CRC），并检查 ZIP 的 UUID 注释。 |
-| `odix-cli project import <x.mdx 或 source.txt…> <folder>` | 从 MDX 文件或 MDict 源文本创建[词典项目](#词典项目)，放在新文件夹或空文件夹中。`--expand-compact` 会展开紧凑 HTML 标记，`--no-templates` 会把所有词条共有的标记留在词条中，`--format` 会把词条的 HTML 排成带缩进的多行。 |
+| `odix-cli project import <x.mdx 或 source.txt…> <folder>` | 从 MDX 文件或 MDict 源文本创建[词典项目](#词典项目)，放在新文件夹或空文件夹中。`--expand-compact` 会展开紧凑 HTML 标记，`--no-templates` 会把所有词条共有的标记留在词条中，`--format` 会把词条的 HTML 排成带缩进的多行，`--link-anchors ignore` 会去掉重定向的锚点。 |
 | `odix-cli project update <x.odixproj> <x.mdx、x.odix 或 source.txt…> (--newer[=import] \| --other)` | 把项目来源的新版本或另一部词典导入项目，媒体文件也一并导入（除非使用 `--no-media`）。您修改或删除过的内容保持不变。`--dry-run` 只显示将有哪些变化，`--json` 输出全部内容。`--conflicts take`、`--conflicts beside` 和 `--gone delete` 改变处理方式，`--review` 会标记相关词条。 |
 | `odix-cli project update <x.odixproj> <edits.jsonl… 或 own.odix>` | 导入对项目自身词典的修改：[补丁](#odix-cli-merge-的补丁)，或已合并修改的构建文件。选项同上。 |
 | `odix-cli project build <x.odixproj> [--profile 名称] [-o folder]` | 把项目构建到新文件夹 `build/<配置>/<编号>`，或构建到 `-o` 指定的文件夹（该文件夹必须尚不存在）。自上次构建以来没有变化的媒体文件不会重新打包。`--no-media` 只生成 `.odix` 文件。`--minify` 会去掉不显示的空白和注释；它会改变词条的 `base_hash`，因此读者在未使用该选项的版本上所做的编辑将不再匹配。 |
-| `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件、无法使用的共享库，以及任何查询都查不到的词头。指向没有词条的词的链接也会提及。 |
+| `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件、无法使用的共享库，以及任何查询都查不到的词头。指向没有词条的词的链接，以及指向词条中不存在的位置的重定向，也会提及。 |
 | `odix-cli project info <x.odixproj> [--json]` | 项目的设置、词条数量、来源，以及共享库和最新构建的路径。 |
 | `odix-cli solution build <x.odixsln> [--profile 名称]` | 依次构建解决方案中的项目，每个项目的构建方式与 `project build` 相同。只要有项目未能构建，命令就会失败。 |
 | `odix-cli info <x.odix> [--json]` | 文件头、META、模板、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 还会列出作者数据条目。 |
@@ -108,6 +108,8 @@ MDX 文件头中的 `StripKey` 不会被使用：报告会显示它的值，并�
 
 重定向（`@@@LINK=`）先按原样的键查找目标，再按查询所用的同一套键规则查找。仍然找不到的目标会报告为悬空重定向。除非给出 `--no-redirect-hints`，还会在忽略 MDict 标点（`` @_&$/.,-'()[]#<>!``）的情况下再查一次，唯一的匹配会列在重定向提示中；这只用于诊断，不会改变重定向或键。
 
+重定向可以指向词条中的某个位置：`@@@LINK=test#part2` 找到 "test"，应用再滚动到 id 为 `part2` 的元素。`#` 也可能属于词头，因此存在 `C#` 这个键时，`@@@LINK=C#` 指向 `C#`；只有当没有任何内容以整个目标为键，而 `#` 之前的部分是已有的键时，目标才会被拆开。锚点按重定向存放在单独的段（[`ANCH`](docs/spec.zh-CN.md#锚点anch)）中。旧阅读器会忽略该段，从开头打开词条。`--link-anchors ignore` 会去掉锚点，重定向则指向词条开头。报告会统计带锚点的重定向，并列出锚点不在词条中的那些。
+
 ### MDict 源文本
 
 MdxBuilder 读取的格式，也是 `build` 读取、`export` 写出的格式：
@@ -121,7 +123,7 @@ Apples
 </>
 ```
 
-每个词条依次是词头行、词条内容的各行，以及只有 `</>` 的一行。内容为 `@@@LINK=word` 的词条是重定向，它会成为所指向词条的变体键。一个词头可以有多个词条。词条之间的空行会被跳过。文件须为 UTF-8（有无 BOM 均可）或带 BOM 的 UTF-16；其他编码会被拒绝，并指出文本从哪一行起不再是 UTF-8。先 `export` 再 `build` 得到的是同一部词典：这一往返在每部测试词典和一部大型真实词典上都测试过。
+每个词条依次是词头行、词条内容的各行，以及只有 `</>` 的一行。内容为 `@@@LINK=word` 或 `@@@LINK=word#anchor` 的词条是重定向，它会成为所指向词条的变体键。一个词头可以有多个词条。词条之间的空行会被跳过。文件须为 UTF-8（有无 BOM 均可）或带 BOM 的 UTF-16；其他编码会被拒绝，并指出文本从哪一行起不再是 UTF-8。先 `export` 再 `build` 得到的是同一部词典：这一往返在每部测试词典和一部大型真实词典上都测试过。
 
 ### 模板
 
@@ -181,10 +183,11 @@ odix-cli project update example/example.odixproj example-2027.mdx --newer
 {"op": "note-before", "headword": "dog", "html": "<p>…</p>"}
 {"op": "note-after", "headword": "dog", "html": "<p>…</p>"}
 {"op": "redirect", "key": "hound", "target": "dog"}
+{"op": "redirect", "key": "puppy", "target": "dog", "anchor": "young"}
 {"op": "unlink", "key": "kitty"}
 ```
 
-`replace`、`delete` 和两种注释作用于该词头的所有词条；词头有多个词条时，也可以用 `index`（从 0 开始）指定其中一个。带有 `base_hash`（词条 HTML 的 XXH3-64，即 `odix-cli lookup` 显示的值）时，如果该词条之后已被修改，这项修改会作为冲突跳过。`delete` 也可写作 `hide`。词头先按拼写匹配，否则按词典的键规则匹配。目标被删除的重定向会被去掉并报告。
+`replace`、`delete` 和两种注释作用于该词头的所有词条；词头有多个词条时，也可以用 `index`（从 0 开始）指定其中一个。带有 `base_hash`（词条 HTML 的 XXH3-64，即 `odix-cli lookup` 显示的值）时，如果该词条之后已被修改，这项修改会作为冲突跳过。`delete` 也可写作 `hide`。词头先按拼写匹配，否则按词典的键规则匹配。目标被删除的重定向会被去掉并报告。`anchor` 可以省略，是重定向在词条中指向的位置；`target` 始终是整个词，即使其中含有 `#`。
 
 ## 许可证
 

@@ -61,11 +61,15 @@ pub mod sec {
     /// offset of a varint count and ids in the list area after the FST.
     /// Optional; without it a variant shows its normalized key.
     pub const VARS: SectionType = *b"VARS";
+    /// Places in entries that redirects lead to: u32 FST length, an FST from `normalized key, 0x00,
+    /// spelling, 0x00, entry id (u32, big-endian)` to an offset in the area after it, where the
+    /// anchor is a varint length and UTF-8. Only for redirects that have one (see `anchors`).
+    pub const ANCH: SectionType = *b"ANCH";
     /// The dictionary author's own data: named items the format gives no meaning (see `user`).
     pub const USER: SectionType = *b"USER";
 
-    pub const KNOWN: [SectionType; 15] =
-        [META, KEYS, MULT, HWRD, BIDX, ZDIC, BLKS, TMPL, FTSI, FTSP, FTSN, RANK, TOCS, VARS, USER];
+    pub const KNOWN: [SectionType; 16] =
+        [META, KEYS, MULT, HWRD, BIDX, ZDIC, BLKS, TMPL, FTSI, FTSP, FTSN, RANK, TOCS, VARS, ANCH, USER];
 }
 
 pub fn align_up(v: u64) -> u64 {

@@ -63,6 +63,7 @@ pub struct Odix {
     pub meta: Meta,
     pub(crate) keys: Map<Bytes>,
     vars: Option<(Map<Bytes>, Range)>,
+    pub(crate) anch: Option<(Map<Bytes>, Range)>,
     mult: Range,
     hwrd: Range,
     bidx: Range,
@@ -155,21 +156,21 @@ impl Odix {
             }
             None => None,
         };
-        let vars = match find(sec::VARS) {
-            Some(r) if r.1 - r.0 >= 4 => {
-                let n = u32_at(&map, r.0) as usize;
-                let fe = r.0 + 4 + n;
-                if fe > r.1 {
-                    return corrupt("VARS FST out of range");
-                }
-                let m = Map::new(Bytes { map: map.clone(), start: r.0 + 4, end: fe }).map_err(|e| Error::Corrupt(format!("VARS: {e}")))?;
-                Some((m, (fe, r.1)))
+        // An FST after its length, and the area behind it.
+        let fst_and_area = |k: SectionType, name: &str| -> Result<Option<(Map<Bytes>, Range)>> {
+            let Some(r) = find(k).filter(|r| r.1 - r.0 >= 4) else { return Ok(None) };
+            let fe = r.0 + 4 + u32_at(&map, r.0) as usize;
+            if fe > r.1 {
+                return corrupt(format!("{name} FST out of range"));
             }
-            _ => None,
+            let m = Map::new(Bytes { map: map.clone(), start: r.0 + 4, end: fe }).map_err(|e| Error::Corrupt(format!("{name}: {e}")))?;
+            Ok(Some((m, (fe, r.1))))
         };
+        let (vars, anch) = (fst_and_area(sec::VARS, "VARS")?, fst_and_area(sec::ANCH, "ANCH")?);
         let styles = render::styles_from_meta(&meta.compact_styles);
         Ok(Odix {
             vars,
+            anch,
             mult: find(sec::MULT).unwrap_or((0, 0)),
             hwrd: need(sec::HWRD)?,
             bidx: need(sec::BIDX)?,

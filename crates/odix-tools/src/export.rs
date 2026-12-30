@@ -124,6 +124,10 @@ pub struct ExportReport {
     pub entries: usize,
     pub pages: usize,
     pub redirects: usize,
+    /// Redirects to a place in their entry, written as `@@@LINK=word#anchor`.
+    pub anchors: usize,
+    /// Those written without the anchor, because something has `word#anchor` as its key.
+    pub anchors_lost: Vec<String>,
     /// Entries with a line that is only `</>`, which can't be written as source text.
     pub unsafe_bodies: Vec<String>,
     pub text_path: PathBuf,
@@ -187,14 +191,23 @@ pub fn export_text(odix: &Odix, out: &Path, opts: &ExportOptions) -> Result<Expo
         }
         headwords.push(hw);
     }
-    let mut redirects: Vec<(String, u32)> = Vec::new();
-    odix.for_each_variant(|key, id| redirects.push((key.to_owned(), id)))?;
-    for (key, id) in redirects {
+    for (key, id, anchor) in odix.redirects()? {
         let target = &headwords[id as usize];
         if key == *target {
             continue;
         }
-        write!(w, "{}\r\n@@@LINK={target}\r\n{END}\r\n", key.replace(['\r', '\n'], " "))?;
+        let place = match &anchor {
+            Some(a) if odix.lookup(&format!("{target}#{a}"))?.is_empty() => {
+                rep.anchors += 1;
+                format!("#{a}")
+            }
+            Some(a) => {
+                rep.anchors_lost.push(format!("{key} → {target}#{a}"));
+                String::new()
+            }
+            None => String::new(),
+        };
+        write!(w, "{}\r\n@@@LINK={target}{place}\r\n{END}\r\n", key.replace(['\r', '\n'], " "))?;
         rep.redirects += 1;
     }
     let f = w.into_inner().map_err(|e| e.into_error())?;

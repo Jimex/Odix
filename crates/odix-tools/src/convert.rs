@@ -16,6 +16,7 @@ use odix_core::render::{self, Templates};
 use odix_core::{CaseFold, Odix, NormProfile};
 use mdx::{Inflater, Mdx};
 
+use crate::anchors::{self, Anchors};
 use crate::links;
 use crate::resources::{self, ResReport};
 use crate::sortcheck::{self, SortCheck};
@@ -37,6 +38,9 @@ pub struct Options {
     /// For dangling redirects, also look the target up with MDict's punctuation
     /// removed and report a unique match (the redirect stays dangling).
     pub redirect_hints: bool,
+    /// Keep the anchor of a redirect like `@@@LINK=word#anchor`, where nothing has the whole target
+    /// as its key but something has the word. Without this it leads to the word all the same.
+    pub link_anchors: bool,
     /// Move shared CSS/script links and the common entry prefix and suffix into TMPL.
     pub templates: bool,
     /// Use these templates instead of finding them in the entries (`odix-cli build --templates`).
@@ -71,6 +75,7 @@ impl Default for Options {
             strip_marks: false,
             strip_chars: String::new(),
             redirect_hints: true,
+            link_anchors: true,
             templates: true,
             given_templates: None,
             resources: true,
@@ -112,6 +117,16 @@ pub struct Report {
     /// Dangling redirects whose target matches several entries that way.
     pub redirect_hints_ambiguous: usize,
     pub redirect_loops: Vec<String>,
+    /// Redirects that lead to a place in their entry, and those whose anchor was left out
+    /// (`Options::link_anchors`).
+    pub anchors: usize,
+    pub anchors_ignored: usize,
+    /// Redirects whose anchor is in none of the entries they lead to. A diagnostic of the check
+    /// against the source, not an error: a script may still make the element.
+    pub anchors_missing: Vec<String>,
+    /// Redirects whose anchor isn't used, because an earlier one with the same key leads to another
+    /// place in the same entry.
+    pub anchors_conflicting: Vec<String>,
     /// The key rules used (META `normalization`).
     pub normalization: Option<NormProfile>,
     /// The source header's StripKey value, if it has one. It is not used: keys
@@ -439,6 +454,8 @@ pub enum Record {
     /// Another key of the record with this number. Unlike a redirect by headword, it leads to
     /// that entry alone when others share its headword.
     Alias(usize),
+    /// A redirect to a place in the entries it leads to: the `id` of an element there.
+    Anchored(Link, String),
 }
 
 /// Where a redirect record leads.
@@ -453,25 +470,40 @@ pub enum Link {
 /// An entry's text, and whether it is stored exactly as it is ([`Record::Finished`]).
 type Text = (String, bool);
 
+/// A redirect as a record gives it.
+struct Lead {
+    link: Link,
+    anchor: Option<String>,
+    /// It is `@@@LINK=` text, in which `#` may start an anchor.
+    text: bool,
+}
+
+impl Lead {
+    fn to(link: Link) -> Lead {
+        Lead { link, anchor: None, text: false }
+    }
+}
+
 impl Record {
     /// Bytes of text in the source.
     fn text_len(&self) -> usize {
         match self {
             Record::MDict(t) | Record::Body(t) | Record::Finished(t) => t.len(),
-            Record::Redirect(_) | Record::Alias(_) => 0,
+            Record::Redirect(_) | Record::Alias(_) | Record::Anchored(..) => 0,
         }
     }
 
-    fn split(self) -> std::result::Result<Text, Link> {
+    fn split(self) -> std::result::Result<Text, Lead> {
         match self {
             Record::MDict(t) => match t.trim_start().strip_prefix("@@@LINK=") {
-                Some(l) => Err(Link::Headword(l.lines().next().unwrap_or("").trim().to_owned())),
+                Some(l) => Err(Lead { text: true, ..Lead::to(Link::Headword(l.lines().next().unwrap_or("").trim().to_owned())) }),
                 None => Ok((t, false)),
             },
             Record::Body(t) => Ok((t, false)),
             Record::Finished(t) => Ok((t, true)),
-            Record::Redirect(k) => Err(Link::Headword(k)),
-            Record::Alias(i) => Err(Link::Record(i)),
+            Record::Redirect(k) => Err(Lead::to(Link::Headword(k))),
+            Record::Alias(i) => Err(Lead::to(Link::Record(i))),
+            Record::Anchored(link, a) => Err(Lead { anchor: Some(a).filter(|a| !a.is_empty()), ..Lead::to(link) }),
         }
     }
 }
@@ -596,6 +628,8 @@ pub struct Prepared {
     pub templates: Templates,
     /// By record: where a redirect leads, None for an entry.
     pub links: Vec<Option<Link>>,
+    /// The anchors of the redirects that have one.
+    pub anchors: Anchors,
     /// By record; a redirect's body is empty.
     bodies: SpillBodies,
     /// What the check against the source needs to prepare a record again.
@@ -654,7 +688,8 @@ impl Prepared {
 
 /// Reads a source and prepares its records: the first part of a conversion, also for a caller that
 /// stores the entries elsewhere. The bodies go to a new file at `spill_path`, which is deleted with
-/// the result. Of the options it uses the templates and `expand_compact`.
+/// the result. Of the options it uses the templates, `expand_compact`, `link_anchors` and the key
+/// rules, by which it tells whether `#` in a redirect starts an anchor.
 pub fn prepare(src: &dyn Source, opts: &Options, spill_path: &Path, rep: &mut Report, job: &dyn Job) -> Result<Prepared> {
     let n_keys = src.len();
     let given = opts.given_templates.as_ref();
@@ -675,6 +710,9 @@ pub fn prepare(src: &dyn Source, opts: &Options, spill_path: &Path, rep: &mut Re
     // too, and taken out of the bodies only when they are read back.
     let spill = SpillFile { file: Some(std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(spill_path).with_context(|| format!("creating {}", spill_path.display()))?), path: spill_path.to_path_buf() };
     let mut links: Vec<Option<Link>> = (0..n_keys).map(|_| None).collect();
+    let mut found_anchors = Anchors::new();
+    // Redirects whose target may end in an anchor.
+    let mut maybe: Vec<usize> = Vec::new();
     // Entry key index → where its body is in the spill file (skip: bytes of movable head tags).
     let mut slots: Vec<SpillRange> = vec![SpillRange::default(); n_keys];
     // Head key → (key index, position, tag) of the first entry, in key order, that has it.
@@ -756,10 +794,16 @@ pub fn prepare(src: &dyn Source, opts: &Options, spill_path: &Path, rep: &mut Re
             let raw = match record.split() {
                 Ok(raw) => raw,
                 Err(l) => {
-                    if let Link::Record(t) = l {
+                    if let Link::Record(t) = l.link {
                         anyhow::ensure!(t < n_keys, "{:?} is an alias of record {t}, but there are {n_keys}", src.key(i));
                     }
-                    links[i] = Some(l);
+                    if l.text && matches!(&l.link, Link::Headword(t) if t.contains('#')) {
+                        maybe.push(i);
+                    }
+                    if let Some(a) = l.anchor {
+                        found_anchors.insert(i, a);
+                    }
+                    links[i] = Some(l.link);
                     return Ok(());
                 }
             };
@@ -784,6 +828,15 @@ pub fn prepare(src: &dyn Source, opts: &Options, spill_path: &Path, rep: &mut Re
         None => e,
     })?;
     meter.finish();
+    if !maybe.is_empty() {
+        maybe.sort_unstable();
+        let split = anchors::split(&|i| src.key(i), &mut links, &maybe, &key_rules(src, opts), job)?;
+        if opts.link_anchors {
+            found_anchors.extend(split);
+        } else {
+            rep.anchors_ignored = split.len();
+        }
+    }
 
     // Compact styles get their links rewritten as well.
     if content == ContentType::HtmlCompact {
@@ -847,7 +900,7 @@ pub fn prepare(src: &dyn Source, opts: &Options, spill_path: &Path, rep: &mut Re
         (r.skip, r.len) = (skip as u32, (r.raw as usize - skip - suf) as u32);
         rep.stored_body_bytes += r.len as u64;
     }
-    Ok(Prepared { content, styles, templates, links, bodies: SpillBodies { spill, ranges }, is_html, expand, moved })
+    Ok(Prepared { content, styles, templates, links, anchors: found_anchors, bodies: SpillBodies { spill, ranges }, is_html, expand, moved })
 }
 
 /// Where the redirects of a source lead, by record.
@@ -859,6 +912,16 @@ pub struct Resolved {
     pub nowhere: Vec<usize>,
     /// Redirects that only lead to each other.
     pub loops: Vec<usize>,
+    /// Redirect, entry and the redirect whose anchor counts there: its own, or that of the first
+    /// one on the way that has one.
+    pub anchors: Vec<(usize, usize, usize)>,
+}
+
+impl Resolved {
+    /// The redirect whose anchor counts when redirect `i` leads to entry `t`.
+    pub fn anchor_of(&self, i: usize, t: usize) -> Option<usize> {
+        self.anchors.binary_search_by(|a| (a.0, a.1).cmp(&(i, t))).ok().map(|n| self.anchors[n].2)
+    }
 }
 
 /// The records with this key, in a sorted list of keys and records.
@@ -868,9 +931,9 @@ fn equal_range<'a, K: std::borrow::Borrow<str>>(v: &'a [(K, u32)], key: &'a str)
 }
 
 /// Follows every redirect in `link` (by record, None for an entry) to its entries. `key` gives the
-/// key of a record. A target is looked for as it is written and then, if there is none, by the key
+/// key of a record, and `anchors` those of the redirects. A target is looked for as it is written and then, if there is none, by the key
 /// rules lookups use.
-pub fn resolve_links<'a>(key: &(dyn Fn(usize) -> &'a str + Sync), link: &[Option<Link>], norm: &NormProfile, job: &dyn Job) -> Result<Resolved> {
+pub fn resolve_links<'a>(key: &(dyn Fn(usize) -> &'a str + Sync), link: &[Option<Link>], anchors: &Anchors, norm: &NormProfile, job: &dyn Job) -> Result<Resolved> {
     let n_keys = link.len();
     let mut out = Resolved::default();
     // Key indexes sorted by key and by normalized key (ascending index within
@@ -891,11 +954,13 @@ pub fn resolve_links<'a>(key: &(dyn Fn(usize) -> &'a str + Sync), link: &[Option
             continue;
         }
         job::check(job)?;
-        let mut found: Vec<usize> = Vec::new();
+        // The entries, and the redirect whose anchor counts there.
+        let mut found: Vec<(usize, Option<usize>)> = Vec::new();
         let mut visited: HashSet<usize> = HashSet::from([i]);
-        let mut frontier: Vec<usize> = vec![i];
+        let mut frontier: Vec<(usize, Option<usize>)> = vec![(i, None)];
         let mut looped = false;
-        while let Some(from) = frontier.pop() {
+        while let Some((from, via)) = frontier.pop() {
+            let via = via.or_else(|| anchors.contains_key(&from).then_some(from));
             let c = match &link[from] {
                 Some(Link::Headword(t)) => candidates(t, from),
                 Some(Link::Record(r)) => vec![*r],
@@ -903,19 +968,20 @@ pub fn resolve_links<'a>(key: &(dyn Fn(usize) -> &'a str + Sync), link: &[Option
             };
             let direct: Vec<usize> = c.iter().copied().filter(|&x| link[x].is_none()).collect();
             if !direct.is_empty() {
-                found.extend(direct);
+                found.extend(direct.into_iter().map(|e| (e, via)));
                 continue;
             }
             for x in c {
                 if visited.insert(x) {
-                    frontier.push(x);
+                    frontier.push((x, via));
                 } else {
                     looped = true;
                 }
             }
         }
-        found.sort_unstable();
-        found.dedup();
+        // Of several ways to one entry, one with an anchor counts.
+        found.sort_unstable_by_key(|f| (f.0, f.1.unwrap_or(usize::MAX)));
+        found.dedup_by_key(|f| f.0);
         if found.is_empty() {
             if looped {
                 out.loops.push(i);
@@ -923,10 +989,17 @@ pub fn resolve_links<'a>(key: &(dyn Fn(usize) -> &'a str + Sync), link: &[Option
                 out.nowhere.push(i);
             }
         } else {
-            out.targets.push((i, found));
+            out.anchors.extend(found.iter().filter_map(|&(e, via)| Some((i, e, via?))));
+            out.targets.push((i, found.into_iter().map(|f| f.0).collect()));
         }
     }
     Ok(out)
+}
+
+/// The key rules the options give a dictionary.
+fn key_rules(src: &dyn Source, opts: &Options) -> NormProfile {
+    let casefold = if opts.casefold_from_source { source_casefold(src.header()) } else { opts.casefold };
+    NormProfile::new(casefold, opts.strip_marks, &opts.strip_chars)
 }
 
 /// META `source` for a converted dictionary: where it came from.
@@ -962,7 +1035,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
     // 1. Read and prepare the records, and find the templates.
     let mut prepared = prepare(src, opts, &out_dir.join(format!("{stem}.bodies.tmp")), &mut rep, job)?;
     let entry_idx = prepared.entries();
-    let link = std::mem::take(&mut prepared.links);
+    let (link, anchors) = (std::mem::take(&mut prepared.links), std::mem::take(&mut prepared.anchors));
     lap(&mut rep, &mut t, "read MDX and rewrite links");
     job::begin(job, Phase::Keys)?;
 
@@ -971,12 +1044,11 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
     job::check(job)?;
 
     // 2. Resolve redirects, with the same key rules lookups use.
-    let casefold = if opts.casefold_from_source { source_casefold(src.header()) } else { opts.casefold };
-    let norm = NormProfile::new(casefold, opts.strip_marks, &opts.strip_chars);
+    let norm = key_rules(src, opts);
     rep.normalization = Some(norm.clone());
     rep.source_strip_key = src.header().get("StripKey").cloned();
     rep.source_key_case_sensitive = src.header().get("KeyCaseSensitive").cloned();
-    let resolved = resolve_links(&|i| src.key(i), &link, &norm, job)?;
+    let resolved = resolve_links(&|i| src.key(i), &link, &anchors, &norm, job)?;
     rep.redirects = resolved.targets.len() + resolved.nowhere.len() + resolved.loops.len();
     // What redirect `i` leads to, for the report.
     let target_name = |i: usize| -> &str {
@@ -986,17 +1058,20 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
             None => "",
         }
     };
-    let name = |&i: &usize| format!("{} → {}", src.key(i), target_name(i));
+    let name = |&i: &usize| match anchors.get(&i) {
+        Some(a) => format!("{} → {}#{a}", src.key(i), target_name(i)),
+        None => format!("{} → {}", src.key(i), target_name(i)),
+    };
     rep.redirect_loops = resolved.loops.iter().map(name).collect();
     rep.dangling_redirects = resolved.nowhere.iter().map(name).collect();
-    let (redirect_targets, dangling) = (resolved.targets, resolved.nowhere);
+    let (redirect_targets, dangling) = (&resolved.targets, &resolved.nowhere);
     if opts.redirect_hints && !dangling.is_empty() {
         // Diagnostics only: would the target match with MDict's punctuation ignored?
-        let legacy = NormProfile::new(casefold, false, LEGACY_MDICT_PUNCTUATION);
+        let legacy = NormProfile::new(norm.casefold, false, LEGACY_MDICT_PUNCTUATION);
         let mut by_legacy: Vec<(Box<str>, u32)> =
             (0..n_keys).into_par_iter().filter(|&i| link[i].is_none()).map(|i| (legacy.normalize(src.key(i)).into_boxed_str(), i as u32)).collect();
         by_legacy.par_sort_unstable();
-        for &i in &dangling {
+        for &i in dangling {
             let target = target_name(i);
             let mut keys: Vec<&str> = equal_range(&by_legacy, &legacy.normalize(target)).map(|c| src.key(c)).collect();
             keys.sort_unstable();
@@ -1035,11 +1110,24 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
     }
     let bodies = prepared.take_bodies(&entry_idx);
     let mut extra_keys = Vec::new();
-    for (i, targets) in &redirect_targets {
+    // Entry and anchor of the redirects that have one, by redirect; and the first of a key and entry.
+    let mut places: Vec<(usize, usize, &str)> = Vec::new();
+    let mut first: HashMap<(&str, usize), &str> = HashMap::new();
+    for (i, targets) in redirect_targets {
         for t in targets {
-            extra_keys.push(InputKey { key: src.key(*i).to_owned(), entry: input_index[*t] });
+            // Under its own headword an entry opens at its start.
+            let anchor = resolved.anchor_of(*i, *t).filter(|_| src.key(*i) != src.key(*t) && !src.key(*i).contains('\0')).map(|via| anchors[&via].as_str());
+            if let Some(a) = anchor {
+                if *first.entry((src.key(*i), *t)).or_insert(a) == a {
+                    places.push((*i, *t, a));
+                } else {
+                    rep.anchors_conflicting.push(name(i));
+                }
+            }
+            extra_keys.push(InputKey { key: src.key(*i).to_owned(), entry: input_index[*t], anchor: anchor.map(str::to_owned) });
         }
     }
+    rep.anchors = places.iter().map(|p| p.0).collect::<HashSet<_>>().len();
     rep.redirect_keys = extra_keys.len();
     rep.entries = entries.len();
 
@@ -1162,7 +1250,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
             }
             Ok(())
         })?;
-        for (i, targets) in &redirect_targets {
+        for (i, targets) in redirect_targets {
             meter.add(1)?;
             v.redirects_checked += 1;
             let hits = odix.lookup(src.key(*i))?;
@@ -1178,6 +1266,23 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
             }
         }
         meter.finish();
+        let found: Vec<(u32, &str)> = places.iter().map(|&(_, t, a)| (build.entry_id_of[input_index[t]], a)).collect();
+        let found = anchors::present(&odix, &found, job)?;
+        for (n, p) in places.iter().enumerate() {
+            let hits = odix.lookup(src.key(p.0))?;
+            let id = build.entry_id_of[input_index[p.1]];
+            if hits.iter().any(|h| h.entry_id == id) && odix.anchor(src.key(p.0), id)?.as_deref() != Some(p.2) {
+                v.redirect_failures += 1;
+                if v.examples.len() < 20 {
+                    v.examples.push(format!("redirect {:?} misses its anchor {:?}", src.key(p.0), p.2));
+                }
+            }
+            // The targets of a redirect are next to each other: one that has it is enough.
+            let last = places.get(n + 1).is_none_or(|q| q.0 != p.0);
+            if last && !(0..=n).rev().take_while(|&m| places[m].0 == p.0).any(|m| found[m]) {
+                rep.anchors_missing.push(name(&p.0));
+            }
+        }
         rep.verify = Some(v);
         lap(&mut rep, &mut t, "verify");
     }

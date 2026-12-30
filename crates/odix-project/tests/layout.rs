@@ -30,7 +30,7 @@ fn load(dir: &Path, o: ImportOptions) -> (Project, ImportReport) {
     import(&[dir.join("example.txt")], &dir.join("p"), &o, &NoJob).unwrap()
 }
 
-const LAID_OUT: ImportOptions = ImportOptions { expand_compact: false, find_shared: true, format: true };
+const LAID_OUT: ImportOptions = ImportOptions { expand_compact: false, find_shared: true, format: true, link_anchors: true };
 
 fn texts(p: &Project, word: &str) -> Vec<String> {
     let mut v: Vec<_> = p.db().entries_of(word).unwrap().into_iter().map(|e| p.db().text(e.uid).unwrap().unwrap()).collect();

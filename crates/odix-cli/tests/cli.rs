@@ -928,3 +928,36 @@ fn project_with_a_library() {
     assert!(ok(&["project", "info", s(&m)]).contains("problem: "));
     assert!(info()["libraries"][0]["name"].is_null());
 }
+
+/// `@@@LINK=word#anchor`: kept by default, shown, checked, written back, and left out on request.
+#[test]
+fn redirect_anchors() {
+    let dir = tempdir::Dir::new("cli-anchors");
+    let d = dir.path();
+    let txt = d.join("x.txt");
+    std::fs::write(&txt, "test\n<p id=\"one\">1</p>\n</>\nc#\nx\n</>\nfirst\n@@@LINK=test#one\n</>\nsharp\n@@@LINK=c#\n</>\ngone\n@@@LINK=test#two\n</>\n").unwrap();
+    let out = ok(&["build", s(&txt), "--level", "3"]);
+    assert!(out.contains("2 redirects lead to a place") && out.contains("gone"), "{out}");
+    let o = d.join("x.odix");
+    let hit = lookup(&o, "first");
+    assert_eq!((hit[0]["headword"].as_str(), hit[0]["anchor"].as_str()), (Some("test"), Some("one")));
+    assert!(lookup(&o, "sharp")[0]["anchor"].is_null() && lookup(&o, "test")[0]["anchor"].is_null());
+    assert!(ok(&["lookup", s(&o), "first"]).contains("at #one"));
+    let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(&o), "--json"])).unwrap();
+    assert_eq!(v["anchors"], 2);
+    let out = ok(&["verify", s(&o)]);
+    assert!(out.contains("2 redirect anchors checked"), "{out}");
+    let back = d.join("back.txt");
+    ok(&["export", s(&o), "-o", s(&back)]);
+    assert!(std::fs::read_to_string(&back).unwrap().contains("first\r\n@@@LINK=test#one\r\n"));
+
+    let out = ok(&["build", s(&txt), "--level", "3", "--force", "--link-anchors", "ignore"]);
+    assert!(out.contains("2 left out"), "{out}");
+    let hit = lookup(&o, "first");
+    assert_eq!((hit[0]["headword"].as_str(), hit[0]["anchor"].is_null()), (Some("test"), true));
+
+    let out = ok(&["project", "import", s(&txt), s(&d.join("p"))]);
+    assert!(out.contains("2 of the redirects lead to a place"), "{out}");
+    let out = ok(&["project", "check", s(&d.join("p/x.odixproj"))]);
+    assert!(out.contains("gone → test#two"), "{out}");
+}

@@ -168,3 +168,21 @@ fn resource_paths() {
     assert_eq!(find("IMG/A.PNG").0, -1);
     assert!(last_error().contains("ambiguous") && last_error().contains("img/A.png, img/a.png"), "{}", last_error());
 }
+
+#[test]
+fn gives_the_place_a_redirect_leads_to() {
+    use odix_tools::convert::{convert_source, Options, ResourcePlan};
+    let dir = std::env::temp_dir().join(format!("odix-ffi-anchor-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let txt = dir.join("x.txt");
+    std::fs::write(&txt, "test\n<p id=\"one\">1</p>\n</>\nfirst\n@@@LINK=test#one\n</>\n").unwrap();
+    let src = odix_tools::source_text::TextSource::open(&[txt], Default::default()).unwrap();
+    let r = convert_source(&src, "x", &ResourcePlan::Keep(vec![]), &dir, &Options::default()).unwrap();
+    let d = odix_open(c(r.odix_path.to_str().unwrap()).as_ptr());
+    assert!(!d.is_null(), "{}", last_error());
+    for (word, want) in [("First", "one"), ("test", ""), ("nothing", "")] {
+        assert_eq!(take(odix_anchor(d, c(word).as_ptr(), 0)), want, "{word}");
+    }
+    odix_close(d);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

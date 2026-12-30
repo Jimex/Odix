@@ -51,6 +51,11 @@ pub struct Flags {
     /// Don't look dangling redirects up again with MDict's punctuation ignored.
     #[arg(long)]
     pub no_redirect_hints: bool,
+    /// What to do with the anchor of a redirect like @@@LINK=word#anchor, which leads to a place in
+    /// the word's entry: keep it, or ignore it, so that the redirect leads to the entry's start. A #
+    /// that belongs to a headword, as in C#, is never taken for one.
+    #[arg(long, value_enum, default_value_t = LinkAnchors::Keep)]
+    pub link_anchors: LinkAnchors,
     /// Keep every entry's shared prefix and suffix in the entry instead of TMPL.
     #[arg(long)]
     pub no_templates: bool,
@@ -71,6 +76,12 @@ pub struct Flags {
     /// (`build`: then the user data of --like). Readers ignore it; tools that rebuild the file keep it.
     #[arg(long, value_name = "FOLDER")]
     pub user_data: Option<PathBuf>,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq)]
+pub enum LinkAnchors {
+    Keep,
+    Ignore,
 }
 
 pub fn casefold(s: &str) -> CaseFold {
@@ -94,6 +105,7 @@ impl Flags {
         o.strip_marks = false;
         o.strip_chars = self.strip_chars.clone().unwrap_or_default();
         o.redirect_hints = !self.no_redirect_hints;
+        o.link_anchors = self.link_anchors == LinkAnchors::Keep;
         o.templates = !self.no_templates;
         o.resources = !self.no_resources;
         o.verify = !self.no_verify;
@@ -133,12 +145,30 @@ pub fn run(a: Args) -> Result<()> {
     print_report(&format!("Converted {}", a.mdx.display()), &a.mdx, &r, total, &a.flags, true)
 }
 
+/// The redirects whose places can't be reached.
+pub fn print_anchors(r: &Report) {
+    let list = |what: &str, of: &[String]| {
+        if !of.is_empty() {
+            println!("  redirect anchors    {} {what}", of.len());
+            of.iter().take(10).for_each(|a| println!("    {a}"));
+        }
+    };
+    list("aren't an id in the entry, so it opens at its start unless a script makes them:", &r.anchors_missing);
+    list("not used, because the same key leads to another place in the entry:", &r.anchors_conflicting);
+}
+
 /// The conversion report, and with --json the same as JSON.
 pub fn print_report(title: &str, source: &Path, r: &Report, total: f64, a: &Flags, from_mdx: bool) -> Result<()> {
     println!("{title}");
     println!("  {}  {}", if from_mdx { "MDX keys          " } else { "source records    " }, r.mdx_keys);
     println!("  entries             {}", r.entries);
     println!("  redirects           {} (→ {} variant keys, {} dangling, {} loops)", r.redirects, r.redirect_keys, r.dangling_redirects.len(), r.redirect_loops.len());
+    if r.anchors > 0 {
+        println!("  redirect anchors    {} redirects lead to a place in their entry (--link-anchors ignore leaves the places out)", r.anchors);
+    }
+    if r.anchors_ignored > 0 {
+        println!("  redirect anchors    {} left out: these redirects lead to the start of their entry", r.anchors_ignored);
+    }
     if let Some(n) = &r.normalization {
         println!(
             "  key rules           ignore {}; case folding {:?}; accents kept; spaces trimmed and collapsed",
@@ -199,6 +229,7 @@ pub fn print_report(title: &str, source: &Path, r: &Report, total: f64, a: &Flag
     for d in r.dangling_redirects.iter().take(10) {
         println!("  dangling redirect: {d}");
     }
+    print_anchors(r);
     if !r.redirect_hints.is_empty() || r.redirect_hints_ambiguous > 0 {
         println!(
             "  redirect hints      {} dangling redirects would match one entry with MDict's punctuation ignored, {} several (not applied)",
@@ -223,6 +254,8 @@ pub fn print_report(title: &str, source: &Path, r: &Report, total: f64, a: &Flag
             "source": source, "odix": r.odix_path, "zip": r.zip_path,
             "mdx_keys": r.mdx_keys, "entries": r.entries, "redirects": r.redirects,
             "redirect_keys": r.redirect_keys, "dangling": r.dangling_redirects.len(), "loops": r.redirect_loops.len(),
+            "anchors": r.anchors, "anchors_ignored": r.anchors_ignored,
+            "anchors_missing": r.anchors_missing, "anchors_conflicting": r.anchors_conflicting,
             "key_count": r.build.key_count, "mult_lists": r.build.mult_lists,
             "empty_keys": r.build.empty_keys, "empty_key_fallbacks": r.build.empty_key_fallbacks,
             "normalization": r.normalization, "source_strip_key": r.source_strip_key,

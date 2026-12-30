@@ -272,6 +272,7 @@ pub fn convert_for_app(mdx: &Path, out_dir: &Path, strip_chars: &str, case_mode:
         "redirects": r.redirects,
         "dangling_redirects": r.dangling_redirects.len(),
         "redirect_hints": r.redirect_hints.len(),
+        "anchors": r.anchors,
         "key_count": r.build.key_count,
         "empty_key_fallbacks": r.build.empty_key_fallbacks,
         "strip_chars": r.normalization.as_ref().map(|n| n.strip_chars.chars().map(String::from).collect::<Vec<_>>()),
@@ -464,6 +465,16 @@ pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_groupMatchKeywo
             dict(h)?.match_rows(&q, limit.max(0) as usize, exact == JNI_TRUE, Some(i), &mut out)?;
         }
         out_str(env, &out)
+    })
+}
+
+/// The place in entry `id` that `query` leads to, or "" (see [`odix_core::Odix::anchor`]).
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_anchor(mut env: JNIEnv, _c: JClass, h: jlong, query: JString, id: jint) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let q = jstr(env, &query)?;
+        let s = dict(h)?.odix.anchor(&q, id as u32)?.unwrap_or_default();
+        out_str(env, &s)
     })
 }
 

@@ -135,3 +135,60 @@ fn a_cancelled_import_leaves_nothing() {
         std::fs::remove_dir_all(dir.join("p")).unwrap();
     }
 }
+
+const PLACES: &str = "test\n<p id=\"one\">1</p><p id=\"two\">2</p>\n</>\nc#\na language\n</>\nfirst\n@@@LINK=test#one\n</>\nsharp\n@@@LINK=c#\n</>\nlost\n@@@LINK=test#three\n</>\n";
+
+fn places(p: &Project) -> Vec<(String, Target, Option<String>)> {
+    let mut v = Vec::new();
+    p.db().for_each_redirect(&mut |r| { v.push((r.key, r.target, r.anchor)); Ok(()) }).unwrap();
+    v
+}
+
+#[test]
+fn anchors_are_kept_or_left_out() {
+    let dir = Dir::new();
+    write(&dir, &[("x.txt", PLACES)]);
+    let to = |w: &str, a: Option<&str>| (Target::Headword(w.into()), a.map(str::to_owned));
+    let of = |p: &Project| places(p).into_iter().map(|(_, t, a)| (t, a)).collect::<Vec<_>>();
+    let (p, rep) = import(&[dir.join("x.txt")], &dir.join("p"), &ImportOptions::default(), &NoJob).unwrap();
+    assert_eq!((rep.anchors, rep.anchors_ignored), (2, 0));
+    assert_eq!(of(&p), [to("test", Some("one")), to("c#", None), to("test", Some("three"))]);
+    let c = odix_project::check::check(p.manifest_path(), &NoJob).unwrap();
+    assert_eq!((c.missing_anchors, c.nowhere.len()), (vec!["lost → test#three".to_owned()], 0));
+
+    let (mut q, rep) = import(&[dir.join("x.txt")], &dir.join("q"), &ImportOptions { link_anchors: false, ..Default::default() }, &NoJob).unwrap();
+    assert_eq!((rep.anchors, rep.anchors_ignored), (0, 2));
+    assert_eq!(of(&q), [to("test", None), to("c#", None), to("test", None)]);
+    // The same source again has nothing new: it is read as it was at the import.
+    let c = odix_project::update::compare(&q, &[dir.join("x.txt")], odix_project::update::Relation::Newer(None), &NoJob).unwrap();
+    assert_eq!(c.redirects.len(), 0);
+    assert_eq!(q.update(&c, false, &NoJob).unwrap().number, None);
+}
+
+#[test]
+fn an_anchor_is_set_and_undone() {
+    let dir = Dir::new();
+    write(&dir, &[("x.txt", PLACES)]);
+    let (mut p, _) = import(&[dir.join("x.txt")], &dir.join("p"), &ImportOptions::default(), &NoJob).unwrap();
+    let mut uid = None;
+    p.db().for_each_redirect(&mut |r| { uid = uid.or(Some(r.uid)); Ok(()) }).unwrap();
+    let uid = uid.unwrap();
+    let set = |a: Option<&str>| odix_project::Edit::SetAnchor { uid, anchor: a.map(str::to_owned) };
+    let first = |p: &Project| places(p)[0].2.clone();
+    p.db_mut().apply("place", &[set(Some("two"))]).unwrap();
+    assert_eq!(first(&p).as_deref(), Some("two"));
+    // Another key leaves the place alone.
+    p.db_mut().apply("key", &[odix_project::Edit::SetRedirect { uid, key: "1st".into(), target: Target::Headword("test".into()) }]).unwrap();
+    assert_eq!(first(&p).as_deref(), Some("two"));
+    p.db_mut().apply("none", &[set(None)]).unwrap();
+    assert_eq!(first(&p), None);
+    for bad in ["", " x", "a\nb"] {
+        assert!(matches!(p.db_mut().apply("bad", &[set(Some(bad))]), Err(Error::Invalid(_))), "{bad:?}");
+    }
+    for want in [Some("two"), Some("two"), Some("one")] {
+        p.db_mut().undo().unwrap();
+        assert_eq!(first(&p).as_deref(), want);
+    }
+    p.db_mut().redo().unwrap();
+    assert_eq!(first(&p).as_deref(), Some("two"));
+}

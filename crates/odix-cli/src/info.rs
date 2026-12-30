@@ -52,6 +52,7 @@ pub fn run(a: Args) -> Result<()> {
         let v = serde_json::json!({
             "file": a.odix, "bytes": file_bytes, "format": h.format_name(), "flags": h.flags,
             "uuid": uuid, "entries": h.entry_count, "keys": h.key_count,
+            "anchors": odix.anchor_count(),
             "blocks": odix.block_count(),
             "sections": odix.sections.iter().map(|s| serde_json::json!({
                 "name": s.name(), "offset": s.offset, "length": s.length, "flags": s.flags,
@@ -92,6 +93,9 @@ pub fn run(a: Args) -> Result<()> {
     }
     println!("  content       {:?}{}", m.content, if m.compact_styles.is_empty() { String::new() } else { format!(", {} compact styles", m.compact_styles.len()) });
     println!("  entries       {} ({} pages), {} keys, {} blocks", h.entry_count, m.page_count, h.key_count, odix.block_count());
+    if odix.anchor_count() > 0 {
+        println!("  anchors       {} redirects to a place in an entry", odix.anchor_count());
+    }
     let n = &m.normalization;
     println!(
         "  keys          {}: ignore {}; casefold {:?}, strip marks {}, NFKC {}, collapse spaces {}",

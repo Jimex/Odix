@@ -99,6 +99,21 @@ pub fn run(a: Args) -> Result<()> {
             }
         })?;
         println!("  {variants} variant keys checked");
+        let mut anchors = 0usize;
+        let checked = odix.for_each_anchor(|key, id, a| {
+            anchors += 1;
+            match (odix.lookup(key), odix.anchor(key, id)) {
+                (Ok(hits), Ok(Some(found))) if found == a && hits.iter().any(|h| h.entry_id == id) => {}
+                (Err(e), _) | (_, Err(e)) => vp.add(format!("anchor {a:?} of {key:?}: {e}")),
+                _ => vp.add(format!("{key:?} misses its anchor {a:?} in entry {id}")),
+            }
+        });
+        if let Err(e) = checked {
+            vp.add(format!("anchors: {e}"));
+        }
+        if anchors > 0 {
+            println!("  {anchors} redirect anchors checked");
+        }
         p.count += vp.count;
         p.examples.extend(vp.examples);
     }

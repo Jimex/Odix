@@ -87,6 +87,7 @@ pub fn run(a: Args) -> Result<()> {
         if let Some(v) = &b.verify {
             println!("  check: {} entries, {} redirects, no failures", v.checked, v.redirects_checked);
         }
+        crate::convert::print_anchors(b);
         for d in b.dangling_redirects.iter().take(10) {
             println!("  redirect with no target, dropped: {d}");
         }

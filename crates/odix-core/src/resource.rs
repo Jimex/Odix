@@ -38,8 +38,8 @@ pub fn resource_path(link: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// `None` when the result is not UTF-8. A `%` that starts no escape stays.
-fn percent_decode(s: &str) -> Option<String> {
+/// `%XX` decoded; `None` when the result is not UTF-8. A `%` that starts no escape stays.
+pub fn percent_decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let hex = |i: usize| b.get(i).and_then(|c| (*c as char).to_digit(16));
     let mut out = Vec::with_capacity(b.len());

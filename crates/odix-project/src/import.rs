@@ -37,11 +37,17 @@ pub struct ImportOptions {
     /// Lay the entries out in lines, as [`layout::format`] does. Newer versions of the source are
     /// laid out the same way when they are compared. Only for HTML that isn't compact.
     pub format: bool,
+    /// Keep the anchors of redirects like `@@@LINK=word#anchor`. Without this they lead to the
+    /// word's entries, and so do those of newer versions of the source.
+    pub link_anchors: bool,
 }
+
+/// The name in an import's options under which it is noted that anchors were left out.
+pub(crate) const LINK_ANCHORS: &str = "link_anchors";
 
 impl Default for ImportOptions {
     fn default() -> ImportOptions {
-        ImportOptions { expand_compact: false, find_shared: true, format: false }
+        ImportOptions { expand_compact: false, find_shared: true, format: false, link_anchors: true }
     }
 }
 
@@ -49,6 +55,9 @@ impl Default for ImportOptions {
 pub struct ImportReport {
     pub entries: usize,
     pub redirects: usize,
+    /// Redirects to a place in an entry, and those whose anchor was left out.
+    pub anchors: usize,
+    pub anchors_ignored: usize,
     /// The template files written.
     pub templates: Vec<String>,
     /// What was packed into `packages/`; `None` when the source has no media.
@@ -76,14 +85,19 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
     let mut rep = ImportReport { warnings, ..Default::default() };
     let was_given = given.is_some();
     let given = given.or_else(|| (!opts.find_shared).then(Templates::default));
-    let o = Options { expand_compact: opts.expand_compact, given_templates: given, ..Default::default() };
+    let mut o = Options { expand_compact: opts.expand_compact, given_templates: given, link_anchors: opts.link_anchors, casefold_from_source: true, ..Default::default() };
+    if let Some(s) = &settings {
+        (o.casefold_from_source, o.casefold, o.strip_marks, o.strip_chars) = (false, s.casefold, s.strip_marks, s.strip_chars.clone());
+    }
     let user = Some(first.with_extension("user")).filter(|p| p.is_dir()).inspect(|p| found.push(p.clone()));
     rep.found = found;
 
     let project = in_new_folder(folder, |folder| {
         let lock = lock(folder)?;
         let src = &*src;
-        let mut prepared = prepare(src, &o, &folder.join(".work").join("import.tmp"), &mut Report::default(), job)?;
+        let mut read = Report::default();
+        let mut prepared = prepare(src, &o, &folder.join(".work").join("import.tmp"), &mut read, job)?;
+        (rep.anchors, rep.anchors_ignored) = (prepared.anchors.len(), read.anchors_ignored);
 
         let mut m = Manifest::new(&as_file_name(&stem), &stem);
         let d = &mut m.dictionary;
@@ -117,6 +131,9 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
             if !opts.find_shared && !was_given {
                 options.insert("find_shared".into(), false.into());
             }
+            if !opts.link_anchors {
+                options.insert(LINK_ANCHORS.into(), false.into());
+            }
             if format {
                 options.insert(layout::OPTION.into(), layout::LAYOUT.into());
             }
@@ -131,7 +148,7 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
             for (i, link) in prepared.links.iter().enumerate() {
                 meter.add(1)?;
                 match link {
-                    Some(Link::Headword(target)) => bulk.redirect(src.key(i), target)?,
+                    Some(Link::Headword(target)) => bulk.redirect(src.key(i), target, prepared.anchors.get(&i).map(String::as_str))?,
                     // Only a source made in memory has these.
                     Some(Link::Record(_)) => return Err(Error::Invalid(format!("{:?} is an alias, which can't be imported", src.key(i)))),
                     None => {

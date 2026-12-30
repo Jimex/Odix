@@ -89,7 +89,7 @@ fn content(p: &Project, sorted: bool) -> Content {
         words.values_mut().for_each(|v| v.sort());
     }
     p.db().for_each_redirect(&mut |r| {
-        redirects.insert((r.key, format!("{:?}", r.target)));
+        redirects.insert((r.key, format!("{:?}{}", r.target, r.anchor.map_or(String::new(), |a| format!(" #{a}")))));
         Ok(())
     }).unwrap();
     (words, redirects)
@@ -270,7 +270,7 @@ fn an_order_changed_by_the_source_is_followed() {
 
 fn random_source(rng: &mut StdRng, n: usize) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = (0..n).map(|_| (format!("w{}", rng.gen_range(0..n / 2)), format!("text {}", rng.gen_range(0..n * 4)))).collect();
-    v.extend((0..n / 5).map(|i| (format!("r{}", i % (n / 7)), format!("@w{}", rng.gen_range(0..n)))));
+    v.extend((0..n / 5).map(|i| (format!("r{}", i % (n / 7)), format!("@w{}{}", rng.gen_range(0..n), ["", "", "#a", "#b"][rng.gen_range(0..4)]))));
     v
 }
 
@@ -624,7 +624,7 @@ fn to_format_1(c: &rusqlite::Connection) {
         "PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON; BEGIN;
          CREATE TABLE old (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, options TEXT NOT NULL, source_note TEXT NOT NULL, body_rules TEXT NOT NULL, tool TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
          INSERT INTO old SELECT id, kind, '{\"expand_compact\":false}', source_note, body_rules, tool, at FROM import;
-         DROP TABLE import; ALTER TABLE old RENAME TO import; DROP TABLE moved_entry; DROP TABLE markup_move; PRAGMA user_version = 1; COMMIT;",
+         DROP TABLE import; ALTER TABLE old RENAME TO import; DROP TABLE moved_entry; DROP TABLE markup_move; ALTER TABLE redirect DROP COLUMN anchor; PRAGMA user_version = 1; COMMIT;",
     )
     .unwrap();
 }
@@ -654,7 +654,7 @@ fn a_project_of_format_1() {
     let kept = snapshot::list(&dir.join("p")).unwrap();
     assert!(kept.len() == 1 && kept[0].kept);
     let copy = dir.join("p/backups").join(&kept[0].name).join("project.db");
-    assert_eq!((version(dir.sqlite()), version(rusqlite::Connection::open(&copy).unwrap())), (3, 1));
+    assert_eq!((version(dir.sqlite()), version(rusqlite::Connection::open(&copy).unwrap())), (4, 1));
     build(&path, "b2");
     assert_eq!(std::fs::read(dir.join("b1/v1.odix")).unwrap(), std::fs::read(dir.join("b2/v1.odix")).unwrap());
     let schema = |c: &rusqlite::Connection| c.prepare("SELECT name, type, pk, \"notnull\" FROM pragma_table_info('import')").unwrap().query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))).unwrap().map(Result::unwrap).collect::<Vec<_>>();
@@ -666,7 +666,7 @@ fn a_project_of_format_1() {
     run(&mut p, &dir, "v2.txt", NEWER);
     assert_ne!(content(&p, false), start);
     p.restore(&kept[0].name, &NoJob).unwrap();
-    assert_eq!((content(&p, false), version(dir.sqlite())), (start.clone(), 3));
+    assert_eq!((content(&p, false), version(dir.sqlite())), (start.clone(), 4));
     run(&mut p, &dir, "v2.txt", NEWER);
     drop(p);
     // A damaged one is replaced by the old copy, which is changed again.
@@ -674,7 +674,7 @@ fn a_project_of_format_1() {
     snapshot::recover(&path, &kept[0].name).unwrap();
     assert_eq!(version(dir.sqlite()), 1);
     let p = Project::open(&path, Mode::Write).unwrap();
-    assert_eq!((content(&p, false), version(dir.sqlite())), (start, 3));
+    assert_eq!((content(&p, false), version(dir.sqlite())), (start, 4));
 }
 
 /// META `source` says where the dictionary came from, whatever was added to it.
@@ -724,7 +724,7 @@ fn an_odix_file_as_the_source() {
         let mut source = random_source(&mut rng, 60);
         // Every redirect leads to an entry: the file has no others.
         let words: BTreeSet<String> = source.iter().filter(|(_, t)| !t.starts_with('@')).map(|(k, _)| k.clone()).collect();
-        source.retain(|(_, t)| t.strip_prefix('@').is_none_or(|t| words.contains(t)));
+        source.retain(|(_, t)| t.strip_prefix('@').is_none_or(|t| words.contains(t.split('#').next().unwrap())));
         shared(&dir, "v1.txt", &as_refs(&source));
         to_odix(&dir, "v1");
         let mut p = new_project(&dir, "v1.txt");
@@ -1553,4 +1553,118 @@ fn a_compact_dictionary_after_a_move() {
     write(&dir, &[("e.jsonl", &format!(r#"{{"op": "replace", "headword": "ant", "index": 0, "html": "<hr><b>uno</b>", "base_hash": "{ant}"}}"#))]);
     let c = comparison(&p, &dir, "e.jsonl", Relation::Own);
     assert_eq!((listed(&c), c.items()[0].reason, c.text(&c.items()[0]).unwrap().as_deref()), (vec!["ant Conflict Keep".to_owned()], Some(Reason::BothChanged), Some("<b>uno</b>")));
+}
+
+/// Every redirect as `key → target#anchor`.
+fn leads(p: &Project) -> Vec<String> {
+    let mut v = Vec::new();
+    p.db().for_each_redirect(&mut |r| {
+        let Target::Headword(t) = r.target else { panic!("{}", r.key) };
+        v.push(format!("{} → {t}{}", r.key, r.anchor.map_or(String::new(), |a| format!("#{a}"))));
+        Ok(())
+    }).unwrap();
+    v.sort();
+    v
+}
+
+fn redirect_items(c: &Comparison) -> Vec<String> {
+    c.redirects.iter().map(|r| format!("{} → {} {:?} {:?}", r.key, r.leads_to(), r.group, r.choice)).collect()
+}
+
+const PLACES: &[(&str, &str)] = &[("test", "<p id=\"a\">1</p><p id=\"b\">2</p>"), ("dog", "barks"), ("one", "@test#a"), ("two", "@test#b"), ("hound", "@dog")];
+
+#[test]
+fn anchors_of_a_newer_version() {
+    let dir = Dir::new();
+    plain(&dir, "v1.txt", PLACES);
+    let mut p = new_project(&dir, "v1.txt");
+    let c = comparison(&p, &dir, "v1.txt", NEWER);
+    assert_eq!((c.redirects.len(), c.same_redirects), (0, 3));
+    assert_eq!(updated(&mut p, &c).number, None);
+    // Another place is a conflict, as another target is; taking it changes the place only.
+    plain(&dir, "v2.txt", &[PLACES[0], PLACES[1], ("one", "@test#b"), PLACES[3], ("hound", "@dog"), ("new", "@test#a")]);
+    let mut c = comparison(&p, &dir, "v2.txt", NEWER);
+    assert_eq!(redirect_items(&c), ["one → test#b Conflict Keep", "new → test#a New Take"]);
+    assert_eq!((c.redirect(&c.redirects[0]), c.redirect_anchor(&c.redirects[0])), (Some(&Target::Headword("test".into())), Some("a")));
+    c.redirects[0].choice = Choice::Take;
+    updated(&mut p, &c);
+    assert_eq!(leads(&p), ["hound → dog", "new → test#a", "one → test#b", "two → test#b"]);
+    assert_eq!(run(&mut p, &dir, "v2.txt", NEWER).number, None);
+    p.db_mut().undo().unwrap();
+    assert_eq!(leads(&p), ["hound → dog", "one → test#a", "two → test#b"]);
+}
+
+/// A project made when `word#anchor` was taken for a word gets the places from the same source.
+#[test]
+fn redirects_imported_before_anchors() {
+    let dir = Dir::new();
+    plain(&dir, "v1.txt", PLACES);
+    drop(new_project(&dir, "v1.txt"));
+    dir.sqlite().execute_batch("UPDATE redirect SET target = target || '#' || anchor, anchor = NULL WHERE anchor IS NOT NULL").unwrap();
+    let mut p = Project::open(&dir.join("p/v1.odixproj"), Mode::Write).unwrap();
+    assert_eq!(leads(&p), ["hound → dog", "one → test#a", "two → test#b"]);
+    let c = comparison(&p, &dir, "v1.txt", NEWER);
+    assert_eq!(redirect_items(&c), ["one → test#a ChangedInSource Take", "two → test#b ChangedInSource Take"]);
+    assert!(updated(&mut p, &c).number.is_some());
+    let mut anchors = Vec::new();
+    p.db().for_each_redirect(&mut |r| { anchors.push((r.key, r.anchor)); Ok(()) }).unwrap();
+    assert_eq!(anchors.iter().map(|(k, a)| (k.as_str(), a.as_deref())).collect::<Vec<_>>(), [("one", Some("a")), ("two", Some("b")), ("hound", None)]);
+    assert_eq!(run(&mut p, &dir, "v1.txt", NEWER).number, None);
+}
+
+#[test]
+fn anchors_of_files_and_patches() {
+    let dir = Dir::new();
+    plain(&dir, "v1.txt", PLACES);
+    let mut p = new_project(&dir, "v1.txt");
+    let file = build(&p, &dir, "b1");
+    assert_eq!(Odix::open(&file).unwrap().anchor_count(), 2);
+    let own = |p: &Project| redirect_items(&compare(p, std::slice::from_ref(&file), Relation::Own, &NoJob).unwrap());
+    assert_eq!(own(&p), [""; 0]);
+    write(&dir, &[("e.jsonl", concat!(
+        r#"{"op": "redirect", "key": "one", "target": "test"}"#, "\n",
+        r#"{"op": "redirect", "key": "two", "target": "test", "anchor": "a"}"#, "\n",
+        r#"{"op": "redirect", "key": "three", "target": "test", "anchor": "b"}"#, "\n"))]);
+    let c = comparison(&p, &dir, "e.jsonl", Relation::Own);
+    assert_eq!(redirect_items(&c), ["two → test#a ChangedInSource Take", "three → test#b New Take"]);
+    updated(&mut p, &c);
+    assert_eq!(leads(&p), ["hound → dog", "one → test#a", "three → test#b", "two → test#a"]);
+    assert_eq!(run(&mut p, &dir, "e.jsonl", Relation::Own).number, None);
+
+    // A file from before anchors, or merged by a program that doesn't know them, takes none away.
+    let o = Options { link_anchors: false, ..Default::default() };
+    let old = convert_source(&TextSource::open(&[dir.join("v1.txt")], Default::default()).unwrap(), "old", &ResourcePlan::Keep(vec![]), &dir.join("o"), &o).unwrap().odix_path;
+    let c = compare(&p, &[old], OTHER, &NoJob).unwrap();
+    assert_eq!(redirect_items(&c), [""; 0]);
+}
+
+#[test]
+fn renaming_a_headword_keeps_the_anchors() {
+    let dir = Dir::new();
+    plain(&dir, "v1.txt", PLACES);
+    let mut p = new_project(&dir, "v1.txt");
+    let test = uid(&p, "test", 0);
+    p.rename("rename", &[(test, "exam".into())], odix_project::bulk::Links::Follow, &NoJob).unwrap();
+    assert_eq!(leads(&p), ["hound → dog", "one → exam#a", "two → exam#b"]);
+}
+
+/// Without its word, `word#anchor` can't be taken apart in the newer version. It is still the same.
+#[test]
+fn an_anchor_whose_word_is_gone_from_the_source() {
+    let dir = Dir::new();
+    plain(&dir, "v1.txt", PLACES);
+    let mut p = new_project(&dir, "v1.txt");
+    plain(&dir, "v2.txt", &PLACES[1..]);
+    let c = comparison(&p, &dir, "v2.txt", NEWER);
+    assert_eq!((redirect_items(&c), c.same_redirects), (vec![], 3));
+    let before = leads(&p);
+    updated(&mut p, &c);
+    assert_eq!(leads(&p), before);
+    // And when the project has no such word either.
+    let test = uid(&p, "test", 0);
+    p.db_mut().apply("mine", &[Edit::DeleteEntry { uid: test }]).unwrap();
+    assert_eq!(redirect_items(&comparison(&p, &dir, "v2.txt", NEWER)), [""; 0]);
+    // A word that is spelled like that is another one.
+    plain(&dir, "v3.txt", &[PLACES[1], ("test#a", "a word"), ("one", "@test#a")]);
+    assert_eq!(redirect_items(&comparison(&p, &dir, "v3.txt", NEWER)), ["one → test#a Conflict Keep"]);
 }

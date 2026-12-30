@@ -92,7 +92,7 @@ SQLite, one database for each project. `application_id` marks the file and `user
 
 ```sql
 PRAGMA application_id = 0x4F445850;  -- "ODXP"
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 
 -- project_id, revision, modified, key_rules, body_rules
 CREATE TABLE info (
@@ -130,6 +130,7 @@ CREATE TABLE redirect (
   target_uid BLOB REFERENCES entry (uid),-- or this entry alone
   updated_at INTEGER NOT NULL,
   deleted_at INTEGER,
+  anchor     TEXT,                       -- the id of an element there, see "Anchors"
   CHECK ((target IS NULL) <> (target_uid IS NULL))
 ) STRICT;
 CREATE INDEX redirect_key ON redirect (norm_key) WHERE deleted_at IS NULL;
@@ -212,6 +213,15 @@ CREATE TABLE moved_entry (               -- the hashes of a text before and afte
 - **A redirect by headword** is what `@@@LINK=` means: it leads to every entry of that headword, also ones added later. **A redirect to one entry** is for headwords that several entries share, and follows its entry when it is renamed.
 - **New headwords and redirect keys** may not be blank or contain control characters such as line breaks. Imported ones are kept as they are and reported by the check.
 - **A redirect that leads nowhere is kept** and reported by the check. `convert` drops these, but an author has to see one to repair it.
+
+### Anchors
+
+`redirect.anchor` is the place in the entry a redirect leads to, for `@@@LINK=word#anchor`: the `id` of an element, without the `#`. NULL means the start of the entry. `target` is always the whole word, so a `#` in it belongs to the headword.
+
+- **An import** takes a target apart by the rule of `convert`: only when nothing has all of it as its key and something has the part before the `#`. With `--link-anchors ignore` the anchors are left out, and the import notes `"link_anchors": false`. Newer versions of that source are then read without anchors too.
+- **An edit** changes the anchor on its own. A new key or target leaves it, and so does renaming the headword it leads to.
+- **An anchor** may not be empty, have spaces around it or contain control characters.
+- **Databases before format 4** have no such column. They are read and built as if no redirect had an anchor, and get the column when they are opened for writing. Their redirects to `word#anchor` lead nowhere, since that was taken for a word. Importing the same source again as a newer version offers the word and the anchor instead, as a change that is preselected.
 
 ### Order
 
@@ -412,12 +422,13 @@ Templates are found once, here, and are then the author's. A later build doesn't
 
 Compact HTML keeps its markers and style table unless the import is told to expand them.
 
-Two more things can be chosen:
+Three more things can be chosen:
 
 - **Not looking for shared markup.** Entries then keep all of theirs, and no templates are made. Source text that comes with a `.templates` folder keeps those either way. The import notes `"find_shared": false`. A newer version is compared as [below](#the-shared-markup), which finds out by itself that nothing was cut off.
 - **[Laying out](#layout-and-minifying) the entries' HTML.**
+- **Leaving out the [anchors](#anchors) of redirects.**
 
-With either, a build isn't what `convert` makes of the same source.
+With any of them, a build isn't what `convert` makes of the same source.
 
 A failed or cancelled import leaves no project behind.
 
@@ -458,13 +469,14 @@ An entry without an origin in this source is only looked at in step 1, by its pr
 - **A source with the same text as an entry the author wrote** doesn't make that entry its own.
 - **Added beside a conflict,** the new entry belongs to the source from then on, and the author's doesn't.
 
-Redirects have no origins. The source's are compared as pairs of key and target: one the project has is the same, one the author deleted stays deleted, and one whose key leads elsewhere here is a conflict. Others are added; after a part of a dictionary was taken, only those that lead to an entry the project has.
+Redirects have no origins. The source's are compared by key, target and anchor: one the project has is the same, one the author deleted stays deleted, and one whose key leads elsewhere here, also to another place in the same entry, is a conflict. Others are added; after a part of a dictionary was taken, only those that lead to an entry the project has.
 
 ### `.odix` files
 
 An `.odix` file holds its entries without the shared markup, and says what that is; so it compares like the source it was converted from.
 
 - It knows only where a redirect ends. A redirect of the project that goes there by way of others is the same.
+- A redirect without an anchor in the file is the same as one with an anchor here, because older programs that merge edits into a file leave the anchors out.
 - A redirect to one of several entries with the same headword leads to the headword here, with a warning. Pages are left out, with a warning.
 - **A file that was built minified** is compared with what the project's texts are when they are minified. A text taken from it is stored as it is there, without the layout. If markup was moved into the templates since, its entries may look changed.
 - **The project's own file** has no base: it doesn't say from which build it comes, or who changed what. So every text that differs is a conflict, and an entry it doesn't have is kept. One that the author only renamed is recognised by its text. Its media aren't looked at, since they came from the project.
@@ -477,7 +489,7 @@ A patch is JSON Lines, as `odix-cli merge` reads and DictTango exports it. Its c
 - **A `base_hash` of a minified build** is recognised too, for entries that weren't changed or deleted since. The new text is stored without the layout, as the patch has it.
 - **Without it,** as for edits of an MDX file, a text that differs is a conflict. Notes are added, since they overwrite nothing.
 - A new text loses the project's header and footer when it has them.
-- `redirect` adds a redirect. `unlink` is a conflict, because nothing says what the redirect was. Deleting a headword deletes its redirects too.
+- `redirect` adds a redirect. With an `anchor`, one that leads to the same word already gets the new place; without, any place is the same. `unlink` is a conflict, because nothing says what the redirect was. Deleting a headword deletes its redirects too.
 - A change whose headword isn't in the project is listed and left out.
 - Patches hold HTML, so they don't fit a project in Markdown or text. DictTango's other export of edits, `.json`, is refused.
 
@@ -636,7 +648,7 @@ Each publication is a new folder in the chosen one, `example-english 2026-12-29`
 ## Commands
 
 ```text
-odix-cli project import <x.mdx | source.txt…> <folder> [--expand-compact] [--no-templates] [--format]
+odix-cli project import <x.mdx | source.txt…> <folder> [--expand-compact] [--no-templates] [--format] [--link-anchors keep|ignore]
 odix-cli project update <x.odixproj> <x.mdx | x.odix | source.txt…> (--newer[=import] | --other) [--dry-run] [--json]
     [--conflicts keep|take|beside] [--gone keep|delete] [--no-media] [--review]
 odix-cli project update <x.odixproj> <patch.jsonl… | own.odix> [the same options]
@@ -656,7 +668,7 @@ odix-cli solution build <x.odixsln> [--profile release]
 - libraries that can't be used, and items of `only` that match nothing
 - blank headwords and keys, and ones with control characters
 
-Two things are only mentioned: links to words that no entry and no redirect has, because many dictionaries have them, and stale keys, because they don't change what is built. Links in HTML and Markdown count, also those in templates and compact styles, unless a placeholder is in them.
+Three things are only mentioned: links to words that no entry and no redirect has, because many dictionaries have them, redirects whose anchor isn't in their entry, because a script may make the element, and stale keys, because they don't change what is built. Links in HTML and Markdown count, also those in templates and compact styles, unless a placeholder is in them.
 
 `solution build` is "Build All" of a [Solution](#solutions). `--profile` replaces the profile the Solution names, for this run. It names each project, prints what `project build` prints for it, and fails when a project was not built, or when none is marked.
 

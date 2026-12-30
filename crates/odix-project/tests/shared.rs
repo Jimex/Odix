@@ -443,9 +443,11 @@ fn a_database_of_format_2() {
     let mut p = project(&dir, &["<div>one</div>", "<div>two</div>"]);
     p.db_mut().apply("add", &[add(a, "a", "<div>a</div>")]).unwrap();
     drop(p);
-    let schema = |c: &rusqlite::Connection| -> BTreeMap<String, Option<String>> { c.prepare("SELECT name, sql FROM sqlite_schema").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect() };
+    // Without comments and white space, which a column that was added doesn't have as the others do.
+    let bare = |sql: Option<String>| sql.map(|s| s.lines().flat_map(|l| l.split("--").next()).collect::<String>().split_whitespace().collect::<String>());
+    let schema = |c: &rusqlite::Connection| -> BTreeMap<String, Option<String>> { c.prepare("SELECT name, sql FROM sqlite_schema").unwrap().query_map([], |r| Ok((r.get(0)?, bare(r.get(1)?)))).unwrap().map(Result::unwrap).collect() };
     let new = schema(&dir.sqlite());
-    dir.sqlite().execute_batch("DROP TABLE moved_entry; DROP TABLE markup_move; PRAGMA user_version = 2;").unwrap();
+    dir.sqlite().execute_batch("DROP TABLE moved_entry; DROP TABLE markup_move; ALTER TABLE redirect DROP COLUMN anchor; PRAGMA user_version = 2;").unwrap();
     // It is read, searched and built as it is.
     let p = dir.open(Mode::Read).unwrap();
     assert_eq!(find(&p, &NoJob).unwrap().parts.len(), 1);

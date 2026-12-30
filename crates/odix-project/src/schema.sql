@@ -1,5 +1,5 @@
 PRAGMA application_id = 0x4F445850;  -- "ODXP"
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 
 -- project_id, revision, modified, key_rules, body_rules
 CREATE TABLE info (
@@ -37,6 +37,7 @@ CREATE TABLE redirect (
   target_uid BLOB REFERENCES entry (uid),-- or this entry alone
   updated_at INTEGER NOT NULL,
   deleted_at INTEGER,
+  anchor     TEXT,                       -- the id of an element there, see "Anchors"
   CHECK ((target IS NULL) <> (target_uid IS NULL))
 ) STRICT;
 CREATE INDEX redirect_key ON redirect (norm_key) WHERE deleted_at IS NULL;

@@ -1,13 +1,14 @@
 //! Looking for what an author has to repair: `odix-cli project check`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use odix_core::render::{expand_compact, styles_from_meta};
 use odix_core::resource::resource_path;
 use odix_core::{ContentType, Templates};
 use odix_tools::convert::{resolve_links, Link, Source};
 use odix_tools::job::{Job, Meter, Phase};
-use odix_tools::{links, templates};
+use odix_tools::{anchors, links, templates};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::build::templates_of;
@@ -77,6 +78,10 @@ pub struct Check {
     /// Links to words that nothing has, by word. Links lead nowhere in many dictionaries, so they
     /// aren't counted as problems.
     pub dead_links: Vec<DeadLink>,
+    /// Redirects whose anchor is in none of the entries they lead to, as `key → target#anchor`; they
+    /// open the entry at its start. A script may still make the element, so they aren't counted as
+    /// problems.
+    pub missing_anchors: Vec<String>,
     /// The keys or hashes were made by other rules than the manifest's. This doesn't change what
     /// is built, and opening the project for writing puts it right, so it isn't a problem.
     pub stale: bool,
@@ -147,11 +152,14 @@ pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, media: 
     let mut out = Check { stale, missing_sources: media.missing_sources, library_problems: media.library_problems, ..Default::default() };
     let names = media.names;
     let links = src.all_links();
-    let found = resolve_links(&|i| src.key(i), &links, &rules, job)?;
-    let name = |&i: &usize| match &links[i] {
-        Some(Link::Record(r)) => format!("{} → {}", src.key(i), src.key(*r)),
-        Some(Link::Headword(h)) => format!("{} → {h}", src.key(i)),
-        None => src.key(i).to_owned(),
+    let found = resolve_links(&|i| src.key(i), &links, &src.anchors, &rules, job)?;
+    let name = |&i: &usize| {
+        let place = src.anchors.get(&i).map_or(String::new(), |a| format!("#{a}"));
+        match &links[i] {
+            Some(Link::Record(r)) => format!("{} → {}{place}", src.key(i), src.key(*r)),
+            Some(Link::Headword(h)) => format!("{} → {h}{place}", src.key(i)),
+            None => src.key(i).to_owned(),
+        }
     };
     out.nowhere = found.nowhere.iter().map(name).chain(src.to_deleted.iter().cloned()).collect();
     out.circles = found.loops.iter().map(name).collect();
@@ -193,13 +201,27 @@ pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, media: 
                 search(&links::rewrite(s), &|| format!("compact style {n}"));
             }
         }
+        // The places that redirects lead to, by entry: redirect and anchor.
+        let mut places: HashMap<usize, Vec<(usize, &str)>> = HashMap::new();
+        found.anchors.iter().filter(|a| src.key(a.0) != src.key(a.1)).for_each(|&(r, e, via)| places.entry(e).or_default().push((r, &src.anchors[&via])));
+        let mut lost: BTreeSet<usize> = places.values().flatten().map(|p| p.0).collect();
+        let styles = styles_from_meta(&d.compact_styles);
         let mut meter = Meter::new(job, Phase::Read, Some(out.entries as u64))?;
         src.for_each_text(&mut |i, text| {
             meter.add(1)?;
+            if let Some(p) = places.get(&i) {
+                let whole = format!("{}{text}{}", shared.entry_header, shared.entry_footer);
+                let whole = if styles.is_empty() { whole } else { expand_compact(&whole, &styles) };
+                let wanted: Vec<&str> = p.iter().map(|p| p.1).collect();
+                for (_, (redirect, _)) in anchors::found_in(&whole, &wanted).into_iter().zip(p).filter(|f| f.0) {
+                    lost.remove(redirect);
+                }
+            }
             search(&text, &|| src.key(i).to_owned());
             Ok(())
         })?;
         meter.finish();
+        out.missing_anchors = lost.iter().map(name).collect();
     }
     out.dead_links = dead.into_values().collect();
     out.missing_media = missing.into_values().collect();

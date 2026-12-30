@@ -11,7 +11,7 @@ use odix_core::{ContentType, NormProfile};
 use odix_tools::convert::{head_tags, page_head_keys, prepare, Options, Record, Report, Source};
 use odix_tools::job::{check, Job};
 use odix_tools::links;
-use odix_tools::merge::{read_changes, Change};
+use odix_tools::merge::{check_anchor, read_changes, Change};
 
 use super::{content_name, line_of, links_rewritten, moved_cuts, newest_of, temporary_file, About, Choice, Comparison, Cutter, Group, Item, Reason, RedirectItem, SourceTexts};
 use crate::db::{Compared, ComparedRedirect, Cut, Move, Target};
@@ -399,11 +399,14 @@ impl<'a> Model<'a> {
                     }
                 }
             }
-            Change::Redirect { key, target } => {
+            Change::Redirect { key, target, anchor } => {
+                if let Some(a) = anchor {
+                    check_anchor(a)?;
+                }
                 if self.find(target).is_empty() {
                     self.not_found.push(format!("redirect {key:?} → {target:?}"));
                 } else {
-                    self.redirect(key, target);
+                    self.redirect(key, target, anchor.as_deref());
                 }
             }
             Change::Unlink { key } => {
@@ -415,13 +418,20 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    fn redirect(&mut self, key: &str, target: &str) {
+    fn redirect(&mut self, key: &str, target: &str, anchor: Option<&str>) {
         let leads = |r: &&ComparedRedirect| match &r.target {
             Target::Headword(h) => h == target,
             Target::Entry(u) => self.live.get(target).into_iter().flatten().any(|e| self.entries[*e as usize].uid == *u),
         };
-        let before: Vec<bool> = self.by_key.get(key).into_iter().flatten().map(|&i| &self.redirects[i]).filter(leads).map(|r| r.deleted).collect();
-        if self.items.iter().any(|i| !i.deletes && i.key == key && i.target == target) {
+        // A change that names no place is content with any.
+        let there = |r: &&ComparedRedirect| anchor.is_none() || r.anchor.as_deref() == anchor;
+        let all = || self.by_key.get(key).into_iter().flatten().map(|&i| &self.redirects[i]).filter(leads);
+        let before: Vec<bool> = all().filter(there).map(|r| r.deleted).collect();
+        let elsewhere = self.by_key.get(key).into_iter().flatten().copied().find(|&i| Some(&self.redirects[i]).filter(leads).is_some_and(|r| !r.deleted));
+        if let Some(i) = self.items.iter_mut().find(|i| !i.deletes && i.key == key && i.target == target) {
+            if anchor.is_some() {
+                i.anchor = anchor.map(str::to_owned);
+            }
             return;
         }
         if before.contains(&false) {
@@ -430,8 +440,14 @@ impl<'a> Model<'a> {
             self.same_redirects += 1;
             return;
         }
-        let (group, choice) = if before.is_empty() { (Group::New, Choice::Take) } else { (Group::DeletedHere, Choice::Keep) };
-        self.items.push(RedirectItem { key: key.into(), target: target.into(), group, choice, deletes: false, mine: None });
+        // The patch may have taken it away before.
+        self.items.retain(|i| !(i.deletes && i.mine.is_some() && i.mine == elsewhere));
+        let (group, choice, mine) = match elsewhere {
+            Some(_) => (Group::ChangedInSource, Choice::Take, elsewhere),
+            None if before.is_empty() => (Group::New, Choice::Take, None),
+            None => (Group::DeletedHere, Choice::Keep, None),
+        };
+        self.items.push(RedirectItem { key: key.into(), target: target.into(), anchor: anchor.map(str::to_owned), group, choice, deletes: false, mine, same_target: mine.is_some() });
     }
 
     /// Takes the redirects with this key away; false when there never were any. `sure`: with the
@@ -458,7 +474,7 @@ impl<'a> Model<'a> {
                 Target::Entry(u) => self.entries.iter().find(|e| e.uid == *u).map_or(String::new(), |e| e.headword.clone()),
             };
             let (group, choice) = if sure { (Group::Gone, Choice::Delete) } else { (Group::Conflict, Choice::Keep) };
-            self.items.push(RedirectItem { key: r.key.clone(), target, group, choice, deletes: true, mine: Some(i) });
+            self.items.push(RedirectItem { key: r.key.clone(), target, anchor: r.anchor.clone(), group, choice, deletes: true, mine: Some(i), same_target: true });
         }
         known
     }
@@ -561,7 +577,7 @@ pub(super) fn compare(p: &Project, files: &[PathBuf], job: &dyn Job) -> Result<C
     let prepared = prepare(&texts, &o, &temporary_file(p.folder())?, &mut Report::default(), job)?;
     let note = serde_json::json!({ "files": hashed.iter().map(|f| &f.name).collect::<Vec<_>>() });
     let source = SourceTexts { earlier: Vec::new(), hashes: texts.of.iter().map(|(_, t)| db.rules().hash(t)).collect(), cut: Cutter { bare: true, tags: Some(Default::default()), ..Default::default() }, prepared, keys: texts.of.iter().map(|(k, _)| k.as_str().into()).collect() };
-    let mut c = Comparison::new(p, files, (entries, redirects, moves), source, About { kind: "patch", files: hashed, note, noted: Cut::default(), styles: None });
+    let mut c = Comparison::new(p, files, (entries, redirects, moves), source, About { kind: "patch", files: hashed, note, noted: Cut::default(), styles: None, ignored_anchors: false });
     (c.own, c.imported_before, c.redirects, c.same_redirects, c.not_found) = (true, imported_before, items, same_redirects, not_found);
 
     // Entries that a new one can't be: those the patch is known to change, which leaves out what it

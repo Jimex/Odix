@@ -47,6 +47,12 @@ pub fn run(a: Args) -> Result<()> {
     if let Some((d, n, size)) = &r.user_dir {
         println!("  {}  ({n} user data items, {})", d.display(), mb(*size));
     }
+    if r.anchors > 0 {
+        println!("  {} redirects lead to a place in their entry, written as word#anchor", r.anchors);
+    }
+    if !r.anchors_lost.is_empty() {
+        println!("  {} redirects are written without their anchor, because word#anchor is a key of its own: {:?}", r.anchors_lost.len(), &r.anchors_lost[..r.anchors_lost.len().min(5)]);
+    }
     if !r.unsafe_bodies.is_empty() {
         println!("  {} entries had a line holding only </>, written as &lt;/&gt;: {:?}", r.unsafe_bodies.len(), &r.unsafe_bodies[..r.unsafe_bodies.len().min(5)]);
     }

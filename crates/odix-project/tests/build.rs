@@ -412,3 +412,20 @@ fn entries_without_a_key_do_not_stop_a_checked_build() {
     let r = try_build(&dir, NAME, "release", &NoJob).unwrap();
     assert_eq!((r.report.entries, r.report.verify.unwrap().lookup_failures), (2, 1));
 }
+
+#[test]
+fn anchors_build_as_convert_makes_them() {
+    let dir = Dir::new();
+    let entries = [("Test", "<p id=\"a\">1</p>"), ("test", "<p id=\"b\">2</p>"), ("c#", "x"), ("one", "@@@LINK=test#a"), ("ONE", "@@@LINK=Test#b"), ("two", "@@@LINK=one"), ("three", "@@@LINK=one#b"), ("sharp", "@@@LINK=C#"), ("lost", "@@@LINK=nowhere#a"), ("te-st#a", "@@@LINK=te-st#a")];
+    let text: String = entries.iter().map(|(k, t)| format!("{k}\r\n{t}\r\n</>\r\n")).collect();
+    for (n, meta) in [r#""casefold": "full""#, r#""casefold": "none""#, r#""casefold": "full", "strip_chars": ["-"]"#].iter().enumerate() {
+        let d = dir.join(n.to_string());
+        write(&d, &[("s/x.txt", &text), ("s/x.meta.json", &format!("{{\"title\": \"T\", \"content\": \"html\", {meta}}}"))]);
+        let s = SourceMeta::read(&d.join("s/x.meta.json")).unwrap();
+        let sources = [d.join("s/x.txt")];
+        let src = TextSource::open(&sources, s.to_header()).unwrap();
+        same_as_convert(&d, &sources, &src, false, Options { casefold: s.casefold, strip_chars: s.strip_chars, ..Default::default() });
+        let o = Odix::open(&current(&d.join("p"), "release").unwrap().unwrap().odix).unwrap();
+        assert!(o.anchor_count() > 0);
+    }
+}

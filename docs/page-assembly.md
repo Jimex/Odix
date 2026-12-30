@@ -95,6 +95,17 @@ The event has one definition, in the core. `odix_entries_event(ids, len, script)
 
 Use one of them for each lookup. A page from `odix_page` already has the first.
 
+## Redirects to a place in an entry
+
+`odix_anchor(d, query, id)` gives the place in an entry that a lookup leads to, for a redirect such as `@@@LINK=test#part2`: the `id` of an element, or "" for the entry's start. `query` is the word that was looked up, or the display headword of the row that was chosen.
+
+The core puts nothing in the page for it. After the page has loaded, and the scripts that wait for `odix:entries` have run, the application scrolls there itself:
+
+- With several entries, use the first in page order that has an anchor.
+- Look for the id as it is, then with `%XX` decoded.
+- When there is no such element, leave the page at its start.
+- Pass the anchor to the page's script as a JSON string. It comes from the dictionary, so never put it into HTML or a script unescaped.
+
 ## Resource paths
 
 `odix_resource_path` turns a requested link (`res://…`, `sound://…` or relative) into the path in the resource ZIP: without query and fragment, `%XX` decoded, in NFC. It refuses other schemes and paths with `..`.

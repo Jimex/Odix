@@ -3,6 +3,7 @@
 //! [`compare`] says what is different and changes nothing, and [`Project::update`] makes the changes
 //! chosen, as one step that can be undone.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +11,7 @@ use std::sync::Arc;
 
 use odix_core::render::{has_marker, Templates};
 use odix_core::{ContentType, NormProfile, Odix};
+use odix_tools::anchors::Anchors;
 use odix_tools::convert::{self, head_tags, page_head_keys, prepare, resolve_links, source_content, HeadTags, Link, Options, Prepared, Report, Source};
 use odix_tools::job::{check, Job, Meter, Phase};
 use odix_tools::{links, TempFile};
@@ -19,7 +21,7 @@ use uuid::Uuid;
 use crate::build::rename_patiently;
 use crate::db::{line_of, newest_of, Compared, ComparedRedirect, Cut, EntryStatus, Import, ImportFile, ImportInfo, Importing, Move, Ready, Target};
 use crate::error::{At, Error, Result};
-use crate::import::{cut_of, first_of, open_source, stem, Kind, Opened};
+use crate::import::{cut_of, first_of, open_source, stem, Kind, Opened, LINK_ANCHORS};
 use crate::manifest::{as_file_name, Resource, ResourceKind};
 use crate::layout;
 use crate::media::free_name;
@@ -133,12 +135,24 @@ impl Item {
     }
 }
 
+/// A word a redirect leads to, and the place there.
+type Lead = (String, Option<String>);
+type LeadRef<'a> = (&'a str, Option<&'a str>);
+
+fn with_anchor(word: &str, anchor: Option<&str>) -> String {
+    anchor.map_or_else(|| word.to_owned(), |a| format!("{word}#{a}"))
+}
+
 /// A redirect that the project doesn't have like this.
 #[derive(Clone, Debug)]
 pub struct RedirectItem {
     pub key: String,
     pub target: String,
-    /// New, deleted here, a conflict, or gone when a patch deletes it with its headword.
+    /// The place in the entry it leads to.
+    pub anchor: Option<String>,
+    /// New, deleted here, a conflict, or gone when a patch deletes it with its headword. Changed in
+    /// the source: a patch leads it to another place in the same entry, or the project has it from a
+    /// time when `word#anchor` was taken for a word.
     pub group: Group,
     /// Keep, take or beside; keep or delete where it `deletes`.
     pub choice: Choice,
@@ -146,9 +160,16 @@ pub struct RedirectItem {
     pub deletes: bool,
     /// The project's redirect with this key that taking the source's changes.
     mine: Option<usize>,
+    /// That one leads to this target already, and only the place is another.
+    same_target: bool,
 }
 
 impl RedirectItem {
+    /// What it leads to, with the place as in `@@@LINK=` text.
+    pub fn leads_to(&self) -> String {
+        with_anchor(&self.target, self.anchor.as_deref())
+    }
+
     /// Whether this can be chosen here.
     pub fn allows(&self, c: Choice) -> bool {
         match c {
@@ -215,6 +236,8 @@ struct About {
     noted: Cut,
     /// The source's compact styles, when its markers are kept.
     styles: Option<Styles>,
+    /// The anchors of its redirects are left out.
+    ignored_anchors: bool,
 }
 
 /// The source's records with the markup cut off.
@@ -414,7 +437,9 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
         warnings.push(format!("{single} redirects lead to only one of several entries with the same headword in the source; here they lead to all of them"));
     }
     let was_given = given.is_some();
-    let o = Options { expand_compact, given_templates: given, ..Default::default() };
+    // As in the import this follows.
+    let ignored = follows.map(|f| db.import_ignored_anchors(f)).transpose()?.unwrap_or(false);
+    let o = Options { expand_compact, given_templates: given, link_anchors: !ignored, casefold: d.casefold, strip_marks: d.strip_marks, strip_chars: d.strip_chars.clone(), ..Default::default() };
     let prepared = prepare(&*src, &o, &temporary_file(p.folder())?, &mut Report::default(), job)?;
     if let Some(i) = prepared.links.iter().position(|l| matches!(l, Some(Link::Record(_)))) {
         return Err(Error::Invalid(format!("{:?} is an alias, which can't be imported", src.key(i))));
@@ -429,8 +454,9 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
     let templates = links_rewritten(&p.templates()?);
     let loaded = page_head_keys(&templates.page_head);
     let source = SourceTexts { hashes: Vec::new(), earlier: Vec::new(), cut: Cutter::default(), prepared, keys };
-    let mut c = Comparison::new(p, files, (entries, project_redirects, moves), source, About { kind, files: hashed, note, noted: Cut::default(), styles: None });
+    let mut c = Comparison::new(p, files, (entries, project_redirects, moves), source, About { kind, files: hashed, note, noted: Cut::default(), styles: None, ignored_anchors: false });
     (c.follows, c.imported_before, c.warnings, c.own) = (follows, imported_before, warnings, own);
+    c.about.ignored_anchors = ignored;
     (c.remember, c.partial) = (follows.is_some() && !partial, partial);
     c.has_media = !own && media::has_any(files)?;
     c.about.styles = (content == ContentType::HtmlCompact && !own && !expand_compact).then_some(styles);
@@ -976,8 +1002,9 @@ impl Comparison {
         self.words = vec![(self.items.len(), false)];
     }
 
-    /// The headwords each redirect of the project ends at, by the rules a build uses.
-    fn ends(&self, rules: &NormProfile, job: &dyn Job) -> Result<Vec<Vec<&str>>> {
+    /// The headwords each redirect of the project ends at, and the places there, by the rules a build
+    /// uses.
+    fn ends(&self, rules: &NormProfile, job: &dyn Job) -> Result<Vec<Vec<LeadRef<'_>>>> {
         // No target is this, so nothing leads through what is deleted.
         const NOTHING: &str = "\0";
         let n = self.entries.len();
@@ -993,8 +1020,11 @@ impl Comparison {
         };
         let links: Vec<Option<Link>> = std::iter::repeat_with(|| None).take(n).chain(self.project_redirects.iter().map(|r| Some(link(r)))).collect();
         let mut out = vec![Vec::new(); self.project_redirects.len()];
-        for (r, found) in resolve_links(&key, &links, rules, job)?.targets {
-            out[r - n] = found.into_iter().map(|e| self.entries[e].headword.as_str()).collect();
+        let anchors: Anchors = self.project_redirects.iter().enumerate().filter_map(|(i, r)| Some((n + i, r.anchor.clone()?))).collect();
+        let ends = resolve_links(&key, &links, &anchors, rules, job)?;
+        for (r, found) in &ends.targets {
+            let place = |e: usize| ends.anchor_of(*r, e).and_then(|via| self.project_redirects[via - n].anchor.as_deref());
+            out[r - n] = found.iter().map(|&e| (self.entries[e].headword.as_str(), place(e))).collect();
         }
         Ok(out)
     }
@@ -1011,15 +1041,16 @@ impl Comparison {
                 Target::Entry(u) => uids.get(u).map_or(Vec::new(), |e| std::iter::once(e.headword.clone()).chain(e.origin.as_ref().map(|o| o.headword.clone())).collect()),
             }
         };
-        let mut here: HashMap<&str, Vec<(usize, Vec<String>)>> = HashMap::new();
+        // By key: each redirect with the words it leads to, and the places there.
+        let mut here: HashMap<&str, Vec<(usize, Vec<Lead>)>> = HashMap::new();
         // An `.odix` file only has where a redirect ends.
         let ends = if self.about.kind == "odix" { self.ends(rules, job)? } else { Vec::new() };
         for (i, r) in self.project_redirects.iter().enumerate() {
-            let mut t = targets(r);
-            t.extend(ends.get(i).into_iter().flatten().map(|h| h.to_string()));
+            let mut t: Vec<Lead> = targets(r).into_iter().map(|t| (t, r.anchor.clone())).collect();
+            t.extend(ends.get(i).into_iter().flatten().map(|(h, a)| (h.to_string(), a.map(str::to_owned))));
             here.entry(&r.key).or_default().push((i, t));
         }
-        let mut theirs: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut theirs: HashMap<&str, Vec<LeadRef>> = HashMap::new();
         let mut order = Vec::new();
         for (i, l) in self.source.prepared.links.iter().enumerate() {
             let Some(Link::Headword(t)) = l else { continue };
@@ -1028,10 +1059,32 @@ impl Comparison {
                 order.push(key);
                 Vec::new()
             });
-            if !list.contains(&t.as_str()) {
-                list.push(t);
+            let lead = (t.as_str(), self.source.prepared.anchors.get(&i).map(String::as_str));
+            if !list.contains(&lead) {
+                list.push(lead);
             }
         }
+        // Older programs that merged edits into an `.odix` file left the anchors out, so one without
+        // an anchor there says nothing.
+        let odix = self.about.kind == "odix";
+        let is_whole = |whole: &str, word: &str, anchor: &str| whole.strip_suffix(anchor).and_then(|w| w.trim_end().strip_suffix('#')).is_some_and(|w| w.trim_end() == word);
+        // A source without the word can't tell that `word#anchor` has an anchor, and gives all of it.
+        let source_keys: OnceCell<HashSet<String>> = OnceCell::new();
+        let in_source = |word: &str| source_keys.get_or_init(|| self.source.keys.iter().map(|k| rules.normalize(k)).collect()).contains(&rules.normalize(word));
+        let is = |mine: &Lead, &(word, anchor): &LeadRef| {
+            mine.0 == word && (mine.1.as_deref() == anchor || odix && anchor.is_none())
+                || anchor.is_none() && mine.1.as_deref().is_some_and(|a| is_whole(word, &mine.0, a)) && !in_source(word)
+        };
+        // Before projects knew anchors, `word#anchor` was taken for a word. Nothing has it here.
+        let keys: OnceCell<HashSet<String>> = OnceCell::new();
+        let is_known = |word: &str| {
+            let live = || self.entries.iter().filter(|e| !e.deleted).map(|e| &e.headword).chain(self.project_redirects.iter().filter(|r| !r.deleted).map(|r| &r.key));
+            keys.get_or_init(|| live().map(|k| rules.normalize(k)).collect()).contains(&rules.normalize(word))
+        };
+        let was_whole = |mine: &Lead, (word, anchor): &LeadRef| {
+            let ((whole, None), Some(a)) = (mine, anchor) else { return false };
+            is_whole(whole, word, a) && !is_known(whole)
+        };
         // After a part of a dictionary was taken, a redirect to what was left out leads nowhere.
         let mut words: HashSet<&str> = HashSet::new();
         if self.partial {
@@ -1042,10 +1095,13 @@ impl Comparison {
             let mine = here.get(key).map_or(&[][..], Vec::as_slice);
             let is_live = |i: usize| !self.project_redirects[i].deleted;
             let list = &theirs[key];
-            let mut elsewhere: VecDeque<usize> = mine.iter().filter(|m| is_live(m.0) && !m.1.iter().any(|t| list.contains(&t.as_str()))).map(|m| m.0).collect();
+            let mut elsewhere: VecDeque<usize> = mine.iter().filter(|m| is_live(m.0) && !m.1.iter().any(|t| list.iter().any(|l| is(t, l) || was_whole(t, l)))).map(|m| m.0).collect();
             let conflict = !elsewhere.is_empty();
-            for &target in list {
-                let leads = |m: &&(usize, Vec<String>)| m.1.iter().any(|t| t == target);
+            for lead in list {
+                let (target, anchor) = *lead;
+                let leads = |m: &&(usize, Vec<Lead>)| m.1.iter().any(|t| is(t, lead));
+                let to_target = |i: usize| mine.iter().any(|m| m.0 == i && m.1.iter().any(|t| t.0 == target));
+                let whole = mine.iter().find(|m| is_live(m.0) && m.1.iter().any(|t| was_whole(t, lead))).map(|m| m.0);
                 let found: Vec<usize> = mine.iter().filter(leads).map(|m| m.0).collect();
                 let (group, choice, mine) = if found.iter().any(|&i| is_live(i)) {
                     self.same_redirects += 1;
@@ -1053,12 +1109,16 @@ impl Comparison {
                     continue;
                 } else if !found.is_empty() {
                     (Group::DeletedHere, Choice::Keep, None)
+                } else if whole.is_some() {
+                    (Group::ChangedInSource, Choice::Take, whole)
                 } else if conflict {
-                    (Group::Conflict, Choice::Keep, elsewhere.pop_front())
+                    // Best one that leads to the same word, but to another place there.
+                    let at = elsewhere.iter().position(|&i| to_target(i)).unwrap_or(0);
+                    (Group::Conflict, Choice::Keep, elsewhere.remove(at))
                 } else {
                     (Group::New, if self.partial && !words.contains(target) { Choice::Keep } else { Choice::Take }, None)
                 };
-                out.push(RedirectItem { key: key.into(), target: target.into(), group, choice, deletes: false, mine });
+                out.push(RedirectItem { key: key.into(), target: target.into(), anchor: anchor.map(str::to_owned), group, choice, deletes: false, mine, same_target: mine.is_some_and(to_target) });
             }
         }
         same.extend(out.iter().filter_map(|r| r.mine));
@@ -1109,6 +1169,11 @@ impl Comparison {
         i.mine.map(|m| &self.project_redirects[m].target)
     }
 
+    /// The place in its entry that redirect leads to.
+    pub fn redirect_anchor(&self, i: &RedirectItem) -> Option<&str> {
+        i.mine.and_then(|m| self.project_redirects[m].anchor.as_deref())
+    }
+
     /// Takes over what was chosen in an earlier comparison with the same source, wherever both see
     /// the same difference. For the project may have been edited since then.
     pub fn choose_as(&mut self, old: &Comparison) {
@@ -1125,9 +1190,9 @@ impl Comparison {
                 }
             }
         }
-        let before: HashMap<(&str, &str, bool), (Group, Choice)> = old.redirects.iter().map(|r| ((&*r.key, &*r.target, r.deletes), (r.group, r.choice))).collect();
+        let before: HashMap<(&str, String, bool), (Group, Choice)> = old.redirects.iter().map(|r| ((&*r.key, r.leads_to(), r.deletes), (r.group, r.choice))).collect();
         for r in &mut self.redirects {
-            if let Some(&(group, choice)) = before.get(&(&*r.key, &*r.target, r.deletes)) {
+            if let Some(&(group, choice)) = before.get(&(&*r.key, r.leads_to(), r.deletes)) {
                 if group == r.group && r.allows(choice) {
                     r.choice = choice;
                 }
@@ -1297,11 +1362,11 @@ impl Comparison {
             }
             match r.mine.filter(|_| r.choice == Choice::Take) {
                 Some(mine) => {
-                    i.take_redirect(&self.project_redirects[mine], &r.target)?;
+                    i.take_redirect(&self.project_redirects[mine], &r.target, r.anchor.as_deref(), r.same_target)?;
                     done.redirects_changed += 1;
                 }
                 None => {
-                    i.add_redirect(&r.key, &r.target, left_out)?;
+                    i.add_redirect(&r.key, &r.target, r.anchor.as_deref(), left_out)?;
                     done.redirects_added += usize::from(!left_out);
                 }
             }
@@ -1395,6 +1460,9 @@ impl Project {
         }
         if c.source.cut.format {
             options.insert(layout::OPTION.into(), layout::LAYOUT.into());
+        }
+        if c.about.ignored_anchors {
+            options.insert(LINK_ANCHORS.into(), false.into());
         }
         if let Some(s) = &c.about.styles {
             options.insert("compact_styles".into(), serde_json::json!(s));

@@ -67,7 +67,7 @@ odix-prefix-bench  benchmark binary; uses core, mdx
 A 64-byte header (starting with the 9-byte magic `ODIX\0\r\n\x1a\n`), a section table, and 4 KB-aligned sections with 4-byte tags:
 
 - `META`: JSON settings, parsed on every open, so it must stay small
-- `KEYS`: the one FST key index; `MULT`: entry lists for shared keys; `VARS`: original spellings of redirect keys; `HWRD`: display headwords
+- `KEYS`: the one FST key index; `MULT`: entry lists for shared keys; `VARS`: original spellings of redirect keys; `ANCH`: the places in entries that redirects lead to; `HWRD`: display headwords
 - `BIDX`/`BLKS`/`ZDIC`: block index, zstd entry blocks, trained zstd dictionary
 - `TMPL`: shared page and entry templates
 - `FTSI`/`FTSP`/`FTSN`: full-text index
@@ -114,7 +114,7 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 
 There is exactly **one** key index. Normalized key = NFKC → case fold (unless case-sensitive) → remove the listed `strip_chars` → trim and collapse spaces. The rules are stored in META and implemented only in [normalize.rs](crates/odix-core/src/normalize.rs); the CLI and both apps all use it, so never normalize keys anywhere else.
 
-Settled decisions, not oversights: punctuation is removed only when the user lists it; the MDX header's `StripKey` is reported but ignored; `KeyCaseSensitive` is followed; there is no second "loose" index. Redirects resolve only by these same rules, and redirect hints are diagnostics that never change the output. See README "Keys" for match order and the empty-key fallback.
+Settled decisions, not oversights: punctuation is removed only when the user lists it; the MDX header's `StripKey` is reported but ignored; `KeyCaseSensitive` is followed; there is no second "loose" index. Redirects resolve only by these same rules (a `#` starts an anchor only when nothing has the whole target as its key: [anchors.rs](crates/odix-tools/src/anchors.rs)), and redirect hints are diagnostics that never change the output. See README "Keys" for match order and the empty-key fallback.
 
 ### Round trips
 

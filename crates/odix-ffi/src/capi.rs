@@ -187,6 +187,14 @@ pub extern "C" fn odix_lookup(d: *const Dict, query: *const c_char, ids: *mut *m
     })
 }
 
+/// The place in entry `id` that `query` leads to: the `id` of an element there, as the source wrote
+/// it; "" when the entry opens at its start. `query` is what was looked up, or the display name of
+/// the row chosen.
+#[no_mangle]
+pub extern "C" fn odix_anchor(d: *const Dict, query: *const c_char, id: u32) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(dict(d)?.odix.anchor(arg(query, "query")?, id)?.unwrap_or_default())))
+}
+
 /// Rows of (display headword, entry id) for keys starting with the query, or equal to it when `exact`.
 /// `limit` counts rows.
 #[no_mangle]

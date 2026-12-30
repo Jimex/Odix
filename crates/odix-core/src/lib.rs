@@ -5,6 +5,7 @@
 //! the reader (lookup, prefix, fuzzy, full-text search) and the HTML rendering.
 //! The writer lives in `odix-build`.
 
+pub mod anchors;
 pub mod bitpack;
 pub mod error;
 pub mod format;

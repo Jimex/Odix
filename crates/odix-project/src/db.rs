@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use odix_core::NormProfile;
 use odix_tools::job::{check, Job, Meter, NoJob, Phase};
+use odix_tools::merge::check_anchor;
 use rayon::prelude::*;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
@@ -20,13 +21,16 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// The first words of what format 3 added at the end of the schema.
 const MOVES: &str = "-- Markup that was moved";
 const APPLICATION_ID: i64 = 0x4F445850;
-const USER_VERSION: u32 = 3;
+const USER_VERSION: u32 = 4;
 /// From format 1 to format 2.
 const TO_2: &str = "
 ALTER TABLE import ADD COLUMN follows INTEGER REFERENCES import (id);
 ALTER TABLE import ADD COLUMN set_id  INTEGER REFERENCES change_set (id);
 ALTER TABLE import ADD COLUMN header  TEXT;
 ALTER TABLE import ADD COLUMN footer  TEXT;";
+
+/// From format 3 to format 4.
+const TO_4: &str = "ALTER TABLE redirect ADD COLUMN anchor TEXT;";
 
 /// Added to `seq` while several rows move, so that no two are ever the same (see "Order").
 const LIFT: i64 = 1 << 40;
@@ -76,6 +80,8 @@ pub struct Redirect {
     pub key: String,
     pub norm_key: String,
     pub target: Target,
+    /// The place in the entry: the `id` of an element there.
+    pub anchor: Option<String>,
     pub updated_at: i64,
 }
 
@@ -117,7 +123,10 @@ pub enum Edit {
     /// Gives all entries of a headword a new order; each must be named once.
     Reorder { headword: String, order: Vec<Uuid> },
     AddRedirect { uid: Uuid, key: String, target: Target },
+    /// Leaves its anchor as it is.
     SetRedirect { uid: Uuid, key: String, target: Target },
+    /// Leads a redirect to a place in its entry, the element with this `id`, or to its start.
+    SetAnchor { uid: Uuid, anchor: Option<String> },
     DeleteRedirect { uid: Uuid },
 }
 
@@ -199,6 +208,11 @@ impl Database {
         Ok(self.conn.pragma_query_value(None, "user_version", |r| r.get(0))?)
     }
 
+    /// The column with the redirects' anchors, which an older database doesn't have.
+    fn anchor_column(&self) -> Result<&'static str> {
+        Ok(if self.version()? < 4 { "NULL" } else { "anchor" })
+    }
+
     pub(crate) fn is_older(&self) -> Result<bool> {
         Ok(self.version()? < USER_VERSION)
     }
@@ -213,7 +227,10 @@ impl Database {
             if version < 2 {
                 tx.execute_batch(TO_2)?;
             }
-            tx.execute_batch(&SCHEMA[SCHEMA.find(MOVES).expect("the schema has it")..])?;
+            if version < 3 {
+                tx.execute_batch(&SCHEMA[SCHEMA.find(MOVES).expect("the schema has it")..])?;
+            }
+            tx.execute_batch(TO_4)?;
             tx.pragma_update(None, "user_version", USER_VERSION)?;
             tx.commit()?;
         }
@@ -375,6 +392,12 @@ impl Database {
         Ok(self.conn.query_row(&format!("SELECT options ->> '{}' FROM import WHERE id = ?1", crate::layout::OPTION), [id], |r| r.get(0))?)
     }
 
+    /// Whether the anchors of an import's redirects were left out.
+    pub(crate) fn import_ignored_anchors(&self, id: i64) -> Result<bool> {
+        let sql = format!("SELECT ifnull(options ->> '{}', 1) = 0 FROM import WHERE id = ?1", crate::import::LINK_ANCHORS);
+        Ok(self.conn.query_row(&sql, [id], |r| r.get(0))?)
+    }
+
     /// The compact styles the source of an import had, if its entries came with their markers.
     pub(crate) fn import_styles(&self, id: i64) -> Result<Option<BTreeMap<String, [String; 2]>>> {
         let text: Option<String> = self.conn.query_row("SELECT options ->> 'compact_styles' FROM import WHERE id = ?1", [id], |r| r.get(0))?;
@@ -489,12 +512,12 @@ impl Database {
             out.push(Compared { uid: uid_at(r, 1)?, headword: r.get(2)?, hash, in_file: hash, seq: r.get(9)?, deleted: r.get(4)?, origin, moved });
         }
         let mut redirects = Vec::new();
-        let mut s = tx.prepare("SELECT uid, key, target, target_uid, deleted_at IS NOT NULL FROM redirect ORDER BY id")?;
+        let mut s = tx.prepare(&format!("SELECT uid, key, target, target_uid, deleted_at IS NOT NULL, {} FROM redirect ORDER BY id", self.anchor_column()?))?;
         let mut rows = s.query([])?;
         while let Some(r) = rows.next()? {
             check(job)?;
             let target = r.get::<_, Option<String>>(2)?.map_or_else(|| uid_at(r, 3).map(Target::Entry), |h| Ok(Target::Headword(h)))?;
-            redirects.push(ComparedRedirect { uid: uid_at(r, 0)?, key: r.get(1)?, target, deleted: r.get(4)? });
+            redirects.push(ComparedRedirect { uid: uid_at(r, 0)?, key: r.get(1)?, target, deleted: r.get(4)?, anchor: r.get(5)? });
         }
         Ok((out, redirects, moves))
     }
@@ -514,10 +537,11 @@ impl Database {
         Ok(self.conn.prepare("SELECT id, headword FROM entry WHERE deleted_at IS NULL ORDER BY norm_key, headword, seq")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Each redirect's key and target: a headword, or an entry by its row's id.
-    pub(crate) fn redirect_rows(&self) -> Result<Vec<(String, std::result::Result<String, i64>)>> {
-        let sql = "SELECT key, target, entry.id FROM redirect LEFT JOIN entry ON entry.uid = target_uid WHERE redirect.deleted_at IS NULL ORDER BY redirect.id";
-        Ok(self.conn.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.map_or_else(|| r.get(2).map(Err), |t| Ok(Ok(t)))?)))?.collect::<rusqlite::Result<_>>()?)
+    /// Each redirect's key, target and anchor. The target is a headword, or an entry by its row's id.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn redirect_rows(&self) -> Result<Vec<(String, std::result::Result<String, i64>, Option<String>)>> {
+        let sql = format!("SELECT key, target, entry.id, {} FROM redirect LEFT JOIN entry ON entry.uid = target_uid WHERE redirect.deleted_at IS NULL ORDER BY redirect.id", self.anchor_column()?);
+        Ok(self.conn.prepare(&sql)?.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.map_or_else(|| r.get(2).map(Err), |t| Ok(Ok(t)))?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Calls `f` with the built text of every entry, by its row's id, in the order of the file.
@@ -579,12 +603,12 @@ impl Database {
     }
 
     pub fn redirect(&self, uid: Uuid) -> Result<Option<Redirect>> {
-        self.conn.prepare_cached(&format!("{REDIRECT} AND uid = ?1"))?.query_row([uid.as_bytes()], read_redirect).optional()?.transpose()
+        self.conn.prepare_cached(&format!("{} AND uid = ?1", redirect_sql(self.anchor_column()?)))?.query_row([uid.as_bytes()], read_redirect).optional()?.transpose()
     }
 
     /// Calls `f` for every redirect, in the order they were made.
     pub fn for_each_redirect(&self, f: &mut dyn FnMut(Redirect) -> Result<()>) -> Result<()> {
-        let mut s = self.conn.prepare(&format!("{REDIRECT} ORDER BY id"))?;
+        let mut s = self.conn.prepare(&format!("{} ORDER BY id", redirect_sql(self.anchor_column()?)))?;
         for r in s.query_map([], read_redirect)? {
             f(r??)?;
         }
@@ -946,6 +970,7 @@ pub(crate) struct ComparedRedirect {
     pub uid: Uuid,
     pub key: String,
     pub target: Target,
+    pub anchor: Option<String>,
     pub deleted: bool,
 }
 
@@ -1054,10 +1079,10 @@ impl Importing<'_> {
     }
 
     /// Adds a redirect, or with `left_out` only remembers it as one that was deleted.
-    pub fn add_redirect(&mut self, key: &str, target: &str, left_out: bool) -> Result<()> {
+    pub fn add_redirect(&mut self, key: &str, target: &str, anchor: Option<&str>, left_out: bool) -> Result<()> {
         let (uid, c) = (Uuid::now_v7(), &mut self.changes);
         c.remember(Kind::Redirect, uid, None)?;
-        let row = RedirectRow { id: c.next_id("redirect")?, key: key.into(), target: Some(target.into()), target_uid: None, updated_at: c.now, deleted_at: left_out.then_some(c.now) };
+        let row = RedirectRow { id: c.next_id("redirect")?, key: key.into(), target: Some(target.into()), target_uid: None, updated_at: c.now, deleted_at: left_out.then_some(c.now), anchor: anchor.map(str::to_owned) };
         row.store(c.tx, uid, c.keys)?;
         c.built |= !left_out;
         Ok(())
@@ -1070,7 +1095,7 @@ impl Importing<'_> {
                 Target::Headword(h) => o.target.as_ref() == Some(h),
                 Target::Entry(u) => o.target_uid == Some(u.simple()),
             };
-            o.deleted_at.is_none() && o.key == r.key && same_target
+            o.deleted_at.is_none() && o.key == r.key && o.anchor == r.anchor && same_target
         });
         old.ok_or_else(|| Error::Outdated(format!("the redirect {:?} was changed", r.key)))
     }
@@ -1080,12 +1105,16 @@ impl Importing<'_> {
         self.changes.edit(&Edit::DeleteRedirect { uid: r.uid })
     }
 
-    /// Leads a redirect to the source's target.
-    pub fn take_redirect(&mut self, r: &ComparedRedirect, target: &str) -> Result<()> {
+    /// Leads a redirect to the source's target and the place there. `keep_entry`: it already leads
+    /// there, though perhaps to one entry of several, and only the place is another.
+    pub fn take_redirect(&mut self, r: &ComparedRedirect, target: &str, anchor: Option<&str>, keep_entry: bool) -> Result<()> {
         let mut row = self.redirect_row(r)?;
         let c = &mut self.changes;
         c.remember(Kind::Redirect, r.uid, Some(json(&row)))?;
-        row.set_target(&Target::Headword(target.into()));
+        if !keep_entry {
+            row.set_target(&Target::Headword(target.into()));
+        }
+        row.anchor = anchor.map(str::to_owned);
         row.updated_at = c.now;
         row.store(c.tx, r.uid, c.keys)?;
         c.built = true;
@@ -1113,10 +1142,10 @@ impl Bulk<'_> {
         Ok(())
     }
 
-    pub fn redirect(&self, key: &str, target: &str) -> Result<()> {
+    pub fn redirect(&self, key: &str, target: &str, anchor: Option<&str>) -> Result<()> {
         self.tx
-            .prepare_cached("INSERT INTO redirect (uid, key, norm_key, target, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)")?
-            .execute(params![Uuid::now_v7().as_bytes(), key, self.keys.normalize(key), target, self.now])?;
+            .prepare_cached("INSERT INTO redirect (uid, key, norm_key, target, updated_at, anchor) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+            .execute(params![Uuid::now_v7().as_bytes(), key, self.keys.normalize(key), target, self.now, anchor])?;
         Ok(())
     }
 }
@@ -1130,7 +1159,10 @@ fn built(rules: &BodyRules, t: Text) -> Result<String> {
 }
 
 const ENTRY: &str = "SELECT uid, headword, norm_key, status, body_hash, updated_at FROM entry WHERE deleted_at IS NULL";
-const REDIRECT: &str = "SELECT uid, key, norm_key, target, target_uid, updated_at FROM redirect WHERE deleted_at IS NULL";
+
+fn redirect_sql(anchor: &str) -> String {
+    format!("SELECT uid, key, norm_key, target, target_uid, updated_at, {anchor} FROM redirect WHERE deleted_at IS NULL")
+}
 
 fn read_entry(r: &Row) -> rusqlite::Result<Result<Entry>> {
     let status = EntryStatus::from_db(r.get(3)?);
@@ -1145,7 +1177,7 @@ fn read_redirect(r: &Row) -> rusqlite::Result<Result<Redirect>> {
         (None, Some(u)) => Target::Entry(Uuid::from_bytes(u)),
         _ => return Ok(Err(Error::Corrupt(format!("redirect {uid} has no single target")))),
     };
-    Ok(Ok(Redirect { uid, key: r.get(1)?, norm_key: r.get(2)?, target, updated_at: r.get(5)? }))
+    Ok(Ok(Redirect { uid, key: r.get(1)?, norm_key: r.get(2)?, target, anchor: r.get(6)?, updated_at: r.get(5)? }))
 }
 
 fn uid_at(r: &Row, i: usize) -> rusqlite::Result<Uuid> {
@@ -1223,6 +1255,9 @@ struct RedirectRow {
     target_uid: Option<uuid::fmt::Simple>,
     updated_at: i64,
     deleted_at: Option<i64>,
+    /// The history of an older database doesn't have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<String>,
 }
 
 mod hash_hex {
@@ -1270,17 +1305,17 @@ impl EntryRow {
 
 impl RedirectRow {
     fn load(c: &Connection, uid: Uuid) -> Result<Option<RedirectRow>> {
-        let row = |r: &Row| Ok(RedirectRow { id: r.get(0)?, key: r.get(1)?, target: r.get(2)?, target_uid: r.get::<_, Option<[u8; 16]>>(3)?.map(|u| Uuid::from_bytes(u).simple()), updated_at: r.get(4)?, deleted_at: r.get(5)? });
-        Ok(c.prepare_cached("SELECT id, key, target, target_uid, updated_at, deleted_at FROM redirect WHERE uid = ?1")?.query_row([uid.as_bytes()], row).optional()?)
+        let row = |r: &Row| Ok(RedirectRow { id: r.get(0)?, key: r.get(1)?, target: r.get(2)?, target_uid: r.get::<_, Option<[u8; 16]>>(3)?.map(|u| Uuid::from_bytes(u).simple()), updated_at: r.get(4)?, deleted_at: r.get(5)?, anchor: r.get(6)? });
+        Ok(c.prepare_cached("SELECT id, key, target, target_uid, updated_at, deleted_at, anchor FROM redirect WHERE uid = ?1")?.query_row([uid.as_bytes()], row).optional()?)
     }
 
     fn store(&self, c: &Connection, uid: Uuid, keys: &NormProfile) -> Result<()> {
         let target_uid = self.target_uid.map(|u| *u.as_uuid().as_bytes());
         c.prepare_cached(
-            "INSERT INTO redirect (id, uid, key, norm_key, target, target_uid, updated_at, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT (uid) DO UPDATE SET key = ?3, norm_key = ?4, target = ?5, target_uid = ?6, updated_at = ?7, deleted_at = ?8",
+            "INSERT INTO redirect (id, uid, key, norm_key, target, target_uid, updated_at, deleted_at, anchor) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (uid) DO UPDATE SET key = ?3, norm_key = ?4, target = ?5, target_uid = ?6, updated_at = ?7, deleted_at = ?8, anchor = ?9",
         )?
-        .execute(params![self.id, uid.as_bytes(), self.key, keys.normalize(&self.key), self.target, target_uid, self.updated_at, self.deleted_at])?;
+        .execute(params![self.id, uid.as_bytes(), self.key, keys.normalize(&self.key), self.target, target_uid, self.updated_at, self.deleted_at, self.anchor])?;
         Ok(())
     }
 
@@ -1343,7 +1378,7 @@ impl<'a> Changes<'a> {
 
     /// Every live redirect.
     pub fn redirects(&self) -> Result<Vec<Redirect>> {
-        self.tx.prepare(&format!("{REDIRECT} ORDER BY id"))?.query_map([], read_redirect)?.map(|r| r?).collect()
+        self.tx.prepare(&format!("{} ORDER BY id", redirect_sql("anchor")))?.query_map([], read_redirect)?.map(|r| r?).collect()
     }
 
     /// Gives every entry the text `f` makes of the one it has, if it makes one. `f` also says how
@@ -1467,7 +1502,7 @@ impl<'a> Changes<'a> {
                 }
                 self.check_target(target)?;
                 self.remember(Kind::Redirect, *uid, None)?;
-                let mut row = RedirectRow { id: self.next_id("redirect")?, key: key.clone(), target: None, target_uid: None, updated_at: self.now, deleted_at: None };
+                let mut row = RedirectRow { id: self.next_id("redirect")?, key: key.clone(), target: None, target_uid: None, updated_at: self.now, deleted_at: None, anchor: None };
                 row.set_target(target);
                 row.store(self.tx, *uid, self.keys)?;
                 self.built = true;
@@ -1488,6 +1523,19 @@ impl<'a> Changes<'a> {
                 check_word("redirect key", key)?;
                 self.remember(Kind::Redirect, *uid, Some(json(&old)))?;
                 row.updated_at = self.now;
+                row.store(self.tx, *uid, self.keys)?;
+                self.built = true;
+            }
+            Edit::SetAnchor { uid, anchor } => {
+                let old = self.live_redirect(*uid)?;
+                if old.anchor == *anchor {
+                    return Ok(());
+                }
+                if let Some(a) = anchor {
+                    check_anchor(a).map_err(|e| Error::Invalid(e.to_string()))?;
+                }
+                self.remember(Kind::Redirect, *uid, Some(json(&old)))?;
+                let row = RedirectRow { anchor: anchor.clone(), updated_at: self.now, ..old };
                 row.store(self.tx, *uid, self.keys)?;
                 self.built = true;
             }

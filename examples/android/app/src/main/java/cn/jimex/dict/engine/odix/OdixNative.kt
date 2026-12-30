@@ -38,6 +38,13 @@ object OdixNative {
     /** Rows of (index in [handles], display headword, entry id): [matchKeyword] over several dictionaries in one call. */
     @JvmStatic external fun groupMatchKeyword(handles: LongArray, query: String, limit: Int, exact: Boolean): String
 
+    /**
+     * The place in entry [id] that [query] leads to, for a redirect such as `@@@LINK=word#anchor`: the id of an
+     * element there, to scroll to once the page has loaded. Empty when the entry opens at its start. [query] is what
+     * was looked up, or the display headword of the row chosen.
+     */
+    @JvmStatic external fun anchor(handle: Long, query: String, id: Int): String
+
     @JvmStatic external fun headword(handle: Long, id: Int): String
 
     /** The entries' HTML: the dictionary's shared page head, then each entry with its header and footer. */

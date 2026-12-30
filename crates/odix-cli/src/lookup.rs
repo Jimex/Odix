@@ -68,17 +68,22 @@ pub fn run(a: Args) -> Result<()> {
     for (n, h) in hits.iter().enumerate() {
         let hw = odix.headword(h.entry_id)?;
         let hash = entry_hash(&odix, h.entry_id)?;
+        let anchor = odix.anchor(&a.word, h.entry_id)?;
         // The text is taken from the entry in its entry header and footer, as the page shows it.
         let text = if a.brief { None } else { Some(html_to_plain_text(&odix.entries_fragment(&[h.entry_id])?)) };
         let html = if a.html { Some(odix.entry_html(h.entry_id)?) } else { None };
         if a.json {
-            out.push(serde_json::json!({"id": h.entry_id, "headword": hw, "variant": h.variant, "base_hash": hash, "text": text, "html": html}));
+            out.push(serde_json::json!({"id": h.entry_id, "headword": hw, "variant": h.variant, "anchor": anchor, "base_hash": hash, "text": text, "html": html}));
             continue;
         }
         if n > 0 && !a.brief {
             println!();
         }
-        println!("{:>8}  {hw}{}  base_hash {hash}", h.entry_id, if h.variant { "  (by a variant key)" } else { "" });
+        println!("{:>8}  {hw}{}  base_hash {hash}", h.entry_id, match (&anchor, h.variant) {
+            (Some(a), _) => format!("  (by a variant key, at #{a})"),
+            (None, true) => "  (by a variant key)".into(),
+            (None, false) => String::new(),
+        });
         if let Some(x) = html {
             println!("{x}");
         } else if let Some(t) = text {

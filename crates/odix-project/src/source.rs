@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use odix_core::NormProfile;
+use odix_tools::anchors::Anchors;
 use odix_tools::convert::{Link, Record, Source};
 use odix_tools::export::SourceMeta;
 
@@ -24,6 +25,8 @@ pub(crate) struct ProjectSource {
     records: Vec<(i64, usize)>,
     /// By redirect. They come after the entries.
     links: Vec<Link>,
+    /// By record, for the redirects that have one.
+    pub anchors: Anchors,
     /// Redirects to entries that were deleted, as `key → entry`. The pipeline can't be told of
     /// them: a headword would lead to other entries.
     pub to_deleted: Vec<String>,
@@ -52,8 +55,8 @@ impl ProjectSource {
         let (ids, mut keys): (Vec<i64>, Vec<String>) = db.headwords()?.into_iter().unzip();
         let mut records: Vec<(i64, usize)> = ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect();
         records.sort_unstable();
-        let (mut links, mut to_deleted) = (Vec::new(), Vec::new());
-        for (key, target) in db.redirect_rows()? {
+        let (mut links, mut anchors, mut to_deleted) = (Vec::new(), Anchors::new(), Vec::new());
+        for (key, target, anchor) in db.redirect_rows()? {
             let link = match target {
                 Ok(h) => Link::Headword(h),
                 Err(id) => match records.binary_search_by_key(&id, |r| r.0) {
@@ -64,10 +67,11 @@ impl ProjectSource {
                     }
                 },
             };
+            anchors.extend(anchor.map(|a| (keys.len(), a)));
             keys.push(key);
             links.push(link);
         }
-        Ok(ProjectSource { db: Mutex::new(db), header, file_name: m.file_name.clone(), keys, records, links, to_deleted, minify })
+        Ok(ProjectSource { db: Mutex::new(db), header, file_name: m.file_name.clone(), keys, records, links, anchors, to_deleted, minify })
     }
 
     pub fn entry_count(&self) -> usize {
@@ -119,11 +123,13 @@ impl Source for ProjectSource {
     fn for_each_record(&self, f: &mut dyn FnMut(usize, Record) -> anyhow::Result<()>) -> anyhow::Result<()> {
         self.for_each_text(&mut |i, t| f(i, Record::Finished(t)))?;
         self.links.iter().enumerate().try_for_each(|(i, l)| {
-            let r = match l {
-                Link::Headword(h) => Record::Redirect(h.clone()),
-                Link::Record(n) => Record::Alias(*n),
+            let i = self.records.len() + i;
+            let r = match (l, self.anchors.get(&i)) {
+                (l, Some(a)) => Record::Anchored(l.clone(), a.clone()),
+                (Link::Headword(h), None) => Record::Redirect(h.clone()),
+                (Link::Record(n), None) => Record::Alias(*n),
             };
-            f(self.records.len() + i, r)
+            f(i, r)
         })
     }
     fn file_name(&self) -> String {

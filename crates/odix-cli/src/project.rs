@@ -14,6 +14,7 @@ use odix_project::update::{compare, is_own, Choice, Comparison, Group, Item, Rea
 use odix_project::{media, Mode, Project, Target};
 use odix_tools::job::NoJob;
 
+use crate::convert::LinkAnchors;
 use crate::mb;
 
 #[derive(clap::Args)]
@@ -69,6 +70,10 @@ struct ImportArgs {
     /// same way when they are compared.
     #[arg(long)]
     format: bool,
+    /// What to do with the anchor of a redirect like @@@LINK=word#anchor, which leads to a place in
+    /// the word's entry: keep it, or ignore it. Newer versions of the source are treated the same.
+    #[arg(long, value_enum, default_value_t = LinkAnchors::Keep)]
+    link_anchors: LinkAnchors,
 }
 
 #[derive(clap::Args)]
@@ -150,9 +155,15 @@ pub fn run(a: Args) -> Result<()> {
 }
 
 fn run_import(a: ImportArgs) -> Result<()> {
-    let (p, r) = import(&a.sources, &a.folder, &ImportOptions { expand_compact: a.expand_compact, find_shared: !a.no_templates, format: a.format }, &NoJob)?;
+    let (p, r) = import(&a.sources, &a.folder, &ImportOptions { expand_compact: a.expand_compact, find_shared: !a.no_templates, format: a.format, link_anchors: a.link_anchors == LinkAnchors::Keep }, &NoJob)?;
     println!("Imported {}", a.sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     println!("  {} entries, {} redirects", r.entries, r.redirects);
+    if r.anchors > 0 {
+        println!("  {} of the redirects lead to a place in an entry (--link-anchors ignore leaves the places out)", r.anchors);
+    }
+    if r.anchors_ignored > 0 {
+        println!("  {} of the redirects had an anchor, which was left out", r.anchors_ignored);
+    }
     for f in &r.found {
         println!("  used      {}", f.display());
     }
@@ -239,12 +250,12 @@ fn target(t: Option<&Target>) -> String {
 fn update_json(c: &Comparison, done: Option<&Updated>) -> serde_json::Value {
     let counts: serde_json::Map<String, serde_json::Value> = Group::ALL.iter().map(|g| (serde_json::json!(g).as_str().unwrap_or_default().to_owned(), c.count(*g).into())).collect();
     let conflicts: Vec<_> = c.items().iter().filter(|i| i.group == Group::Conflict).map(|i| serde_json::json!({ "headword": c.headword(i), "uid": c.entry(i), "reason": i.reason })).collect();
-    let redirect_conflicts: Vec<_> = c.redirects.iter().filter(|r| r.group == Group::Conflict).map(|r| serde_json::json!({ "key": r.key, "target": r.target, "here": target(c.redirect(r)), "deletes": r.deletes })).collect();
+    let redirect_conflicts: Vec<_> = c.redirects.iter().filter(|r| r.group == Group::Conflict).map(|r| serde_json::json!({ "key": r.key, "target": r.target, "anchor": r.anchor, "here": target(c.redirect(r)), "anchor_here": c.redirect_anchor(r), "deletes": r.deletes })).collect();
     let redirects = |g| c.redirects.iter().filter(|r| r.group == g).count();
     let media = c.media.as_ref().map(|m| serde_json::json!({ "new": m.added.len(), "replaced": m.replaced, "kept": m.kept }));
     serde_json::json!({
         "follows": c.follows, "imported_before": c.imported_before, "entries": counts, "conflicts": conflicts,
-        "redirects": { "new": redirects(Group::New), "conflict": redirect_conflicts.len(), "deleted-here": redirects(Group::DeletedHere), "gone": redirects(Group::Gone), "same": c.same_redirects, "only-here": c.other_redirects },
+        "redirects": { "new": redirects(Group::New), "changed-in-source": redirects(Group::ChangedInSource), "conflict": redirect_conflicts.len(), "deleted-here": redirects(Group::DeletedHere), "gone": redirects(Group::Gone), "same": c.same_redirects, "only-here": c.other_redirects },
         "redirect_conflicts": redirect_conflicts, "unloaded": c.unloaded, "not_found": c.not_found, "media": media, "warnings": c.warnings, "done": done,
     })
 }
@@ -281,13 +292,14 @@ fn print_update(a: &UpdateArgs, relation: Relation, c: &Comparison, done: Option
     let redirects = |g| c.redirects.iter().filter(move |r| r.group == g);
     line(redirects(Group::New).filter(|r| r.choice == Choice::Take).count(), "new redirects", ": added");
     line(redirects(Group::New).filter(|r| r.choice == Choice::Keep).count(), "new redirects to headwords that aren't here", ": left out");
+    line(redirects(Group::ChangedInSource).count(), "redirects to another place in their entry", ": taken");
     line(redirects(Group::DeletedHere).count(), "redirects deleted here", ": stay deleted");
     line(redirects(Group::Gone).count(), "redirects of deleted headwords", ": deleted");
     line(redirects(Group::Conflict).filter(|r| !r.deletes).count(), "redirects that lead elsewhere here", settled);
     line(redirects(Group::Conflict).filter(|r| r.deletes).count(), "redirects that the patch deletes", if a.conflicts == Conflicts::Take { ": deleted" } else { ": kept" });
     line(c.other_redirects, "redirects only here", ": kept");
     let conflicts = c.items().iter().filter(|i| i.group == Group::Conflict).map(|i| format!("{}: {}", c.headword(i), reason(i.reason, own)));
-    let conflicts: Vec<String> = conflicts.chain(redirects(Group::Conflict).map(|r| if r.deletes { format!("{} → {}: the patch deletes it", r.key, r.target) } else { format!("{} → {}: leads to {} here", r.key, r.target, c.redirect(r).map_or("another place".into(), |t| target(Some(t)))) })).collect();
+    let conflicts: Vec<String> = conflicts.chain(redirects(Group::Conflict).map(|r| if r.deletes { format!("{} → {}: the patch deletes it", r.key, r.leads_to()) } else { format!("{} → {}: leads to {}{} here", r.key, r.leads_to(), c.redirect(r).map_or("another place".into(), |t| target(Some(t))), c.redirect_anchor(r).map_or(String::new(), |a| format!("#{a}"))) })).collect();
     if !conflicts.is_empty() {
         println!("  conflicts:");
         conflicts.iter().take(20).for_each(|l| println!("    {l}"));
@@ -343,6 +355,10 @@ pub fn print_built(b: &Built) {
     println!("  {} entries, {} redirects", b.report.entries, b.report.redirects);
     list("redirects lead nowhere and were left out", &b.report.dangling_redirects);
     list("redirects only lead to each other and were left out", &b.report.redirect_loops);
+    if b.report.anchors > 0 {
+        println!("  {} redirects lead to a place in their entry", b.report.anchors);
+    }
+    list("redirects lead to a place that isn't in their entry, so it opens at its start", &b.report.anchors_missing);
     if let Some(v) = &b.report.verify {
         println!("  checked {} entries and {} redirects", v.checked, v.redirects_checked);
     }
@@ -387,6 +403,10 @@ fn run_check(project: PathBuf) -> Result<()> {
         for l in c.dead_links.iter().take(10) {
             println!("    {}  (linked {} times, first in {:?})", l.word, l.links, l.first);
         }
+    }
+    if !c.missing_anchors.is_empty() {
+        println!("  note: {} redirects lead to a place that isn't in their entry:", c.missing_anchors.len());
+        c.missing_anchors.iter().take(10).for_each(|a| println!("    {a}"));
     }
     if c.stale {
         println!("  note: the lists are sorted by other key rules than the project's; opening it for writing puts that right");

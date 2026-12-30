@@ -1,6 +1,6 @@
 //! Changes applied to an existing ODIX file, which is rebuilt with them.
 //!
-//! The file is loaded as a list of records: one per entry, and one `@@@LINK=` redirect per
+//! The file is loaded as a list of records: one per entry, and one redirect, with its anchor, per
 //! variant key. Patches change that list in the order given, and the result goes through
 //! the converter like any other [`Source`], keeping the file's UUID, settings and
 //! resource ZIPs. Two patch formats:
@@ -25,7 +25,7 @@ use odix_build::job::{self, Job, NoJob, Phase};
 use odix_core::render::Templates;
 use odix_core::Odix;
 
-use crate::convert::{convert_source_with, Options, Record, Report, ResourcePlan, Source};
+use crate::convert::{convert_source_with, Link, Options, Record, Report, ResourcePlan, Source};
 use crate::export::SourceMeta;
 use crate::source_text::TextSource;
 
@@ -78,10 +78,23 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_hash: Option<String>,
     },
-    /// `key` leads to the entries of `target`.
-    Redirect { key: String, target: String },
+    /// `key` leads to the entries of `target`, and there to the element with the id `anchor`.
+    Redirect {
+        key: String,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<String>,
+    },
     /// `key` no longer leads anywhere (its redirects are removed; entries are kept).
     Unlink { key: String },
+}
+
+/// Refuses an anchor that source text can't hold.
+pub fn check_anchor(a: &str) -> Result<()> {
+    if a.trim().is_empty() || a.trim() != a || a.contains(char::is_control) {
+        bail!("the anchor {a:?} is empty, has spaces around it or holds a line break or another control character");
+    }
+    Ok(())
 }
 
 /// Whether a patch file holds JSON Lines, by its name.
@@ -111,7 +124,16 @@ enum Body {
     /// An entry of the file, by id.
     Base(u32),
     Text(String),
-    Link(String),
+    /// The headword it leads to, and the anchor there.
+    Link(String, Option<String>),
+    /// `@@@LINK=` text of a patch, in which `#` may start an anchor.
+    LinkText(String),
+}
+
+impl Body {
+    fn is_link(&self) -> bool {
+        matches!(self, Body::Link(..) | Body::LinkText(_))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -179,22 +201,24 @@ impl<'a> Model<'a> {
             headwords.push(hw.clone());
             m.push(hw, Body::Base(id));
         }
-        let mut variants = Vec::new();
-        odix.for_each_variant(|k, id| variants.push((k.to_owned(), id)))?;
+        let variants = odix.redirects()?;
         // How many entries each headword has, and how many of them each variant leads to.
         let mut homographs: HashMap<&str, usize> = HashMap::new();
         for hw in &headwords {
             *homographs.entry(hw).or_default() += 1;
         }
-        let mut reached: HashMap<(&str, &str), usize> = HashMap::new();
-        for (k, id) in &variants {
-            *reached.entry((k, &headwords[*id as usize])).or_default() += 1;
+        // With each the first anchor, and whether others differ: then every entry has its own.
+        let mut reached: HashMap<(&str, &str), (usize, &Option<String>, bool)> = HashMap::new();
+        for (k, id, anchor) in &variants {
+            let r = reached.entry((k, &headwords[*id as usize])).or_insert((0, anchor, false));
+            *r = (r.0 + 1, r.1, r.2 || r.1 != anchor);
         }
-        for (k, id) in &variants {
+        for (k, id, anchor) in &variants {
             let target = &headwords[*id as usize];
             if k != target {
-                m.push(k.clone(), Body::Link(target.clone()));
-                if reached[&(k.as_str(), target.as_str())] < homographs[target.as_str()] {
+                m.push(k.clone(), Body::Link(target.clone(), anchor.clone()));
+                let (n, _, differ) = reached[&(k.as_str(), target.as_str())];
+                if n < homographs[target.as_str()] || differ {
                     // Entry ids are the numbers of their records: they were added first.
                     let l = m.recs.len() - 1;
                     m.recs[l].only = Some(*id as usize);
@@ -216,7 +240,7 @@ impl<'a> Model<'a> {
     /// entries (`links` false) or redirects (`links` true).
     fn find(&self, key: &str, links: bool) -> Vec<usize> {
         let pick = |v: Option<&Vec<usize>>| -> Vec<usize> {
-            v.map(|v| v.iter().copied().filter(|&i| self.recs[i].live && matches!(self.recs[i].body, Body::Link(_)) == links).collect()).unwrap_or_default()
+            v.map(|v| v.iter().copied().filter(|&i| self.recs[i].live && self.recs[i].body.is_link() == links).collect()).unwrap_or_default()
         };
         let exact = pick(self.by_key.get(key));
         if !exact.is_empty() {
@@ -303,11 +327,22 @@ impl<'a> Model<'a> {
                     }
                 }
             }
-            Change::Redirect { key, target } => {
+            Change::Redirect { key, target, anchor } => {
+                if let Some(a) = anchor {
+                    check_anchor(a)?;
+                }
                 if self.find(target, false).is_empty() {
                     self.report.not_found.push(format!("redirect {key:?} → {target:?}"));
                 } else {
-                    self.push(key.clone(), Body::Link(target.clone()));
+                    // One that leads there already gets the place; a second one beside it wouldn't count.
+                    let same: Vec<usize> = self.by_key.get(key).into_iter().flatten().copied().filter(|&i| self.recs[i].live && matches!(&self.recs[i].body, Body::Link(t, _) if t == target)).collect();
+                    if anchor.is_some() && !same.is_empty() {
+                        for i in same {
+                            self.recs[i].body = Body::Link(target.clone(), anchor.clone());
+                        }
+                    } else {
+                        self.push(key.clone(), Body::Link(target.clone(), anchor.clone()));
+                    }
                     self.report.redirects_added += 1;
                 }
             }
@@ -357,7 +392,7 @@ impl<'a> Model<'a> {
                     let body = src.body(i);
                     match body.trim_start().strip_prefix("@@@LINK=") {
                         Some(t) => {
-                            self.push(k.to_owned(), Body::Link(t.lines().next().unwrap_or("").trim().to_owned()));
+                            self.push(k.to_owned(), Body::LinkText(t.lines().next().unwrap_or("").trim().to_owned()));
                             self.report.redirects_added += 1;
                         }
                         None => self.push(k.to_owned(), Body::Text(body.to_owned())),
@@ -405,7 +440,7 @@ impl<'a> Model<'a> {
         for r in &mut recs {
             r.only = r.only.and_then(|i| number[i]);
         }
-        report.entries_after = recs.iter().filter(|r| !matches!(r.body, Body::Link(_))).count();
+        report.entries_after = recs.iter().filter(|r| !r.body.is_link()).count();
         Ok((MergeSource { odix: self.odix, recs, header: meta.to_header(), given, tm, name: "merge".into() }, report))
     }
 }
@@ -434,10 +469,21 @@ impl Source for MergeSource<'_> {
     fn for_each_record(&self, f: &mut dyn FnMut(usize, Record) -> Result<()>) -> Result<()> {
         for (i, r) in self.recs.iter().enumerate() {
             if let Some(n) = r.only {
-                f(i, Record::Alias(n))?;
+                f(i, match &r.body {
+                    Body::Link(_, Some(a)) => Record::Anchored(Link::Record(n), a.clone()),
+                    _ => Record::Alias(n),
+                })?;
                 continue;
             }
             let text = match &r.body {
+                Body::Link(t, anchor) => {
+                    let to = t.trim().to_owned();
+                    f(i, match anchor {
+                        Some(a) => Record::Anchored(Link::Headword(to), a.clone()),
+                        None => Record::Redirect(to),
+                    })?;
+                    continue;
+                }
                 // Stored text again: preparing it a second time would drop a space at its end that
                 // stood before a shared footer, and with it change the entry's hash.
                 Body::Base(id) if self.given && r.before.is_empty() && r.after.is_empty() => {
@@ -451,7 +497,7 @@ impl Source for MergeSource<'_> {
                     format!("{}{}{}{raw}{}{}", self.tm.page_head, r.before, self.tm.entry_header, self.tm.entry_footer, r.after)
                 }
                 Body::Text(t) => format!("{}{t}{}", r.before, r.after),
-                Body::Link(t) => format!("@@@LINK={t}"),
+                Body::LinkText(t) => format!("@@@LINK={t}"),
             };
             f(i, Record::MDict(text))?;
         }

@@ -96,6 +96,7 @@ Rules for the whole file:
 | `META` | Yes | UTF-8 JSON: title, languages, author, licence, content type, compact HTML style table, normalization and tokenizer profiles, resource ZIP names, page count, the author's own properties (`custom`) |
 | `KEYS` | Yes | Finite state transducer (FST) mapping normalized headwords to entry ids |
 | `MULT` | When needed | Entry-id lists for keys that match more than one entry |
+| `ANCH` | No | The places in entries that redirects lead to. See [Anchors](#anchors-anch). |
 | `HWRD` | Yes | Display headwords, front-coded, in entry-id order |
 | `BIDX` | Yes | Block index: where each content block is and which entries it holds |
 | `ZDIC` | No | Trained zstd dictionary used by the content blocks |
@@ -177,6 +178,25 @@ Each FST key maps to a `u64`. The top two bits say how to read it.
 ### Redirects and variants
 
 MDX stores redirects as entries whose body is `@@@LINK=target`, so a lookup can take two round trips. ODIX resolves these at build time: the redirect becomes an extra key pointing straight at the target entry, with the variant bit set. Inflected forms ("ran" pointing to "run") use the same mechanism, and the reader can show "ran → run".
+
+### Anchors (`ANCH`)
+
+A redirect can lead to a place in an entry: `@@@LINK=test#part2` leads to the entry "test", and there to the element with the id `part2`. The anchor belongs to the redirect. The key still points at the entry like any other variant, and `ANCH` holds the anchor for it. A file whose redirects have no anchors has no such section.
+
+- Layout: a `u32` length, an FST of that length, then the anchors.
+- FST keys: the normalized key, a zero byte, the redirect's own spelling, a zero byte, and the entry id as a big-endian `u32`.
+- FST values: the offset of the anchor, counted from the end of the FST. An anchor is a varint length and that many bytes of UTF-8, without the `#`, as the source wrote it. Redirects with the same anchor share it.
+
+A reader asks for the anchor with the word that was looked up and the entry that was chosen. The first of these that applies decides:
+
+1. The entry's display headword is spelled as typed: none, the entry opens at its start.
+2. A redirect to the entry is spelled as typed: its anchor, if it has one.
+3. The entry's own headword has the key that was looked up: none.
+4. A redirect to the entry matches when case is ignored, or else any with this key: its anchor.
+
+When several entries are shown, the page scrolls to the first that has an anchor. An application looks for the element with that id, first as it is written and then with `%XX` decoded, as browsers do. When there is none, the entry opens at its start.
+
+The section is not critical. A reader that doesn't know it finds the same entries and opens them at their start.
 
 ### Display headwords (`HWRD`)
 
@@ -631,7 +651,7 @@ A converter turns an MDX/MDD pair into an ODIX file plus a resource ZIP. The ben
 ### Converter steps
 
 1. **Read the MDX.** Parse versions 1.2 and 2.0 with an existing reader such as `readmdict`. Files encrypted with a registration code need that code.
-2. **Resolve redirects.** Turn every `@@@LINK=` entry into a variant key on its final target, following chains to the end and reporting loops.
+2. **Resolve redirects.** Turn every `@@@LINK=` entry into a variant key on its final target, following chains to the end and reporting loops. A target may end in an anchor (`word#anchor`), but `#` can also be part of a headword (`C#`). So the whole target is looked for first. Only when nothing has it as its key, and something has the part before a `#`, is the rest an anchor, which goes into `ANCH`; with several `#`, the longest such word counts. In a chain the first anchor counts, the one nearest to the key that was looked up. A converter reports anchors that aren't in the entry, and may offer to leave all anchors out.
 3. **Handle compact HTML and extract templates.** Keep compact MDX bodies as compact HTML, with the style table in `META`, or expand the markers to plain HTML. Move CSS and script links into the page head template, and move any prefix or suffix shared by every entry into the entry header or footer.
 4. **Rewrite links.** Keep `entry://` links; rewrite `sound://` and relative file references to `res://` paths.
 5. **Normalize and sort.** Normalize headwords, sort, assign entry ids, and merge keys that collide into `MULT` lists.

@@ -247,3 +247,139 @@ mod tempdir {
         }
     }
 }
+
+fn mdict(s: &str) -> Record {
+    Record::MDict(s.into())
+}
+
+/// `test` has two places, and `c#` is a headword whose `#` starts no anchor.
+fn with_anchors() -> Records {
+    Records::new(&[], vec![
+        ("test", mdict("<p id=\"one\">1</p><p id=\"two\">2</p>")),
+        ("c#", mdict("a language")),
+        ("first", mdict("@@@LINK=test#one")),
+        ("second", mdict("@@@LINK=TEST#two")),
+        ("plain", mdict("@@@LINK=test")),
+        ("sharp", mdict("@@@LINK=C#")),
+        ("chain", mdict("@@@LINK=second")),
+        ("bent", mdict("@@@LINK=second#one")),
+        ("gone", mdict("@@@LINK=test#three")),
+        ("lost", mdict("@@@LINK=nowhere#one")),
+    ])
+}
+
+fn anchor(o: &Odix, word: &str) -> Option<String> {
+    let hits = o.lookup(word).unwrap();
+    assert!(!hits.is_empty(), "{word}");
+    o.anchor(word, hits[0].entry_id).unwrap()
+}
+
+fn all_anchors(o: &Odix) -> Vec<(String, String, String)> {
+    let mut v: Vec<_> = o.redirects().unwrap().into_iter().filter_map(|(k, id, a)| Some((k, o.headword(id).unwrap(), a?))).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn redirects_lead_to_a_place() {
+    let dir = tempdir::Dir::new();
+    let r = convert_source(&with_anchors(), "x", &ResourcePlan::Keep(vec![]), dir.path(), &options()).unwrap();
+    let v = r.verify.as_ref().unwrap();
+    assert_eq!((v.lookup_failures, v.redirect_failures), (0, 0), "{v:?}");
+    assert_eq!(r.dangling_redirects, ["lost → nowhere#one"]);
+    assert_eq!(r.anchors_missing.len(), 1, "{:?}", r.anchors_missing);
+    assert!(r.anchors_missing[0].starts_with("gone"), "{:?}", r.anchors_missing);
+    let o = Odix::open(&r.odix_path).unwrap();
+    let some = |s: &str| Some(s.to_owned());
+    for (word, a) in [("first", some("one")), ("FIRST", some("one")), ("second", some("two")), ("plain", None), ("sharp", None), ("chain", some("two")), ("bent", some("one")), ("gone", some("three")), ("test", None), ("Test", None), ("c#", None)] {
+        assert_eq!(anchor(&o, word), a, "{word}");
+    }
+    assert_eq!(o.lookup("lost").unwrap().len(), 0);
+    assert_eq!((o.anchor_count(), all_anchors(&o).len()), (5, 5));
+}
+
+/// Without anchors the file has no trace of the feature.
+#[test]
+fn anchors_can_be_left_out() {
+    let dir = tempdir::Dir::new();
+    let ignore = Options { link_anchors: false, ..options() };
+    let r = convert_source(&with_anchors(), "x", &ResourcePlan::Keep(vec![]), &dir.path().join("a"), &ignore).unwrap();
+    assert_eq!((r.anchors, r.anchors_missing.len()), (0, 0));
+    assert!(r.anchors_ignored >= 4, "{}", r.anchors_ignored);
+    let o = Odix::open(&r.odix_path).unwrap();
+    assert_eq!((anchor(&o, "first"), o.anchor_count()), (None, 0));
+    assert!(o.sections.iter().all(|s| s.name() != "ANCH"));
+    // The same bytes as from a source that never had them.
+    let mut plain = with_anchors();
+    for (_, r) in &mut plain.0 {
+        if let Record::MDict(t) = r {
+            if let Some(l) = t.strip_prefix("@@@LINK=").filter(|l| *l != "C#") {
+                *t = format!("@@@LINK={}", l.split('#').next().unwrap());
+            }
+        }
+    }
+    let q = convert_source(&plain, "x", &ResourcePlan::Keep(vec![]), &dir.path().join("b"), &options()).unwrap();
+    assert_eq!(std::fs::read(&r.odix_path).unwrap(), std::fs::read(&q.odix_path).unwrap());
+}
+
+/// Keys that only differ in case share a normalized key, but each has its own place.
+#[test]
+fn spellings_and_homographs_have_their_own_anchors() {
+    let dir = tempdir::Dir::new();
+    let src = Records::new(&[], vec![
+        ("run", mdict("<b id='a'>1</b>")),
+        ("run", mdict("<b id='b'>2</b>")),
+        ("RUNS", mdict("@@@LINK=run#a")),
+        ("runs", mdict("@@@LINK=run#b")),
+        ("Run", mdict("@@@LINK=run#b")),
+        ("late", Record::Anchored(Link::Record(1), "b".into())),
+    ]);
+    let o = build(&src, "x", dir.path(), &options());
+    assert_eq!((anchor(&o, "RUNS").as_deref(), anchor(&o, "runs").as_deref()), (Some("a"), Some("b")));
+    assert_eq!(anchor(&o, "run"), None, "the headword itself");
+    let hits = o.lookup("late").unwrap();
+    assert_eq!((hits.len(), o.headword(hits[0].entry_id).unwrap().as_str(), anchor(&o, "late").as_deref()), (1, "run", Some("b")));
+}
+
+/// `export` writes the anchors, and a build of the text and a merge keep them.
+#[test]
+fn anchors_survive_export_and_merge() {
+    let dir = tempdir::Dir::new();
+    let mut src = with_anchors();
+    src.0.retain(|(k, _)| k != "lost");
+    let o = build(&src, "x", dir.path(), &options());
+    let before = all_anchors(&o);
+    let txt = dir.path().join("t/x.txt");
+    std::fs::create_dir_all(txt.parent().unwrap()).unwrap();
+    let e = odix_tools::export::export_text(&o, &txt, &Default::default()).unwrap();
+    assert_eq!((e.anchors, e.anchors_lost.len()), (5, 0));
+    assert!(std::fs::read_to_string(&txt).unwrap().contains("first\r\n@@@LINK=test#one\r\n"));
+    let s = SourceMeta::read(&dir.path().join("t/x.meta.json")).unwrap();
+    let text = odix_tools::source_text::TextSource::open(std::slice::from_ref(&txt), s.to_header()).unwrap();
+    let again = build(&text, "x", &dir.path().join("t"), &options());
+    assert_eq!(all_anchors(&again), before);
+    // An ODIX file as a source gives them too.
+    let whole = build(&OdixSource::open(&dir.path().join("x.odix")).unwrap(), "y", dir.path(), &given(""));
+    assert_eq!(all_anchors(&whole), before);
+    drop((o, again, whole));
+
+    let (path, patch) = (dir.path().join("x.odix"), dir.path().join("p.jsonl"));
+    std::fs::write(&patch, concat!(
+        r#"{"op":"redirect","key":"new","target":"test","anchor":"two"}"#, "\n",
+        r#"{"op":"redirect","key":"plain","target":"test","anchor":"one"}"#, "\n",
+        r#"{"op":"replace","headword":"c#","html":"changed"}"#, "\n")).unwrap();
+    merge(&path, std::slice::from_ref(&patch), &MergeOptions::default(), &mut |_| {}).unwrap();
+    let m = Odix::open(&path).unwrap();
+    let mut after = before.clone();
+    after.extend([("new", "two"), ("plain", "one")].map(|(k, a)| (k.to_owned(), "test".to_owned(), a.to_owned())));
+    after.sort();
+    assert_eq!(all_anchors(&m), after);
+    drop(m);
+    // A patch of source text may use `#` as a source does.
+    let text = dir.path().join("p.txt");
+    std::fs::write(&text, "first\n@@@LINK=test#two\n</>\n").unwrap();
+    merge(&path, std::slice::from_ref(&text), &MergeOptions::default(), &mut |_| {}).unwrap();
+    assert_eq!(anchor(&Odix::open(&path).unwrap(), "first").as_deref(), Some("two"));
+    std::fs::write(&patch, r#"{"op":"redirect","key":"bad","target":"test","anchor":"a\nb"}"#).unwrap();
+    assert!(merge(&path, std::slice::from_ref(&patch), &MergeOptions::default(), &mut |_| {}).is_err());
+}

@@ -49,6 +49,11 @@ char *odix_match_keyword(const OdixDict *d, const char *query, int32_t limit, in
 /* Rows of (index in dicts, display headword, entry id): odix_match_keyword over n dictionaries. */
 char *odix_group_match_keyword(const OdixDict *const *dicts, size_t n, const char *query, int32_t limit, int32_t exact);
 
+/* The place in entry id that query leads to, for a redirect such as @@@LINK=word#anchor: the id of an
+   element there, to scroll to once the page has loaded; "" when the entry opens at its start. query is
+   what was looked up, or the display headword of the row chosen. */
+char *odix_anchor(const OdixDict *d, const char *query, uint32_t id);
+
 char *odix_headword(const OdixDict *d, uint32_t id);
 /* Headwords of entries from .. from + count, each ended by U+001E. */
 char *odix_headwords(const OdixDict *d, uint32_t from, uint32_t count);
