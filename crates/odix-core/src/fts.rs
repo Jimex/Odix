@@ -330,9 +330,7 @@ impl Odix {
     }
 
     fn entry_tokens(&self, id: u32) -> Result<Vec<String>> {
-        let html = self.entry_html(id)?;
-        let mut t = String::new();
-        text::html_to_text(&html, &mut t);
+        let t = self.entry_text(id)?;
         Ok(text::tokens(&t, &self.meta.normalization))
     }
 

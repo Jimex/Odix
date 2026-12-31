@@ -961,3 +961,65 @@ fn redirect_anchors() {
     let out = ok(&["project", "check", s(&d.join("p/x.odixproj"))]);
     assert!(out.contains("gone → test#two"), "{out}");
 }
+
+/// Entries in JSON: the settings and views are found beside the text, and come back in an export.
+#[test]
+fn json_entries() {
+    let dir = tempdir::Dir::new("cli-json");
+    let text = data().join("../json/words.txt");
+    let o = dir.path().join("words.odix");
+    let out = ok(&["build", s(&text), "-o", s(&o)]);
+    assert!(out.contains("Views from") && out.contains("content             Some(Json)") && out.contains("remark              1 headwords have the same entry"), "{out}");
+    let out = ok(&["verify", s(&o)]);
+    assert!(out.contains("12 entries decoded") && out.trim_end().ends_with("OK"), "{out}");
+    let out = ok(&["info", s(&o)]);
+    assert!(out.contains("JSON rules    odix-json-1, odix-view-1") && out.contains("nodes.html"), "{out}");
+
+    let html = std::fs::read_to_string(data().join("../json/words.html")).unwrap().replace("\r\n", "\n");
+    let v: serde_json::Value = serde_json::from_str(&ok(&["lookup", s(&o), "operate", "--html", "--json"])).unwrap();
+    assert!(html.contains(&format!("== run\n{}\n", v[0]["html"].as_str().unwrap())) && v[0]["anchor"] == "run-v-2");
+    assert!(v[0]["json"].as_str().unwrap().starts_with("{\"phonetic\":{\"uk\":"), "{v}");
+
+    let t = dir.path().join("t.txt");
+    ok(&["export", s(&o), "-o", s(&t)]);
+    let again = dir.path().join("again.odix");
+    ok(&["build", s(&t), "-o", s(&again)]);
+    let blocks = |p: &Path| {
+        let v: serde_json::Value = serde_json::from_str(&ok(&["info", s(p), "--json"])).unwrap();
+        v["sections"].as_array().unwrap().iter().find(|x| x["name"] == "VIEW").unwrap()["length"].clone()
+    };
+    assert_eq!(blocks(&o), blocks(&again));
+
+    // Without a settings file, the views beside the text say that it is JSON; --like has them too.
+    let own = dir.path().join("own.txt");
+    std::fs::write(&own, "one\n{\"a\": 1}\n</>\n").unwrap();
+    std::fs::create_dir(dir.path().join("own.views")).unwrap();
+    std::fs::write(dir.path().join("own.views/entry.html"), "<b>{{ entry.a }}</b>\n").unwrap();
+    let html = |p: &Path, word: &str| serde_json::from_str::<serde_json::Value>(&ok(&["lookup", s(p), word, "--html", "--json"])).unwrap()[0].clone();
+    ok(&["build", s(&own)]);
+    let own_odix = dir.path().join("own.odix");
+    assert_eq!((&html(&own_odix, "one")["html"], &html(&own_odix, "one")["json"]), (&"<b>1</b>".into(), &"{\"a\":1}".into()));
+    let like = dir.path().join("like.txt");
+    std::fs::write(&like, "two\n{\"a\": 2.50}\n</>\n").unwrap();
+    ok(&["build", s(&like), "--like", s(&own_odix)]);
+    assert_eq!(html(&dir.path().join("like.odix"), "two")["html"], "<b>2.50</b>");
+    let as_text = dir.path().join("as-text.odix");
+    ok(&["build", s(&own), "--format", "text", "-o", s(&as_text)]);
+    let e = html(&as_text, "one");
+    assert!(e.get("json").is_none() && e["html"].as_str().unwrap().contains("{&quot;a&quot;: 1}") || e["html"].as_str().unwrap().contains("{\"a\": 1}"), "{e}");
+    assert!(fails(&["build", s(&own), "--format", "text", "--views", s(&dir.path().join("own.views")), "--force"]).contains("only for entries in JSON"));
+    // The merge is for a later version, and changes nothing.
+    let (before, patch) = (std::fs::read(&own_odix).unwrap(), dir.path().join("p.txt"));
+    std::fs::write(&patch, "new\n{}\n</>\n").unwrap();
+    assert!(fails(&["merge", s(&own_odix), s(&patch)]).contains("JSON can't be merged into yet"));
+    assert_eq!(std::fs::read(&own_odix).unwrap(), before);
+
+    // An error says which entry, and where in it.
+    let bad = dir.path().join("bad.txt");
+    std::fs::write(&bad, "one\n{\"a\": 1}\n</>\ntwo\n{\"a\": 1,\n \"a\": 2}\n</>\n").unwrap();
+    assert!(fails(&["build", s(&bad), "--format", "json"]).contains("need views"));
+    let e = fails(&["build", s(&bad), "--views", s(&data().join("../json/words.views"))]);
+    assert!(e.contains("entry \"two\"") && e.contains("line 2, column 2: the field \"a\" is there twice"), "{e}");
+    let p = dir.path().join("project");
+    assert!(fails(&["project", "import", s(&t), s(&p)]).contains("a project can't hold entries in JSON yet"));
+}

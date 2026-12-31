@@ -11,8 +11,9 @@ use rayon::prelude::*;
 
 use odix_build::job::{self, Job, Meter, NoJob, Phase};
 use odix_build::{move_into_place, BodySource, BuildInput, BuildReport, InputEntry, InputKey, Settings, TempFile};
-use odix_core::format::{ContentType, Meta};
+use odix_core::format::{ContentType, JsonMeta, Meta};
 use odix_core::render::{self, Templates};
+use odix_core::view::{json, Views};
 use odix_core::{CaseFold, Odix, NormProfile};
 use mdx::{Inflater, Mdx};
 
@@ -63,6 +64,8 @@ pub struct Options {
     pub custom: serde_json::Map<String, serde_json::Value>,
     /// The USER section to write (the author's own data), as `odix_core::user::encode` makes it.
     pub user_data: Option<Vec<u8>>,
+    /// The entries are JSON: META `json`, and their views. Whatever the source's header says.
+    pub json: Option<(JsonMeta, Views)>,
 }
 
 impl Default for Options {
@@ -89,6 +92,7 @@ impl Default for Options {
             source_note: None,
             custom: serde_json::Map::new(),
             user_data: None,
+            json: None,
         }
     }
 }
@@ -430,6 +434,12 @@ fn prepare_body(b: String, is_html: bool, expand: Option<&render::Styles>) -> St
     }
 }
 
+/// An entry in JSON as stored: its normal form. What isn't JSON stays as it is; the builder names it
+/// with the other wrong entries.
+fn prepare_json(b: String) -> String {
+    json::normalize(&b).unwrap_or(b)
+}
+
 /// A [`Record::Finished`] as stored.
 fn finished_body(b: String, expand: Option<&render::Styles>) -> String {
     match expand {
@@ -634,6 +644,7 @@ pub struct Prepared {
     bodies: SpillBodies,
     /// What the check against the source needs to prepare a record again.
     is_html: bool,
+    is_json: bool,
     expand: Option<render::Styles>,
     /// The templates were found: leading head tags are left out of the bodies.
     moved: bool,
@@ -666,6 +677,9 @@ impl Prepared {
 
     /// A record's text once more, as it was before the shared header and footer were left out.
     fn again(&self, (raw, finished): Text) -> String {
+        if self.is_json {
+            return json::normalize(&raw).unwrap_or(raw);
+        }
         if finished {
             return finished_body(raw, self.expand.as_ref());
         }
@@ -698,6 +712,11 @@ pub fn prepare(src: &dyn Source, opts: &Options, spill_path: &Path, rep: &mut Re
     let (mut content, mut styles) = source_content(src.header());
     if content == ContentType::HtmlCompact && opts.expand_compact {
         content = ContentType::Html;
+    }
+    let is_json = opts.json.is_some();
+    if is_json {
+        content = ContentType::Json;
+        styles.clear();
     }
     let style_map = render::styles_from_meta(&styles);
     let is_html = matches!(content, ContentType::Html | ContentType::HtmlCompact);
@@ -737,7 +756,7 @@ pub fn prepare(src: &dyn Source, opts: &Options, spill_path: &Path, rep: &mut Re
                     .map_init(
                         || zstd::bulk::Compressor::new(SPILL_LEVEL).expect("zstd"),
                         |c, (i, (raw, finished))| -> Result<_> {
-                            let body = if finished { finished_body(raw, expand.as_ref()) } else { prepare_body(raw, is_html, expand.as_ref()) };
+                            let body = if is_json { prepare_json(raw) } else if finished { finished_body(raw, expand.as_ref()) } else { prepare_body(raw, is_html, expand.as_ref()) };
                             let (tags, consumed) = take_head_tags(&body);
                             let movable = !tags.is_empty() && !tags.iter().any(|t| t.contains("{{"));
                             let stored = c.compress(body.as_bytes()).context("compressing a body for the spill file")?;
@@ -900,7 +919,7 @@ pub fn prepare(src: &dyn Source, opts: &Options, spill_path: &Path, rep: &mut Re
         (r.skip, r.len) = (skip as u32, (r.raw as usize - skip - suf) as u32);
         rep.stored_body_bytes += r.len as u64;
     }
-    Ok(Prepared { content, styles, templates, links, anchors: found_anchors, bodies: SpillBodies { spill, ranges }, is_html, expand, moved })
+    Ok(Prepared { content, styles, templates, links, anchors: found_anchors, bodies: SpillBodies { spill, ranges }, is_html, is_json, expand, moved })
 }
 
 /// Where the redirects of a source lead, by record.
@@ -1148,6 +1167,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
         licence: opts.licence.clone(),
         content: prepared.content,
         compact_styles: std::mem::take(&mut prepared.styles),
+        json: opts.json.as_ref().map(|j| j.0.clone()),
         normalization: norm.clone(),
         tokenizer: None,
         resources: match res {
@@ -1173,6 +1193,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
             uuid: *uuid.as_bytes(),
             resources: with_res,
             user_data: opts.user_data.clone(),
+            views: opts.json.as_ref().map(|j| j.1.clone()),
         },
         &opts.settings,
         &new_odix.0,

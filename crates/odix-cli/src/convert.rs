@@ -196,6 +196,9 @@ pub fn print_report(title: &str, source: &Path, r: &Report, total: f64, a: &Flag
         println!("  entry header/footer {} / {} bytes moved out of every entry", r.entry_header_len, r.entry_footer_len);
     }
     println!("  body text           {} in MDX, {} stored", mb(r.mdx_body_bytes), mb(r.stored_body_bytes));
+    for x in &r.build.remarks {
+        println!("  remark              {x}");
+    }
     println!("  blocks              {} (ZDIC {} KB)", r.build.block_count, r.build.dict_bytes / 1024);
     println!("  full-text terms     {}", r.build.fts_terms);
     if r.sort.available {

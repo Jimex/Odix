@@ -249,6 +249,9 @@ impl Document for Manifest {
         if parse_stylesheet(&stylesheet_text(styles)) != *styles {
             return invalid("compact_styles must have numbers as names, and texts without line breaks".into());
         }
+        if self.dictionary.content == ContentType::Json {
+            return invalid("a project can't hold entries in JSON yet".into());
+        }
         if self.dictionary.content == ContentType::HtmlCompact && styles.is_empty() {
             return invalid("html-compact content needs compact_styles".into());
         }

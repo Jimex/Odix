@@ -13,7 +13,8 @@ use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 
 use odix_core::format::{self, sec, FtsStats, Header, Meta, SectionEntry, SectionType, TokenizerProfile};
-use odix_core::render::{self, Templates};
+use odix_core::render::{Renderer, Templates};
+use odix_core::view::{Limits, Views};
 use odix_core::{fts, text, varint};
 
 pub mod job;
@@ -113,6 +114,8 @@ pub struct BuildInput {
     pub resources: bool,
     /// The USER section, as `odix_core::user::encode` makes it (the author's own data).
     pub user_data: Option<Vec<u8>>,
+    /// The views of entries in JSON, which must have them. The entries must be in their normal form.
+    pub views: Option<Views>,
 }
 
 #[derive(Debug, Default)]
@@ -131,6 +134,8 @@ pub struct BuildReport {
     pub sections: Vec<(String, u64)>,
     pub file_size: u64,
     pub timings: Vec<(String, f64)>,
+    /// For entries in JSON: what is probably a mistake but does no harm.
+    pub remarks: Vec<String>,
 }
 
 struct Timer {
@@ -356,12 +361,16 @@ pub fn build_with(mut input: BuildInput, settings: &Settings, out_path: &Path, j
     timer.lap("build headwords");
 
     // ----- full-text index (before bodies are moved into blocks) ------------
-    let ct = input.meta.content;
-    let styles = render::styles_from_meta(&input.meta.compact_styles);
+    if input.views.is_some() != (input.meta.content == format::ContentType::Json) {
+        bail!("entries in JSON must have views, and no others can");
+    }
+    let renderer = Renderer::new(&input.meta, input.views.as_ref(), Limits::BUILD)?;
+    let remarks = check_json(&input, &order, &renderer, job)?;
+    timer.lap("check entries in JSON");
     let mut fts_sections = None;
     let mut fts_terms = 0u32;
     if settings.fts {
-        let (ftsi, ftsp, ftsn, stats, nterms) = build_fts(&input, &order, ct, &styles, job)?;
+        let (ftsi, ftsp, ftsn, stats, nterms) = build_fts(&input, &order, &renderer, job)?;
         fts_terms = nterms;
         input.meta.fts = Some(stats);
         input.meta.tokenizer = Some(TokenizerProfile::standard());
@@ -499,6 +508,18 @@ pub fn build_with(mut input: BuildInput, settings: &Settings, out_path: &Path, j
         c.include_checksum(true)?;
         Some(c.compress(&input.templates.serialize())?)
     };
+    let view = match &input.views {
+        None => None,
+        Some(v) => {
+            let mut c = zstd::bulk::Compressor::new(19)?;
+            c.include_checksum(true)?;
+            let parts = odix_core::views::serialize(v);
+            if parts.len() > odix_core::views::MAX_SIZE {
+                bail!("the views have over {} MB", odix_core::views::MAX_SIZE >> 20);
+            }
+            Some(c.compress(&parts)?)
+        }
+    };
     input.meta.page_count = page_count;
     let meta_bytes = serde_json::to_vec_pretty(&input.meta)?;
 
@@ -526,6 +547,10 @@ pub fn build_with(mut input: BuildInput, settings: &Settings, out_path: &Path, j
     sections.push((sec::BLKS, format::SECTION_CRITICAL, blks));
     if let Some(t) = tmpl {
         sections.push((sec::TMPL, 0, t.into()));
+    }
+    if let Some(v) = view {
+        // Critical: a reader that doesn't know it can't show anything, and says so.
+        sections.push((sec::VIEW, format::SECTION_CRITICAL, v.into()));
     }
     let mut flags = 0u32;
     if let Some((ftsi, ftsp, ftsn)) = fts_sections {
@@ -611,6 +636,7 @@ pub fn build_with(mut input: BuildInput, settings: &Settings, out_path: &Path, j
         sections: entries.iter().map(|e| (e.name(), e.length)).collect(),
         file_size: fs::metadata(out_path)?.len(),
         timings: timer.out,
+        remarks,
     })
 }
 
@@ -777,13 +803,79 @@ fn build_hwrd<'a>(headwords: impl Iterator<Item = &'a str>, n: usize) -> Vec<u8>
     out
 }
 
+/// The most wrong entries that a build names.
+const MAX_WRONG: usize = 20;
+
+/// Entries in JSON: refuses them if one isn't JSON in its normal form, breaks the rules of its
+/// fields or can't be rendered, and names the first [`MAX_WRONG`] of those. Returns remarks.
+fn check_json(input: &BuildInput, order: &[usize], renderer: &Renderer, job: &dyn Job) -> Result<Vec<String>> {
+    let Some(fields) = renderer.fields() else { return Ok(Vec::new()) };
+    let mut meter = Meter::new(job, Phase::Check, Some(order.len() as u64))?;
+    let mut used = vec![false; fields.len()];
+    // Entry ids are in the order of the headwords, so equal ones are near each other, but entries
+    // of the same key may have headwords that differ.
+    let mut hashes: Vec<(usize, u64)> = Vec::with_capacity(order.len());
+    let mut wrong: Vec<String> = Vec::new();
+    for chunk in order.chunks(4096) {
+        // The outer error ends the build at once, the inner one is of this entry.
+        type Checked = std::result::Result<(Vec<bool>, u64), String>;
+        let done: Vec<Checked> = chunk
+            .par_iter()
+            .map(|&i| -> Result<Checked> {
+                job::check(job)?;
+                let mut b = Vec::new();
+                input.bodies.read_body(i, &mut b)?;
+                let body = String::from_utf8(b).context("an entry body is not UTF-8")?;
+                let headword = &input.entries[i].headword;
+                let mut used = vec![false; fields.len()];
+                Ok(match renderer.check(headword, &body, &mut used) {
+                    Ok(()) => Ok((used, xxhash_rust::xxh3::xxh3_64(body.as_bytes()))),
+                    Err(e) => Err(format!("entry {headword:?}: {e}")),
+                })
+            })
+            .collect::<Result<_>>()?;
+        for (&i, r) in chunk.iter().zip(done) {
+            let (u, hash) = match r {
+                Ok(x) => x,
+                Err(e) => {
+                    wrong.push(e);
+                    continue;
+                }
+            };
+            used.iter_mut().zip(u).for_each(|(a, b)| *a |= b);
+            hashes.push((i, hash));
+        }
+        meter.add(chunk.len() as u64)?;
+        if wrong.len() >= MAX_WRONG {
+            break;
+        }
+    }
+    match wrong.len() {
+        0 => {}
+        1 => bail!("{}", wrong[0]),
+        n if n < MAX_WRONG => bail!("{n} entries are wrong:\n  {}", wrong.join("\n  ")),
+        _ => bail!("many entries are wrong; the first {MAX_WRONG}:\n  {}", wrong[..MAX_WRONG].join("\n  ")),
+    }
+    meter.finish();
+    let mut remarks: Vec<String> = (0..fields.len()).filter(|&i| !used[i]).map(|i| {
+        let (list, p) = fields.name(i);
+        format!("{list} has {p:?}, which names nothing in any entry")
+    }).collect();
+    let name = |i: usize| input.entries[i].headword.as_str();
+    hashes.sort_by(|a, b| (name(a.0), a.1).cmp(&(name(b.0), b.1)));
+    let equal: Vec<&str> = hashes.chunk_by(|a, b| a.1 == b.1 && name(a.0) == name(b.0)).filter(|c| c.len() > 1).map(|c| name(c[0].0)).collect();
+    if !equal.is_empty() {
+        remarks.push(format!("{} headwords have the same entry more than once: {:?}", equal.len(), &equal[..equal.len().min(5)]));
+    }
+    Ok(remarks)
+}
+
 type FtsOut = (Vec<u8>, Vec<u8>, Vec<u8>, FtsStats, u32);
 
 fn build_fts(
     input: &BuildInput,
     order: &[usize],
-    ct: format::ContentType,
-    styles: &render::Styles,
+    renderer: &Renderer,
     job: &dyn Job,
 ) -> Result<FtsOut> {
     let norm = &input.meta.normalization;
@@ -802,9 +894,8 @@ fn build_fts(
                 let mut b = Vec::new();
                 input.bodies.read_body(order[id], &mut b)?;
                 let body = String::from_utf8(b).context("an entry body is not UTF-8")?;
-                let html = render::body_to_html(ct, &body, styles);
                 let mut t = String::new();
-                text::html_to_text(&html, &mut t);
+                renderer.text(&body, &mut t)?;
                 let mut counts: HashMap<String, u32> = HashMap::new();
                 let mut len = 0u32;
                 text::tokenize(&t, norm, |tok| {

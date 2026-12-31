@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use odix_core::format::ContentType;
+use odix_core::format::{ContentType, JsonMeta};
 use odix_core::{CaseFold, Odix};
 
 use crate::links;
@@ -31,6 +31,9 @@ pub struct SourceMeta {
     /// MDict compact HTML style sheet: marker number → [opening, closing], links as in the source.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub compact_styles: BTreeMap<String, [String; 2]>,
+    /// For entries in JSON: META `json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<JsonMeta>,
     pub casefold: CaseFold,
     #[serde(default)]
     pub strip_marks: bool,
@@ -63,6 +66,7 @@ impl SourceMeta {
             licence: m.licence.clone(),
             content: m.content,
             compact_styles: m.compact_styles.iter().map(|(k, [o, c])| (k.clone(), [fix(o), fix(c)])).collect(),
+            json: m.json.clone(),
             casefold: m.normalization.casefold,
             strip_marks: m.normalization.strip_marks,
             strip_chars: m.normalization.strip_chars.clone(),
@@ -86,6 +90,7 @@ impl SourceMeta {
         let format = match self.content {
             ContentType::Text => "Text",
             ContentType::Markdown => "Markdown",
+            ContentType::Json => "Json",
             ContentType::Html | ContentType::HtmlCompact => "Html",
         };
         h.insert("Format".into(), format.into());
@@ -138,6 +143,8 @@ pub struct ExportReport {
     /// For a dictionary with user data (USER): the `<name>.user` folder written, its item
     /// count and their total size.
     pub user_dir: Option<(PathBuf, usize, u64)>,
+    /// For entries in JSON: the `<name>.views` folder written, and its files.
+    pub views_dir: Option<(PathBuf, Vec<String>)>,
     pub bytes: u64,
 }
 
@@ -231,6 +238,11 @@ pub fn export_text(odix: &Odix, out: &Path, opts: &ExportOptions) -> Result<Expo
         let dir = sidecar(out, "user");
         let (n, size) = crate::user_data::write_dir(odix, &dir)?;
         rep.user_dir = Some((dir, n, size));
+    }
+    if let Some(v) = odix.views()? {
+        let dir = sidecar(out, "views");
+        let files = crate::views::write_dir(&dir, &v)?;
+        rep.views_dir = Some((dir, files));
     }
     Ok(rep)
 }

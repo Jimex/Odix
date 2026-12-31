@@ -1,0 +1,136 @@
+run
+{
+  "phonetic": {
+    "uk": "/rʌn/",
+    "us": "/rʌn/"
+  },
+  "pronunciation": {
+    "audio": {
+      "uk": "audio/run-uk.mp3",
+      "us": "audio/run-us.mp3"
+    }
+  },
+  "partsOfSpeech": [
+    {
+      "type": "verb",
+      "senses": [
+        {
+          "id": "run-v-1",
+          "definition": "to move quickly on foot",
+          "translations": {
+            "zh": "跑；奔跑"
+          },
+          "examples": [
+            {
+              "text": "She runs five kilometres every morning.",
+              "translation": "她每天早上跑五公里。"
+            }
+          ],
+          "subSenses": [
+            {
+              "definition": "to run in a race",
+              "translation": "参加赛跑",
+              "examples": [
+                {
+                  "text": "He is running in the marathon."
+                }
+              ]
+            }
+          ],
+          "synonyms": [
+            "jog",
+            "sprint"
+          ]
+        },
+        {
+          "id": "run-v-2",
+          "definition": "to manage or operate something",
+          "translations": {
+            "zh": "经营；管理；运营"
+          },
+          "examples": [
+            {
+              "text": "She runs a small business.",
+              "translation": "她经营一家小企业。"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "noun",
+      "senses": [
+        {
+          "id": "run-n-1",
+          "definition": "an act of running",
+          "translations": {
+            "zh": "跑步；奔跑"
+          },
+          "examples": [
+            {
+              "text": "I went for a morning run."
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "relatedWords": {
+    "antonyms": [
+      "walk",
+      "stop"
+    ],
+    "collocations": [
+      "run a business",
+      "run a risk",
+      "run out of time"
+    ]
+  },
+  "illustrations": [
+    {
+      "type": "image",
+      "resource": "images/running.jpg",
+      "caption": "A person running"
+    }
+  ]
+}
+</>
+operate
+@@@LINK=run#run-v-2
+</>
+ran
+@@@LINK=run
+</>
+jog
+{"partsOfSpeech": [{"type": "verb", "senses": [{"id": "jog-1", "definition": ["to ", {"b": "run"}, " slowly, as in ", {"entry": "run", "text": "running"}, " for fun"]}]}]}
+</>
+gray
+{"see": ["colour"]}
+</>
+grey
+{ "see" : [ "colour" ] }
+</>
+lead
+{"note": "a heavy <b>metal</b> &amp; soft"}
+</>
+lead
+{"note": "to go <i>first</i>, see <a href=\"entry://run\">run</a>"}
+</>
+twin
+{"see": ["run"]}
+</>
+twin
+{"see": ["run"]}
+</>
+bare
+{}
+</>
+a<b & "c"
+{"other": {"<x>": "1 < 2 & \"3\"", "half": 0.50, "big": 12345678901234567890123, "ok": true}, "year": 1984}
+</>
+escapes
+{"other": {"a": "\u00e9 \u00E9 é", "slash": "a\/b", "emoji": "\ud83d\ude00", "line": "one\ntwo"}}
+</>
+deep
+{"partsOfSpeech": [{"type": "noun", "senses": [{"definition": "level 1", "subSenses": [{"definition": "level 2", "subSenses": [{"definition": "level 3", "subSenses": [{"definition": "level 4", "subSenses": [{"definition": "level 5", "subSenses": [{"definition": "level 6", "subSenses": [{"definition": "level 7", "subSenses": [{"definition": "level 8", "subSenses": [{"definition": "level 9", "subSenses": [{"definition": "level 10", "subSenses": [{"definition": "level 11", "subSenses": [{"definition": "level 12", "subSenses": [{"definition": "level 13", "subSenses": [{"definition": "level 14", "subSenses": [{"definition": "level 15", "subSenses": [{"definition": "level 16", "subSenses": [{"definition": "level 17", "subSenses": [{"definition": "level 18", "subSenses": [{"definition": "level 19", "subSenses": [{"definition": "level 20"}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}]}
+</>

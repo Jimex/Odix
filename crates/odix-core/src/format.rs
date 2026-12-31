@@ -67,9 +67,12 @@ pub mod sec {
     pub const ANCH: SectionType = *b"ANCH";
     /// The dictionary author's own data: named items the format gives no meaning (see `user`).
     pub const USER: SectionType = *b"USER";
+    /// The views that make HTML of entries in JSON (see `views`). Critical: without them there is
+    /// nothing to show.
+    pub const VIEW: SectionType = *b"VIEW";
 
-    pub const KNOWN: [SectionType; 16] =
-        [META, KEYS, MULT, HWRD, BIDX, ZDIC, BLKS, TMPL, FTSI, FTSP, FTSN, RANK, TOCS, VARS, ANCH, USER];
+    pub const KNOWN: [SectionType; 17] =
+        [META, KEYS, MULT, HWRD, BIDX, ZDIC, BLKS, TMPL, FTSI, FTSP, FTSN, RANK, TOCS, VARS, ANCH, USER, VIEW];
 }
 
 pub fn align_up(v: u64) -> u64 {
@@ -203,6 +206,52 @@ pub enum ContentType {
     Markdown,
     #[serde(rename = "text")]
     Text,
+    /// Made into HTML by the dictionary's views (`VIEW`) when it is shown.
+    #[serde(rename = "json")]
+    Json,
+}
+
+/// What programs need to know about entries in JSON: the rules they follow, and JSON Pointers to the
+/// fields that mean something (see `odix_view::fields`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct JsonMeta {
+    #[serde(default = "json_rules")]
+    pub rules: String,
+    #[serde(default = "view_rules")]
+    pub views: String,
+    /// Left out of search.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_search: Vec<String>,
+    /// Strings that hold HTML.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markup: Vec<String>,
+    /// Strings that name an entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<String>,
+}
+
+fn json_rules() -> String {
+    odix_view::JSON_RULES.into()
+}
+
+fn view_rules() -> String {
+    odix_view::VIEW_RULES.into()
+}
+
+impl Default for JsonMeta {
+    fn default() -> JsonMeta {
+        JsonMeta { rules: json_rules(), views: view_rules(), no_search: Vec::new(), markup: Vec::new(), words: Vec::new() }
+    }
+}
+
+impl JsonMeta {
+    pub fn is_supported(&self) -> bool {
+        self.rules == odix_view::JSON_RULES && self.views == odix_view::VIEW_RULES
+    }
+
+    pub fn fields(&self) -> odix_view::Result<odix_view::Fields> {
+        odix_view::Fields::new(&self.no_search, &self.markup, &self.words)
+    }
 }
 
 pub const TOKENIZER_PROFILE: &str = "odix-uax29-cjk2-1";
@@ -254,6 +303,9 @@ pub struct Meta {
     /// Compact HTML style table: marker number to [opening, closing].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub compact_styles: BTreeMap<String, [String; 2]>,
+    /// For entries in JSON, which must have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<JsonMeta>,
     pub normalization: NormProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokenizer: Option<TokenizerProfile>,

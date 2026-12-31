@@ -1,0 +1,21 @@
+{
+  "title": "Words in JSON",
+  "content": "json",
+  "json": {
+    "no_search": [
+      "/**/id",
+      "/pronunciation/audio",
+      "/illustrations/*/resource"
+    ],
+    "markup": [
+      "/note"
+    ],
+    "words": [
+      "/see/*",
+      "/relatedWords/antonyms/*",
+      "/**/synonyms/*",
+      "/**/entry"
+    ]
+  },
+  "casefold": "full"
+}

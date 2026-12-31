@@ -616,6 +616,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "minijinja"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
+dependencies = [
+ "indexmap",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -672,6 +681,7 @@ dependencies = [
  "fst",
  "levenshtein_automata",
  "memmap2",
+ "odix-view",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -755,6 +765,14 @@ dependencies = [
  "xxhash-rust",
  "zip",
  "zstd",
+]
+
+[[package]]
+name = "odix-view"
+version = "0.1.0"
+dependencies = [
+ "minijinja",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

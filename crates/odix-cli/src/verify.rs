@@ -58,6 +58,13 @@ pub fn run(a: Args) -> Result<()> {
         }
     }
 
+    match odix.views() {
+        Ok(Some(v)) => println!("  {} views OK", v.0.len()),
+        Ok(None) if odix.sections.iter().any(|s| s.kind == odix_core::format::sec::VIEW) => p.add("VIEW is there, but the entries aren't JSON".into()),
+        Ok(None) => {}
+        Err(e) => p.add(format!("views: {e}")),
+    }
+
     if !a.quick {
         let n = odix.entry_count();
         let pages = odix.meta.page_count.min(n);
@@ -70,7 +77,7 @@ pub fn run(a: Args) -> Result<()> {
                     continue;
                 }
             };
-            if let Err(e) = odix.entry_html(id) {
+            if let Err(e) = odix.check_entry(id) {
                 p.add(format!("entry {id} ({hw:?}): {e}"));
             }
             if id < n - pages {

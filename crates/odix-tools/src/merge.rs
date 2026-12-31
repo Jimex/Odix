@@ -37,11 +37,9 @@ use crate::convert::{convert_source_with, Link, Options, Record, Report, Resourc
 use crate::export::SourceMeta;
 use crate::source_text::TextSource;
 
-/// The hash a change's `base_hash` is checked against: XXH3-64 of the entry's HTML as
-/// [`Odix::entry_html`] gives it, as 16 lowercase hex digits.
+/// The hash a change's `base_hash` is checked against: [`Odix::entry_hash`].
 pub fn entry_hash(odix: &Odix, id: u32) -> Result<String> {
-    let html = odix.entry_html(id)?;
-    Ok(format!("{:016x}", xxhash_rust::xxh3::xxh3_64(html.as_bytes())))
+    Ok(odix.entry_hash(id)?)
 }
 
 /// One change of a JSON Lines patch.
@@ -680,6 +678,9 @@ pub fn merge_with(base: &Path, patches: &[PathBuf], opts: &MergeOptions, warn: &
 
     let built = {
         let odix = Odix::open(base).with_context(|| format!("opening {}", base.display()))?;
+        if odix.meta.content == ContentType::Json {
+            bail!("a dictionary whose entries are JSON can't be merged into yet");
+        }
         let mut model = Model::load(&odix)?;
         model.force = opts.force;
         for p in patches {

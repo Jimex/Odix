@@ -14,6 +14,8 @@ pub enum Phase {
     Read,
     /// Resolving redirects, sorting entries and building the key index.
     Keys,
+    /// Checking entries in JSON and their views, in entries.
+    Check,
     /// Indexing text, in entries.
     FullText,
     /// Training the zstd dictionary. This step can't be interrupted.

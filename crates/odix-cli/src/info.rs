@@ -64,6 +64,7 @@ pub fn run(a: Args) -> Result<()> {
             "templates": odix_tools::templates::PARTS.iter()
                 .map(|n| (n.to_string(), serde_json::Value::from(odix_tools::templates::part(tmpl, n).as_str())))
                 .collect::<serde_json::Map<_, _>>(),
+            "views": odix.views()?.map(|v| v.0),
             "resource_zips": zips.iter().map(|(p, e, b, u)| serde_json::json!({
                 "path": p, "exists": e, "bytes": b, "uuid": u,
                 "uuid_matches": u.as_deref().map(|u| u.eq_ignore_ascii_case(&uuid)),
@@ -92,6 +93,17 @@ pub fn run(a: Args) -> Result<()> {
         println!("  licence       {x}");
     }
     println!("  content       {:?}{}", m.content, if m.compact_styles.is_empty() { String::new() } else { format!(", {} compact styles", m.compact_styles.len()) });
+    if let Some(v) = odix.views()? {
+        println!("  views         {}", v.0.iter().map(|(n, t)| format!("{n} ({} bytes)", t.len())).collect::<Vec<_>>().join(", "));
+    }
+    if let Some(j) = &m.json {
+        println!("  JSON rules    {}, {}", j.rules, j.views);
+        for (name, list) in [("no_search", &j.no_search), ("markup", &j.markup), ("words", &j.words)] {
+            if !list.is_empty() {
+                println!("    {name:<11} {}", list.join("  "));
+            }
+        }
+    }
     println!("  entries       {} ({} pages), {} keys, {} blocks", h.entry_count, m.page_count, h.key_count, odix.block_count());
     if odix.anchor_count() > 0 {
         println!("  anchors       {} redirects to a place in an entry", odix.anchor_count());

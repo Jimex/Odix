@@ -132,21 +132,13 @@ impl Dict {
     pub fn scan(&self, from: u32, count: u32, re: &regex::Regex, in_word: bool, in_content: bool, strip_html: bool) -> anyhow::Result<Vec<u32>> {
         let end = from.saturating_add(count).min(self.odix.entry_count());
         let mut found = Vec::new();
-        let mut text = String::new();
         for id in from..end {
             if in_word && re.is_match(&self.odix.headword(id)?) {
                 found.push(id);
                 continue;
             }
             if in_content {
-                let html = self.odix.entry_html(id)?;
-                let hit = if strip_html {
-                    text.clear();
-                    odix_core::text::html_to_text(&html, &mut text);
-                    re.is_match(&text)
-                } else {
-                    re.is_match(&html)
-                };
+                let hit = if strip_html { re.is_match(&self.odix.entry_text(id)?) } else { re.is_match(&self.odix.entry_html(id)?) };
                 if hit {
                     found.push(id);
                 }

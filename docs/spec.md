@@ -107,6 +107,7 @@ Rules for the whole file:
 | `FTSN` | No | One-byte quantized length per entry, for ranking |
 | `RANK` | No | `u16` popularity per entry, for ordering completions |
 | `TOCS` | No | Table-of-contents trees, with slug and entry-link indexes |
+| `VIEW` | For JSON | The views that make HTML of entries in JSON. One zstd frame, marked critical. Not allowed with other content types. See [JSON](#json). |
 | `USER` | No | The dictionary author's own data: named items the format gives no meaning. See [Author's data](#authors-data-user). |
 
 ## Headword index
@@ -251,9 +252,10 @@ Entry *i* of the block is the bytes from offset *i* to offset *i* + 1. No scanni
 
 ### Entry bodies
 
-- The format is declared in `META` (`"content": "html"` for example). Four types are allowed; see Content types.
+- The format is declared in `META` (`"content": "html"` for example). Five types are allowed; see Content types.
 - Shared CSS, scripts and wrapper markup go in `TMPL` once, never repeated per entry; see Templates. Compact HTML's style markers are a separate mechanism, described under Content types.
 - Links to other entries use `entry://<headword>`. Links to resources use `res://<path>`.
+- Entries in JSON are stored in their [normal form](#normal-form).
 - Builders should minify HTML. Whitespace is wasted bytes even after compression.
 
 ### Builder settings
@@ -283,6 +285,7 @@ Each file declares one content type in `META`, and every entry body uses it. The
 | Compact HTML | `"html-compact"` | HTML with numbered style markers, expanded at read time | `Format="Html"` with `Compact="Yes"` (some files spell it `Compat`) |
 | Markdown | `"markdown"` | CommonMark with a few extensions | None |
 | Plain text | `"text"` | UTF-8 text | `Format="Text"` |
+| JSON | `"json"` | One JSON object, made into HTML by the dictionary's views | None |
 
 A file can't mix types. A Markdown dictionary that needs HTML for a few entries can use inline HTML, which CommonMark allows.
 
@@ -310,6 +313,84 @@ The trained zstd dictionary already compresses repeated tags well, so compact HT
 
 Rendered with HTML special characters escaped and line breaks kept. No other formatting.
 
+### JSON
+
+An entry is one JSON object with the fields its author chose; ODIX has no schema. The dictionary's **views**, templates in the `VIEW` section, make HTML of it when it is shown. The HTML is then treated like that of any other entry: `TMPL` goes around it, and its links are mapped. Links are not rewritten when the file is built, so views and markup use `entry://` and `res://`.
+
+`META` has an object `json`, which JSON needs:
+
+```json
+"json": {
+  "rules": "odix-json-1",
+  "views": "odix-view-1",
+  "no_search": ["/**/id", "/pronunciation/audio"],
+  "markup": ["/**/definition"],
+  "words": ["/synonyms/*", "/**/entry"]
+}
+```
+
+`rules` names the rules for the normal form, `views` those for the views. A reader refuses a file with a name that it doesn't know.
+
+#### Normal form
+
+By `odix-json-1`, an entry is an object as RFC 8259 defines it. Also refused are the same field twice in one object (compared after reading escapes), half a surrogate pair, `\u0000`, a byte order mark, and more than 128 levels of objects and lists.
+
+The normal form is the entry **without the spaces, tabs, line feeds and carriage returns outside strings. Nothing else changes:** not the order of fields, not how a number is written, not the escapes. It isn't JSON Canonicalization (RFC 8785).
+
+The file holds the normal form. The entry's `base_hash`, which says whether an entry is still the same, is XXH3-64 with seed 0 over its bytes, as 16 lowercase hex digits. (For the other content types it is taken over the entry's HTML.) So it doesn't change with the views.
+
+| Entry | `base_hash` |
+| --- | --- |
+| `{}` | `1349cde127705c16` |
+| `{"a":1}`, also written `{ "a" : 1 }` | `c5e3762ffc8453c6` |
+| `{"a":1.1}` | `44fb9b37cf9ae1ca` |
+| `{"a":1.10}` | `79a1b1777276755f` |
+| `{"a":"é"}` | `6eb1cbd073e2514e` |
+| `{"a":"\u00e9"}` | `e3eee6e53f35ffa3` |
+
+#### Fields a program needs to know
+
+The three lists are optional. They say what strings are, for search, checks and renaming, and never change what a view puts out. Their items are JSON Pointers (RFC 6901) in which `*` is any one field or item and `**` any number of levels, also none. In a name, `~2` stands for `*`.
+
+| List | Counts for | Meaning |
+| --- | --- | --- |
+| `no_search` | The value and everything in it | Left out of search |
+| `markup` | The value and everything in it | Its strings are HTML |
+| `words` | Only a string named by the pointer itself | The string is the headword of an entry, perhaps with `#anchor` |
+
+A string in both `markup` and `words` is an error. A string in none of the lists is text.
+
+#### `VIEW`
+
+One zstd frame with its content size, at most 16 MB of parts, laid out like [`TMPL`](#section-layout). A part's name is its file name. `entry.html` must exist; `schema.json`, a JSON Schema for editors, may. Readers ignore parts whose names don't end in `.html`.
+
+#### Views
+
+By `odix-view-1`, a view is a template in a small part of the Jinja language. It sees `entry` and `headword`, and nothing else.
+
+| | |
+| --- | --- |
+| Tags | `if`, `elif`, `else`, `for` with `loop`, `set` with a value, `with`, `include` with a name in quotes |
+| Filters | `markup`, `tojson`, `entry_link`, `res`, `items`, `join`, `length`, `first`, `last`, `default` |
+| Tests | `is defined`, `is string`, `is sequence`, `is mapping`, with or without `not` |
+| Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, two values at a time |
+| Logic | `and`, `or`, `not`, `a if b else c` |
+
+Everything else is an error in the view: calculating, calling functions, macros, `extends`, `raw`, `safe`.
+
+- **What `{{ … }}` puts out is escaped for HTML** (`&`, `<`, `>`, `"`, `'`), wherever it stands. A missing field, `null`, a list or an object can't be put out; a missing field can be tested, looped over and given a default.
+- **`markup`** puts a string out as it is, byte for byte, with any tags, attributes, comments and scripts, also tags of the author's own. The string must stand by itself: each tag closed in order, nothing left open, no `html`, `head`, `body`, `frameset` or `plaintext`. `/>` closes only HTML's own empty elements and those in SVG and MathML. Otherwise the entry is an error; it is never changed.
+- **`tojson`** puts a value out as JSON, for scripts: `f({{ entry.senses|tojson }})`. `<`, `>`, `&`, `'` and U+2028 and U+2029 are written as `\uXXXX`, so that it can't end a script element or an attribute in single quotes.
+- **`entry_link`** and **`res`** make `entry://` and `res://` links of a word or path. Characters that would break the link are percent-encoded.
+
+**Numbers** are put out with the characters they have in the entry, and compared by their exact decimal value: `1.10 == 1.1`. Values of different kinds are never equal. `<` and the like are for two numbers or two texts, and an error otherwise. Lists and objects can't be compared.
+
+**Scripts are the author's responsibility.** ODIX stores and gives back the JSON, follows these rules and escapes as described. Escaping for HTML doesn't make a value safe in a script, and neither the check of `markup` nor `tojson` makes a script harmless. A dictionary with scripts can do what an HTML dictionary with scripts can do.
+
+#### When an entry can't be shown
+
+A builder renders every entry and writes no file if one fails. A reader shows an entry that its views fail with in a plain form, its fields and values escaped, in an element with the attribute `data-odix-error`; the other entries of the page aren't affected. Readers limit what a view may do. The reference reader allows 20 million engine steps, 16 MB of HTML and 500 levels of includes and nesting; the builder allows less, so that what could be built can be shown.
+
 ### Full-text indexing
 
 Each type is reduced to plain text before tokenizing:
@@ -320,6 +401,7 @@ Each type is reduced to plain text before tokenizing:
 | Compact HTML | Body after marker expansion, with tags removed |
 | Markdown | Text from the parser's output, so syntax characters such as `#` and `*` are not indexed |
 | Plain text | Body as is |
+| JSON | The strings of the entry in their order, but not those in `no_search`, with a space between two that have none there. Of those in `markup`, the text without tags, comments, scripts and styles. Names of fields and numbers are not indexed. The views play no part. |
 
 ## Templates
 
@@ -597,7 +679,7 @@ Readers always check the header, check sections only on demand, and ignore optio
 | New optional section | Minor | Ignore it |
 | New field in `META` JSON | None | Ignore it |
 | New required section, or a changed layout of an existing one | Major | Refuse the file |
-| New normalization or tokenizer profile | None, new profile name | Refuse if they don't know the profile |
+| New normalization or tokenizer profile, or new rules for JSON or views | None, new name | Refuse if they don't know the name |
 
 A section marked critical in the section table must be understood. A reader that meets an unknown critical section refuses the file rather than showing wrong results.
 
@@ -887,7 +969,7 @@ Six decisions remain before v1.0; questions 2 and 6 are decided. Each has a reco
 | 3 | How should Chinese, Japanese, Korean and Thai be tokenized? | Character pairs; dictionary-based word splitting | Character pairs for Chinese, Japanese and Korean in v1. Thai needs word splitting; define it as a separate profile later. |
 | 4 | Should full-text postings store word positions? | No positions, check phrases by scanning candidates; positional index | No positions in v1. Revisit if phrase queries miss the latency target. |
 | 5 | Is content protection needed in v1? | Define the `ENCR` scheme now; leave it reserved | Leave it reserved unless a publisher needs it before launch. |
-| 6 | Are entry formats other than HTML needed? | HTML only; also structured JSON entries | Decided: HTML, compact HTML, Markdown and plain text. See Content types. |
+| 6 | Are entry formats other than HTML needed? | HTML only; also structured JSON entries | Decided: HTML, compact HTML, Markdown, plain text and JSON. See Content types. |
 | 7 | What should the format be called? | Keep "LDX" and `.ldx`; choose another name | Decided: ODIX (Open Dictionary Index & Text). Dictionaries are `.odix` files and resources are standard `.zip` files. The header magic became ODIX (9 bytes), so the header fields moved 8 bytes later; everything after the header is unchanged. ODIX is the only supported format: files from the LDX design period are not read. |
 | 8 | What is the default block size? | 8, 16 or 32 KB | Start at 16 KB and set the default from the benchmark results. |
 

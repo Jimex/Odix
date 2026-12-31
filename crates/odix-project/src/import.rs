@@ -268,6 +268,7 @@ pub(crate) fn open_source(files: &[PathBuf], job: &dyn Job) -> Result<Opened> {
     let hashes = files.iter().map(|f| hash_file(f, job)).collect::<Result<Vec<_>>>()?;
     if kind == Kind::Odix {
         let src = OdixSource::open(first)?;
+        no_json(src.odix.meta.content)?;
         let mut warnings = Vec::new();
         if src.pages > 0 {
             warnings.push(format!("{} pages were left out; a project can't hold them", src.pages));
@@ -286,10 +287,18 @@ pub(crate) fn open_source(files: &[PathBuf], job: &dyn Job) -> Result<Opened> {
         Some(p) => SourceMeta::read(&p)?,
         None => SourceMeta { title: stem(first), ..plain_settings() },
     };
+    no_json(meta.content)?;
     let given = take("templates", Path::is_dir).map(|d| templates::read_dir(&d)).transpose()?;
     let src = TextSource::open(files, meta.to_header())?;
     let warnings = src.warnings.clone();
     Ok(Opened { src: Box::new(src), kind: "text", files: hashes, settings: Some(meta), given, found, warnings, single: 0, minified: None })
+}
+
+fn no_json(c: ContentType) -> Result<()> {
+    if c == ContentType::Json {
+        return Err(Error::Invalid("a project can't hold entries in JSON yet".into()));
+    }
+    Ok(())
 }
 
 pub(crate) fn stem(p: &Path) -> String {
@@ -311,6 +320,7 @@ fn plain_settings() -> SourceMeta {
         licence: None,
         content: ContentType::Html,
         compact_styles: BTreeMap::new(),
+        json: None,
         casefold: CaseFold::Full,
         strip_marks: false,
         strip_chars: String::new(),

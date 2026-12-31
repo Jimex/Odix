@@ -45,6 +45,7 @@ impl ProjectSource {
             licence: None,
             content: d.content,
             compact_styles: d.compact_styles.clone(),
+            json: None,
             casefold: d.casefold,
             strip_marks: d.strip_marks,
             strip_chars: d.strip_chars.clone(),

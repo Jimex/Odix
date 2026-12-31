@@ -12,7 +12,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 
 use odix_core::render::Templates;
-use odix_core::Odix;
+use odix_core::{ContentType, Odix};
 
 /// The part names, which are also the file names without `.html`.
 pub const PARTS: [&str; 5] = ["page_head", "body_header", "body_footer", "entry_header", "entry_footer"];
@@ -96,9 +96,11 @@ pub fn write_dir(dir: &Path, t: &Templates) -> Result<Vec<String>> {
     Ok(written)
 }
 
-/// Whether the file was built from given templates (META `source.templates`).
+/// Whether the file was built from given templates (META `source.templates`). Those around entries
+/// in JSON always are: they can't be put back into the entries.
 pub fn is_given(odix: &Odix) -> bool {
     odix.meta.source.as_ref().and_then(|s| s.get(SOURCE_KEY)).and_then(|v| v.as_str()) == Some(SOURCE_GIVEN)
+        || odix.meta.content == ContentType::Json && odix.templates().is_ok_and(|t| !t.is_empty())
 }
 
 /// One line about the parts: their names and sizes, or "(none)".

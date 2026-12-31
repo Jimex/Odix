@@ -1,0 +1,10 @@
+<div class="hw">{{ headword }}</div>
+{%- for lang, ipa in entry.phonetic|items %}<span class="ipa {{ lang }}">{{ ipa }}{% if entry.pronunciation.audio[lang] %}<a href="{{ entry.pronunciation.audio[lang]|res }}">♪</a>{% endif %}</span>{% endfor %}
+{%- for p in entry.partsOfSpeech %}<div class="pos">{{ p.type }}</div>{% with senses = p.senses %}{% include "senses.html" %}{% endwith %}{% endfor %}
+{%- if entry.see %}<p class="see">{% for w in entry.see %}<a href="{{ w|entry_link }}">{{ w }}</a>{% endfor %}</p>{% endif %}
+{%- if entry.note %}<p class="note">{{ entry.note|markup }}</p>{% endif %}
+{%- if entry.year is defined %}<i>{{ entry.year }}</i>{% endif %}
+{%- for name, value in entry.other|items %}<p>{{ name }}: {{ value }}</p>{% endfor %}
+{%- if entry.relatedWords.antonyms %}<p class="ant">{% for w in entry.relatedWords.antonyms %}<a href="{{ w|entry_link }}">{{ w }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+{%- if entry.relatedWords.collocations %}<ul class="col">{% for w in entry.relatedWords.collocations %}<li>{{ w }}</li>{% endfor %}</ul>{% endif %}
+{%- for i in entry.illustrations %}<figure><img src="{{ i.resource|res }}" alt="{{ i.caption|default('') }}">{% if i.caption %}<figcaption>{{ i.caption }}</figcaption>{% endif %}</figure>{% endfor %}

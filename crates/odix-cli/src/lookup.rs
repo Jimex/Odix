@@ -74,6 +74,9 @@ pub fn run(a: Args) -> Result<()> {
         let html = if a.html { Some(odix.entry_html(h.entry_id)?) } else { None };
         if a.json {
             out.push(serde_json::json!({"id": h.entry_id, "headword": hw, "variant": h.variant, "anchor": anchor, "base_hash": hash, "text": text, "html": html}));
+            if odix.meta.content == odix_core::ContentType::Json {
+                out.last_mut().unwrap()["json"] = String::from_utf8_lossy(&odix.entry_raw(h.entry_id)?).into();
+            }
             continue;
         }
         if n > 0 && !a.brief {

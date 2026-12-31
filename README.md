@@ -22,6 +22,7 @@ A file starts with the 9-byte magic `ODIX\0\r\n\x1a\n` and a 64-byte header (for
 
 | Crate | What it is |
 |---|---|
+| `crates/odix-view` | Entries in JSON: their normal form, their fields, and the views that make HTML of them. |
 | `crates/odix-core` | The reader shared by the Android and Windows apps: open, exact/prefix/fuzzy lookup, full-text search, rendering (compact HTML, Markdown, text) and page assembly. The apps reach it through `odix-ffi`. |
 | `crates/odix-build` | The writer. |
 | `crates/odix-ffi` | The apps' native library: JNI bindings for the DictTango Android app (`cn.jimex.dict.engine.odix.OdixNative`, `libodix_ffi.so`, built with `bench/build-android-ffi.sh`) and a C API for the Windows app (`odix_ffi.dll`, declared in [`include/odix.h`](crates/odix-ffi/include/odix.h), built with `bench/build-windows-ffi.sh`). |
@@ -70,7 +71,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | Command | What it does |
 |---|---|
 | `odix-cli convert <x.mdx> [-o folder]` | MDX (and its MDD files, or its `x.res.zip` files) → `x.odix` + `x.res.zip`, beside the MDX unless `-o` is given, then a full check against the MDX. Options: block size, zstd dictionary size and level, `--no-fts`, `--expand-compact`, `--casefold` (default: the MDX's KeyCaseSensitive), `--strip-chars` (characters to ignore in keys; default none, see [Keys](#keys)), `--link-anchors keep` or `ignore` (default: keep, see [Redirects](#keys)), `--no-redirect-hints`, `--no-templates`, `--no-resources`, `--no-verify`, `--json report.json`, `--force` to overwrite the `.odix`. `--user-data <folder>` (or an `x.user` folder beside the MDX) stores every file in the folder in the [`USER` section](docs/spec.md#authors-data-user), the author's own data. |
-| `odix-cli build <source.txt…> [-o x.odix]` | MDict source text (what MdxBuilder reads) → `.odix`, then the same check against the source as `convert`. Settings come from `--like x.odix`, `--meta x.meta.json`, or `<source>.meta.json` when it is there (its `custom` object, any JSON you like, goes into META as it is: see [META `custom`](docs/spec.md#builder-output)), and then the options: `--title`, `--description` or `--description-file`, `--stylesheet` (MDict compact HTML style sheet), `--format html, text or markdown`, `--languages`, `--author`, `--licence`, the key options and `--link-anchors` of `convert`, `--templates <folder>` (page and entry templates, see [Templates](#templates)), and `--resources <sources…>` (as `odix-cli res pack` takes them) for `<name>.res.zip`. User data comes from `--user-data <folder>`, a `<source>.user` folder, or the `--like` file. |
+| `odix-cli build <source.txt…> [-o x.odix]` | MDict source text (what MdxBuilder reads) → `.odix`, then the same check against the source as `convert`. Settings come from `--like x.odix`, `--meta x.meta.json`, or `<source>.meta.json` when it is there (its `custom` object, any JSON you like, goes into META as it is: see [META `custom`](docs/spec.md#builder-output)), and then the options: `--title`, `--description` or `--description-file`, `--stylesheet` (MDict compact HTML style sheet), `--format html, text, markdown or json`, `--languages`, `--author`, `--licence`, the key options and `--link-anchors` of `convert`, `--templates <folder>` (page and entry templates, see [Templates](#templates)), and `--resources <sources…>` (as `odix-cli res pack` takes them) for `<name>.res.zip`. User data comes from `--user-data <folder>`, a `<source>.user` folder, or the `--like` file. |
 | `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict source text: every entry, then every variant or redirect key as an `@@@LINK=` entry with its anchor, UTF-8 with CRLF. `res://` links go back to the relative and `sound://` links MDict uses, and the shared style sheet and script links back to the start of every entry (`--keep-links`, `--no-page-head` to leave them). Writes `x.meta.json` (the settings `build` reads) and, for compact HTML, `x.stylesheet.txt` beside it, and prints the `build` command that makes the dictionary again. A dictionary built from given templates is written as bare entries plus its `x.templates` folder. User data is written to an `x.user` folder, one file for each item. |
 | `odix-cli merge <x.odix> <patch…> [-o out.odix]` | Applies changes and rebuilds the file in place, keeping the old one as `x.odix.bak` (`--no-backup`). The UUID, settings, given templates, `created` date, `source` note and resource ZIPs stay; META gets a `modified` date and the merge is noted in `source.merges`. Patches are applied in order (see below). `--dry-run` only reports, `--strict` writes nothing when a change is not found or conflicts, `--force` applies changes that are conflicts, such as those whose `base_hash` no longer matches, `--resources-add <sources…>` adds files to the resource ZIP. Nothing is replaced when the check of the result fails. User data stays as it is. |
 | `odix-cli lookup <x.odix> <word> [--brief] [--html] [--json] [--prefix n] [--page]` | Looks a word up with the dictionary's key rules and prints each entry it finds, in lookup order, as text: paragraphs, line breaks and list items kept, tags removed. Each entry's line gives its id and the `base_hash` a JSON Lines change can carry. When nothing is found, the nearest words of the word list are suggested. `--brief` lists the entries without their text, `--html` prints their HTML as stored, `--json` gives id, headword, `base_hash` and text. `--prefix n` lists the first n rows of the word list instead, as the app shows them, and `--page` prints the whole page: the entries in their templates. |
@@ -85,7 +86,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli project check <x.odixproj>` | Reports redirects that lead nowhere or in circles, media that are linked but missing, shared libraries that can't be used, and headwords no lookup can find. Links to words without an entry, and redirects to a place that isn't in their entry, are mentioned too. |
 | `odix-cli project info <x.odixproj> [--json]` | A project's settings, its counts, where it came from, and the paths of its libraries and newest builds. |
 | `odix-cli solution build <x.odixsln> [--profile name]` | Builds the projects of a Solution one after another, each as `project build` does. Fails when one of them was not built. |
-| `odix-cli info <x.odix> [--json]` | Header, META, templates, sections and the resource ZIPs (present, UUID matching). Also the user data items. |
+| `odix-cli info <x.odix> [--json]` | Header, META, templates, views, sections and the resource ZIPs (present, UUID matching). Also the user data items. |
 | `odix-cli user list <x.odix> [--json]` | The user data items (the author's own data in the `USER` section): size, stored size and name. |
 | `odix-cli user get <x.odix> <name> [-o file]` | Writes one user data item to a file, or to standard output. |
 | `odix-cli verify <x.odix> [--quick] [--no-resource-read] [--against x.mdx]` | Section checksums, every entry decoded, every headword and variant key found by lookup, the resource ZIPs read and their UUIDs checked. `--against` also looks up every key of the MDX. Every user data item is read and checked against its checksum. |
@@ -142,6 +143,50 @@ Shared page markup goes in the file's `TMPL` section once instead of in every en
 A file left out is an empty part, but the folder needs at least one of them; other files are ignored. Files are UTF-8; a BOM and the line breaks at the end of a file are dropped. Links are rewritten as in the entries (`style.css` becomes `res://style.css`). The entry parts may use `{{headword}}`, `{{entry_id}}`, `{{anchor}}` and `{{dict_title}}`, the page parts only `{{dict_title}}`; the reader fills them in. Given templates work with every content type, so Markdown and text dictionaries can have CSS too. The entries are stored as written, and META `source.templates` is `"given"`.
 
 Without `--templates`, `build` uses the `<first source name>.templates` folder when there is one, then the given templates of the `--like` file. `export` writes a dictionary built from given templates as bare entries plus `<name>.templates`, so `export` then `build` needs no option; `merge` keeps the templates as they are. `odix-cli lookup <x.odix> <word> --page` prints the page a reader assembles. See [`examples/cli/WithTemplates`](examples/cli/WithTemplates).
+
+### Entries in JSON
+
+An entry can be a JSON object with the fields you choose. It is stored as JSON, and views that you write make HTML of it when it is shown, so you can change how a dictionary looks without changing its entries. The [specification](docs/spec.md#json) has all the rules.
+
+The source text has a JSON object as the body of each entry, over as many lines as you like. Redirects are as in any source text:
+
+```text
+run
+{
+  "senses": [
+    { "id": "run-1", "definition": "to move <b>quickly</b>", "see": ["jog"] }
+  ]
+}
+</>
+ran
+@@@LINK=run
+</>
+```
+
+The views go in a folder `<source name>.views` beside it, or in one given with `--views`. `entry.html` is the view of an entry and may include others in the folder:
+
+```html
+<h1>{{ headword }}</h1>
+{% for s in entry.senses %}
+  <p id="{{ s.id }}">{{ s.definition|markup }}</p>
+  {% for w in s.see %}<a href="{{ w|entry_link }}">{{ w }}</a>{% endfor %}
+{% endfor %}
+```
+
+- `{{ … }}` escapes HTML. `|markup` puts a string out exactly as you wrote it, with your own tags and scripts. For a value inside a script, use `|tojson`: HTML escaping doesn't make it safe there. Your scripts are your responsibility.
+- Links in views and markup are written as `entry://word` and `res://path/file.png`. They aren't rewritten as MDict's relative links are.
+- `<source name>.meta.json` says what the fields are, for search and checks:
+
+```json
+{
+  "title": "My words",
+  "content": "json",
+  "casefold": "full",
+  "json": { "no_search": ["/**/id"], "markup": ["/**/definition"], "words": ["/**/see/*"] }
+}
+```
+
+`build` renders every entry. If some are wrong, it names the first 20 and writes nothing. `export` writes the entries, the settings and the views back, and `build` makes the same dictionary of them. `merge` and dictionary projects can't handle JSON yet, and versions of `odix-cli` and the apps from before it refuse such a file.
 
 ### Dictionary projects
 

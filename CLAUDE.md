@@ -43,7 +43,8 @@ The apps carry prebuilt copies of these libraries and rebuild `.odix` files them
 ## Architecture
 
 ```
-odix-core          reader: open, lookup/prefix/fuzzy/full-text, rendering, page assembly
+odix-view          entries in JSON: normal form, fields, views; knows no files
+odix-core          reader: open, lookup/prefix/fuzzy/full-text, rendering, page assembly; uses view
 odix-build         writer; uses core
 mdx                standalone MDict MDX/MDD reader
 odix-tools         convert/build/export/merge/resources library; uses core, build, mdx
@@ -71,6 +72,7 @@ A 64-byte header (starting with the 9-byte magic `ODIX\0\r\n\x1a\n`), a section 
 - `BIDX`/`BLKS`/`ZDIC`: block index, zstd entry blocks, trained zstd dictionary
 - `TMPL`: shared page and entry templates
 - `FTSI`/`FTSP`/`FTSN`: full-text index
+- `VIEW`: the views of entries in JSON (critical)
 - `USER`: the author's own large data, read only on request
 - `RANK`, `TOCS`: specified, but not implemented by the reader or writer
 
@@ -84,6 +86,16 @@ Invariants to preserve:
 Rebuild paths drop anything they aren't told about. A new META field or section has to be carried through `build` (including `--like`), `export` (`SourceMeta` or a sidecar folder) and `merge`, and shown by `info` and checked by `verify` where that applies. META `custom` and the `USER` section are the examples to follow. Update both specs (`docs/spec.md`, `docs/spec.zh-CN.md`) and both READMEs, which mirror each other's structure.
 
 `META.source` belongs to the tools (origin, merge history, given templates); author data goes in `custom` (small) or `USER` (large).
+
+### Entries in JSON
+
+[docs/spec.md](docs/spec.md#json) has the rules, [docs/json-content.md](docs/json-content.md) the design and the phases that are still to come (`merge`, the apps, projects).
+
+- Entries are stored as JSON and made into HTML at reading time by `odix-view`. `base_hash` is of the stored JSON, never of the HTML.
+- Never pass an entry through `serde_json` or another general library: it loses the order of fields and the characters of numbers. `odix_view::json` is the only reader of entries.
+- What `odix-view-1` accepts and puts out is part of the format. The engine (MiniJinja) is pinned to one version; `tests/json/words.html` and the engine's tests must pass unchanged before it is updated. Anything new for views needs a new rules name.
+- `markup` puts out what the author wrote or fails; it must never change a tag or attribute.
+- Everything that renders or takes text out of an entry goes through `Renderer` in [render.rs](crates/odix-core/src/render.rs), which knows every content type.
 
 ### Pages
 

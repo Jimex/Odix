@@ -125,7 +125,7 @@ let content = PageContent {
 let page = content.assemble(&host);
 ```
 
-`html` is HTML with links as an ODIX file has them. `render::body_to_html` converts Markdown, text and compact HTML; `odix_tools::links::rewrite` turns MDict's relative and `sound://` links into `res://`.
+`html` is HTML with links as an ODIX file has them. `render::body_to_html` converts Markdown, text and compact HTML; an entry in JSON needs the dictionary's views, so a `Renderer` makes its HTML (one that fails comes in a plain form with `data-odix-error`); `odix_tools::links::rewrite` turns MDict's relative and `sound://` links into `res://`.
 
 ## Example: three applications
 

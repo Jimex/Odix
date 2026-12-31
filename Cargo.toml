@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/odix-core", "crates/odix-build", "crates/mdx", "crates/odix-tools", "crates/odix-project", "crates/odix-workspace", "crates/odix-cli", "crates/odix-prefix-bench", "crates/odix-ffi"]
+members = ["crates/odix-view", "crates/odix-core", "crates/odix-build", "crates/mdx", "crates/odix-tools", "crates/odix-project", "crates/odix-workspace", "crates/odix-cli", "crates/odix-prefix-bench", "crates/odix-ffi"]
 
 [workspace.package]
 edition = "2021"
@@ -8,6 +8,7 @@ version = "0.1.0"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+odix-view = { path = "crates/odix-view" }
 odix-core = { path = "crates/odix-core" }
 odix-build = { path = "crates/odix-build" }
 odix-tools = { path = "crates/odix-tools" }

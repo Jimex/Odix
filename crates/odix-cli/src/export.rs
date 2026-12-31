@@ -47,6 +47,9 @@ pub fn run(a: Args) -> Result<()> {
     if let Some((d, n, size)) = &r.user_dir {
         println!("  {}  ({n} user data items, {})", d.display(), mb(*size));
     }
+    if let Some((d, files)) = &r.views_dir {
+        println!("  {}  ({})", d.display(), files.join(", "));
+    }
     if r.anchors > 0 {
         println!("  {} redirects lead to a place in their entry, written as word#anchor", r.anchors);
     }

@@ -10,12 +10,13 @@ use fst::{IntoStreamer, Map, Streamer};
 use memmap2::Mmap;
 
 use crate::error::{corrupt, Error, Result};
-use crate::format::{self, sec, Header, Meta, SectionEntry, SectionType};
+use crate::format::{self, sec, ContentType, Header, Meta, SectionEntry, SectionType};
 use crate::lev;
 use crate::page::{HostPage, PageContent, PageEntry};
-use crate::render::{self, Styles, Templates};
+use crate::render::{Renderer, Templates};
 use crate::user::{self, UserItem};
 use crate::varint;
+use crate::views;
 
 /// A range of the mapped file, usable as FST storage.
 #[derive(Clone)]
@@ -70,6 +71,7 @@ pub struct Odix {
     blks: Range,
     zdic: Option<Range>,
     tmpl: Option<Range>,
+    view: Option<Range>,
     user: Option<Range>,
     pub(crate) ftsi: Option<Map<Bytes>>,
     pub(crate) ftsp: Range,
@@ -77,7 +79,7 @@ pub struct Odix {
     ddict: OnceLock<zstd_safe::DDict<'static>>,
     templates: OnceLock<Templates>,
     user_items: OnceLock<Vec<UserItem>>,
-    styles: Styles,
+    renderer: OnceLock<Renderer>,
     state: Mutex<Option<DecodeState>>,
     cache_capacity: usize,
 }
@@ -198,6 +200,14 @@ impl Odix {
         if !meta.normalization.is_supported() {
             return Err(Error::Unsupported(format!("normalization profile {}", meta.normalization.name)));
         }
+        if meta.content == ContentType::Json {
+            need(sec::VIEW)?;
+            match &meta.json {
+                Some(j) if j.is_supported() => {}
+                Some(j) => return Err(Error::Unsupported(format!("entries in JSON by the rules {} and {}", j.rules, j.views))),
+                None => return corrupt("entries in JSON without META json"),
+            }
+        }
         let keys_r = need(sec::KEYS)?;
         let keys = Map::new(Bytes { map: map.clone(), start: keys_r.0, end: keys_r.1 })
             .map_err(|e| Error::Corrupt(format!("KEYS: {e}")))?;
@@ -224,7 +234,6 @@ impl Odix {
             Ok(Some((m, (fe, r.1))))
         };
         let (vars, anch) = (fst_and_area(sec::VARS, "VARS")?, fst_and_area(sec::ANCH, "ANCH")?);
-        let styles = render::styles_from_meta(&meta.compact_styles);
         Ok(Odix {
             vars,
             anch,
@@ -234,6 +243,7 @@ impl Odix {
             blks: need(sec::BLKS)?,
             zdic: find(sec::ZDIC),
             tmpl: find(sec::TMPL),
+            view: find(sec::VIEW),
             user: find(sec::USER),
             ftsp: find(sec::FTSP).unwrap_or((0, 0)),
             ftsn: find(sec::FTSN).unwrap_or((0, 0)),
@@ -246,7 +256,7 @@ impl Odix {
             ddict: OnceLock::new(),
             templates: OnceLock::new(),
             user_items: OnceLock::new(),
-            styles,
+            renderer: OnceLock::new(),
             state: Mutex::new(None),
             cache_capacity: 32,
         })
@@ -721,14 +731,70 @@ impl Odix {
         self.with_entry(id, |b| b.to_vec())
     }
 
+    fn entry_source(&self, id: u32) -> Result<String> {
+        Ok(String::from_utf8(self.entry_raw(id)?).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    }
+
+    /// The views of a dictionary whose entries are JSON; None for the other content types.
+    pub fn views(&self) -> Result<Option<odix_view::Views>> {
+        self.view.filter(|_| self.meta.content == ContentType::Json).map(|r| views::read(self.slice(r))).transpose()
+    }
+
+    /// Made when the first entry is shown, not on open.
+    fn renderer(&self) -> Result<&Renderer> {
+        if let Some(r) = self.renderer.get() {
+            return Ok(r);
+        }
+        let r = Renderer::new(&self.meta, self.views()?.as_ref(), odix_view::Limits::READER)?;
+        Ok(self.renderer.get_or_init(|| r))
+    }
+
     /// The entry converted to HTML (compact markers expanded, Markdown and
-    /// text rendered), without the entry header and footer.
+    /// text rendered, JSON through the views), without the entry header and footer. An entry in
+    /// JSON that its views fail with comes in a plain form that says so (`data-odix-error`).
     pub fn entry_html(&self, id: u32) -> Result<String> {
-        let ct = self.meta.content;
-        self.with_entry(id, |b| {
-            let s = String::from_utf8_lossy(b);
-            render::body_to_html(ct, &s, &self.styles).into_owned()
-        })
+        match self.entry_html_checked(id) {
+            Err(e) if e.is_of_entry() => Ok(odix_view::plain_view(&self.entry_source(id)?, &e.to_string())),
+            x => x,
+        }
+    }
+
+    /// [`Odix::entry_html`], with the error of the views instead of the plain form.
+    pub fn entry_html_checked(&self, id: u32) -> Result<String> {
+        // The block cache is locked only while the entry is copied, so no thread waits for
+        // another's rendering.
+        let body = self.entry_source(id)?;
+        let headword = if self.meta.content == ContentType::Json { self.headword(id)? } else { String::new() };
+        self.renderer()?.html(&headword, body)
+    }
+
+    /// Whether an entry is what the format wants it to be, beyond that it can be read: for JSON its
+    /// normal form, its fields and its views.
+    pub fn check_entry(&self, id: u32) -> Result<()> {
+        if self.meta.content != ContentType::Json {
+            return self.entry_html(id).map(drop);
+        }
+        let r = self.renderer()?;
+        let used = &mut vec![false; r.fields().map_or(0, |f| f.len())];
+        let body = self.with_entry(id, |b| String::from_utf8(b.to_vec()))?.map_err(|_| Error::Corrupt("the entry is not UTF-8".into()))?;
+        r.check(&self.headword(id)?, &body, used)
+    }
+
+    /// What search finds in an entry, as the full-text index has it.
+    pub fn entry_text(&self, id: u32) -> Result<String> {
+        let mut out = String::new();
+        self.renderer()?.text(&self.entry_source(id)?, &mut out)?;
+        Ok(out)
+    }
+
+    /// The hash that says whether an entry is still the same (a change's `base_hash`): XXH3-64, as 16
+    /// lowercase hex digits, of its HTML; for JSON of the entry as it is stored, whatever the views.
+    pub fn entry_hash(&self, id: u32) -> Result<String> {
+        let of = |b: &[u8]| format!("{:016x}", xxhash_rust::xxh3::xxh3_64(b));
+        if self.meta.content == ContentType::Json {
+            return self.with_entry(id, of);
+        }
+        Ok(of(self.entry_html(id)?.as_bytes()))
     }
 
     // ----- templates and pages ---------------------------------------------

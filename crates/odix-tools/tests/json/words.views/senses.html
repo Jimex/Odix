@@ -1,0 +1,5 @@
+<ol>{% for s in senses %}<li{% if s.id %} id="{{ s.id }}"{% endif %}>{% with n = s.definition %}{% include "nodes.html" %}{% endwith %}
+{%- if s.translations.zh %}<span lang="zh">{{ s.translations.zh }}</span>{% elif s.translation %}<span lang="zh">{{ s.translation }}</span>{% endif %}
+{%- for x in s.examples %}<p class="ex">{% with n = x.text %}{% include "nodes.html" %}{% endwith %}{% if x.translation %}<span lang="zh">{{ x.translation }}</span>{% endif %}</p>{% endfor %}
+{%- if s.synonyms %}<p class="syn">{% for w in s.synonyms %}<a href="{{ w|entry_link }}">{{ w }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+{%- if s.subSenses %}{% with senses = s.subSenses %}{% include "senses.html" %}{% endwith %}{% endif %}</li>{% endfor %}</ol>

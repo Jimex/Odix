@@ -561,6 +561,7 @@ fn content_name(c: ContentType) -> &'static str {
         ContentType::Html | ContentType::HtmlCompact => "HTML",
         ContentType::Markdown => "Markdown",
         ContentType::Text => "plain text",
+        ContentType::Json => "JSON",
     }
 }
 

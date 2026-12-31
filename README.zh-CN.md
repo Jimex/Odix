@@ -24,6 +24,7 @@ ODIX（Open Dictionary Index & Text，开放词典索引与文本格式）是一
 
 | Crate | 说明 |
 |---|---|
+| `crates/odix-view` | JSON 词条：规范形式、字段，以及把词条变成 HTML 的视图。 |
 | `crates/odix-core` | Android 和 Windows 应用共用的读取器：打开文件、精确/前缀/模糊查询、全文搜索、渲染（紧凑 HTML、Markdown、纯文本）和页面组装。应用通过 `odix-ffi` 调用它。 |
 | `crates/odix-build` | 写入器。 |
 | `crates/odix-ffi` | 应用使用的原生库：供 DictTango Android 应用使用的 JNI 绑定（`cn.jimex.dict.engine.odix.OdixNative`、`libodix_ffi.so`，用 `bench/build-android-ffi.sh` 构建），以及供 Windows 应用使用的 C API（`odix_ffi.dll`，声明见 [`include/odix.h`](crates/odix-ffi/include/odix.h)，用 `bench/build-windows-ffi.sh` 构建）。 |
@@ -72,7 +73,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | 命令 | 作用 |
 |---|---|
 | `odix-cli convert <x.mdx> [-o folder]` | MDX（及其 MDD 文件，或其 `x.res.zip` 文件）→ `x.odix` + `x.res.zip`，未给出 `-o` 时放在 MDX 旁边，然后对照 MDX 做完整检查。选项：块大小、zstd 训练字典大小和压缩级别、`--no-fts`、`--expand-compact`、`--casefold`（默认跟随 MDX 的 KeyCaseSensitive）、`--strip-chars`（键中要忽略的字符；默认不忽略任何字符，见[键](#键)）、`--link-anchors keep` 或 `ignore`（默认 keep，见[重定向](#键)）、`--no-redirect-hints`、`--no-templates`、`--no-resources`、`--no-verify`、`--json report.json`，以及覆盖 `.odix` 的 `--force`。 `--user-data <文件夹>`（或 MDX 旁边的 `x.user` 文件夹）会把该文件夹中的每个文件存入 [`USER` 段](docs/spec.zh-CN.md#作者数据user)，即作者自己的数据。 |
-| `odix-cli build <source.txt…> [-o x.odix]` | MDict 源文本（MdxBuilder 读取的格式）→ `.odix`，然后像 `convert` 一样对照源文本检查。设置依次来自 `--like x.odix`、`--meta x.meta.json`，或存在时的 `<source>.meta.json`（其中的 `custom` 对象可放任意 JSON，会原样写入 META，见 [META `custom`](docs/spec.zh-CN.md#构建器输出)），再由以下选项覆盖：`--title`、`--description` 或 `--description-file`、`--stylesheet`（MDict 紧凑 HTML 样式表）、`--format html, text or markdown`、`--languages`、`--author`、`--licence`、`convert` 的键选项和 `--link-anchors`、`--templates <文件夹>`（页面和词条模板，见[模板](#模板)），以及生成 `<名称>.res.zip` 的 `--resources <sources…>`（来源写法同 `odix-cli res pack`）。 作者数据依次来自 `--user-data <文件夹>`、`<source>.user` 文件夹或 `--like` 指定的文件。 |
+| `odix-cli build <source.txt…> [-o x.odix]` | MDict 源文本（MdxBuilder 读取的格式）→ `.odix`，然后像 `convert` 一样对照源文本检查。设置依次来自 `--like x.odix`、`--meta x.meta.json`，或存在时的 `<source>.meta.json`（其中的 `custom` 对象可放任意 JSON，会原样写入 META，见 [META `custom`](docs/spec.zh-CN.md#构建器输出)），再由以下选项覆盖：`--title`、`--description` 或 `--description-file`、`--stylesheet`（MDict 紧凑 HTML 样式表）、`--format html, text, markdown or json`、`--languages`、`--author`、`--licence`、`convert` 的键选项和 `--link-anchors`、`--templates <文件夹>`（页面和词条模板，见[模板](#模板)），以及生成 `<名称>.res.zip` 的 `--resources <sources…>`（来源写法同 `odix-cli res pack`）。 作者数据依次来自 `--user-data <文件夹>`、`<source>.user` 文件夹或 `--like` 指定的文件。 |
 | `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict 源文本：先是所有词条，然后把每个变体键或重定向键写成 `@@@LINK=` 词条（连同锚点），UTF-8 编码，CRLF 换行。`res://` 链接还原为 MDict 使用的相对链接和 `sound://` 链接，共用的样式表和脚本链接也放回每个词条开头（用 `--keep-links`、`--no-page-head` 可保持原样）。同时在旁边写出 `x.meta.json`（`build` 读取的设置），紧凑 HTML 词典还会写出 `x.stylesheet.txt`，并打印可重新生成该词典的 `build` 命令。用给出的模板构建的词典会写成不含模板的词条，外加 `x.templates` 文件夹。 作者数据写入 `x.user` 文件夹，每个条目一个文件。 |
 | `odix-cli merge <x.odix> <patch…> [-o out.odix]` | 应用修改并原地重建文件，旧文件保留为 `x.odix.bak`（`--no-backup` 则不保留）。UUID、设置、给出的模板、`created` 日期、`source` 说明和资源 ZIP 保持不变；META 会加上 `modified` 日期，并在 `source.merges` 中记录这次合并。补丁按顺序应用（见下文）。`--dry-run` 只报告不写入，`--strict` 在有修改找不到目标或冲突时什么也不写，`--force` 会应用有冲突的修改（例如 `base_hash` 已不匹配的），`--resources-add <sources…>` 向资源 ZIP 添加文件。结果检查不通过时，不替换任何文件。 作者数据保持不变。 |
 | `odix-cli lookup <x.odix> <word> [--brief] [--html] [--json] [--prefix n] [--page]` | 按词典的键规则查词，并按查询顺序以文本形式打印查到的每个词条：保留段落、换行和列表项，去掉标签。每个词条的标题行给出词条编号和 JSON Lines 修改可携带的 `base_hash`。查不到时会列出单词列表中最接近的词。`--brief` 只列出词条而不打印内容，`--html` 打印存储的 HTML，`--json` 输出编号、词头、`base_hash` 和文本。`--prefix n` 则改为列出单词列表的前 n 行，与应用中显示的一样；`--page` 则改为打印整个页面，即套上模板的词条。 |
@@ -87,7 +88,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件、无法使用的共享库，以及任何查询都查不到的词头。指向没有词条的词的链接，以及指向词条中不存在的位置的重定向，也会提及。 |
 | `odix-cli project info <x.odixproj> [--json]` | 项目的设置、词条数量、来源，以及共享库和最新构建的路径。 |
 | `odix-cli solution build <x.odixsln> [--profile 名称]` | 依次构建解决方案中的项目，每个项目的构建方式与 `project build` 相同。只要有项目未能构建，命令就会失败。 |
-| `odix-cli info <x.odix> [--json]` | 文件头、META、模板、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 还会列出作者数据条目。 |
+| `odix-cli info <x.odix> [--json]` | 文件头、META、模板、视图、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 还会列出作者数据条目。 |
 | `odix-cli user list <x.odix> [--json]` | 列出作者数据条目（`USER` 段中作者自己的数据）：大小、存储大小和名称。 |
 | `odix-cli user get <x.odix> <name> [-o file]` | 把一个作者数据条目写入文件，或输出到标准输出。 |
 | `odix-cli verify <x.odix> [--quick] [--no-resource-read] [--against x.mdx]` | 检查各节的校验和，解码每个词条，确认每个词头和变体键都能查到，读取资源 ZIP 并检查其 UUID。`--against` 还会查询 MDX 的每个键。 读取每个作者数据条目并核对其校验和。 |
@@ -144,6 +145,50 @@ Apples
 缺少的文件即为空部分，但文件夹中至少要有其中一个；其他文件会被忽略。文件须为 UTF-8；BOM 和文件末尾的换行会被去掉。链接与词条中的一样会被改写（`style.css` 变为 `res://style.css`）。词条部分可以使用 `{{headword}}`、`{{entry_id}}`、`{{anchor}}` 和 `{{dict_title}}`，页面部分只能使用 `{{dict_title}}`，由阅读器填入。给出的模板适用于所有内容类型，因此 Markdown 和纯文本词典也可以有 CSS。词条按原样存储，META 的 `source.templates` 为 `"given"`。
 
 未给出 `--templates` 时，`build` 会使用第一个源文件旁的 `<源文件名>.templates` 文件夹（如果存在），其次是 `--like` 文件中给出的模板。对于用给出的模板构建的词典，`export` 会写出不含模板的词条和 `<名称>.templates` 文件夹，因此先 `export` 再 `build` 不需要任何选项；`merge` 会原样保留模板。`odix-cli lookup <x.odix> <word> --page` 打印阅读器组装出的页面。参见 [`examples/cli/WithTemplates`](examples/cli/WithTemplates)。
+
+### JSON 词条
+
+词条可以是一个 JSON 对象，字段由您自己决定。词条以 JSON 形式存储，显示时由您编写的视图转换为 HTML，因此改变词典的外观不需要改动词条。全部规则见[规范](docs/spec.zh-CN.md#json)。
+
+在源文本中，每个词条的内容是一个 JSON 对象，可以写成任意多行。重定向的写法与其他源文本相同：
+
+```text
+run
+{
+  "senses": [
+    { "id": "run-1", "definition": "to move <b>quickly</b>", "see": ["jog"] }
+  ]
+}
+</>
+ran
+@@@LINK=run
+</>
+```
+
+视图放在源文本旁的 `<源文件名>.views` 文件夹中，或用 `--views` 指定的文件夹中。`entry.html` 是词条的视图，可以包含该文件夹中的其他视图：
+
+```html
+<h1>{{ headword }}</h1>
+{% for s in entry.senses %}
+  <p id="{{ s.id }}">{{ s.definition|markup }}</p>
+  {% for w in s.see %}<a href="{{ w|entry_link }}">{{ w }}</a>{% endfor %}
+{% endfor %}
+```
+
+- `{{ … }}` 会做 HTML 转义。`|markup` 会把字符串完全按您所写的样子输出，包括自定义标签和脚本。脚本中的值请使用 `|tojson`：HTML 转义不能保证它在脚本中是安全的。脚本由您自己负责。
+- 视图和标记中的链接要写成 `entry://word` 和 `res://path/file.png`。它们不会像 MDict 的相对链接那样被改写。
+- `<源文件名>.meta.json` 说明各字段的含义，供搜索和检查使用：
+
+```json
+{
+  "title": "My words",
+  "content": "json",
+  "casefold": "full",
+  "json": { "no_search": ["/**/id"], "markup": ["/**/definition"], "words": ["/**/see/*"] }
+}
+```
+
+`build` 会渲染每个词条。如果有词条出错，它会列出前 20 个，并且不写出任何文件。`export` 会写出词条、设置和视图，`build` 可以用它们生成同一部词典。`merge` 和词典项目目前还不能处理 JSON；早于此功能的 `odix-cli` 和应用会拒绝打开这样的文件。
 
 ### 词典项目
 

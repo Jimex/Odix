@@ -43,7 +43,7 @@ pub struct Args {
     #[arg(long, value_name = "FILE")]
     stylesheet: Option<PathBuf>,
     /// What the entries are.
-    #[arg(long, value_parser = ["html", "text", "markdown"])]
+    #[arg(long, value_parser = ["html", "text", "markdown", "json"])]
     format: Option<String>,
     /// Languages of the dictionary, as BCP 47 tags (en, zh-Hans, …), comma separated.
     #[arg(long, value_delimiter = ',')]
@@ -60,6 +60,9 @@ pub struct Args {
     /// and script links and the text every entry starts and ends with are moved into TMPL.
     #[arg(long, value_name = "FOLDER")]
     templates: Option<PathBuf>,
+    /// For entries in JSON: a folder with their views, entry.html and those it includes. Default: the <first source name>.views folder when it exists, then those of --like.
+    #[arg(long, value_name = "FOLDER", conflicts_with = "stylesheet")]
+    views: Option<PathBuf>,
     /// Resource sources for <name>.res.zip: MDD, MDX, ZIP files or folders (see `odix-cli res pack`).
     #[arg(long, num_args = 1.., value_name = "SOURCE")]
     resources: Vec<PathBuf>,
@@ -81,9 +84,11 @@ pub fn run(a: Args) -> Result<()> {
     let auto = sidecar(first, "meta.json");
     let mut like_templates = None;
     let mut like_user = None;
+    let mut like_views = None;
     let base: Option<SourceMeta> = if let Some(o) = &a.like {
         let odix = Odix::open(o).with_context(|| format!("opening {}", o.display()))?;
         like_user = odix.user_section().map(|s| s.to_vec());
+        like_views = odix.views()?;
         if odix_tools::templates::is_given(&odix) {
             like_templates = Some(odix_tools::templates::map(odix.templates()?, |x| odix_tools::links::unrewrite(x).into_owned()));
         }
@@ -104,6 +109,7 @@ pub fn run(a: Args) -> Result<()> {
         licence: None,
         content: ContentType::Html,
         compact_styles: Default::default(),
+        json: None,
         casefold: odix_core::CaseFold::Full,
         strip_marks: false,
         strip_chars: String::new(),
@@ -130,12 +136,19 @@ pub fn run(a: Args) -> Result<()> {
         meta.content = match f.as_str() {
             "text" => ContentType::Text,
             "markdown" => ContentType::Markdown,
+            "json" => ContentType::Json,
             _ if !meta.compact_styles.is_empty() => ContentType::HtmlCompact,
             _ => ContentType::Html,
         };
         if meta.content != ContentType::HtmlCompact {
             meta.compact_styles.clear();
         }
+    }
+    // Views are only for entries in JSON, so without other settings they say what the entries are.
+    let auto_views = sidecar(first, "views");
+    if a.format.is_none() && (a.views.is_some() || base.is_none() && a.stylesheet.is_none() && auto_views.is_dir()) {
+        meta.content = ContentType::Json;
+        meta.compact_styles.clear();
     }
     if let Some(l) = &a.languages {
         meta.languages = l.iter().map(|x| x.trim().to_owned()).filter(|x| !x.is_empty()).collect();
@@ -183,6 +196,25 @@ pub fn run(a: Args) -> Result<()> {
     } else {
         like_user
     };
+
+    // Entries in JSON: --views, <source>.views, then --like's.
+    if meta.content == ContentType::Json {
+        let views = if let Some(d) = &a.views {
+            odix_tools::views::read_dir(d)?
+        } else if auto_views.is_dir() {
+            println!("Views from {}", auto_views.display());
+            odix_tools::views::read_dir(&auto_views)?
+        } else {
+            like_views.context("entries in JSON need views: --views <folder>, or a <source name>.views folder")?
+        };
+        let json = meta.json.clone().unwrap_or_default();
+        if !json.is_supported() {
+            anyhow::bail!("the rules {} and {} for JSON aren't known here", json.rules, json.views);
+        }
+        o.json = Some((json, views));
+    } else if a.views.is_some() {
+        anyhow::bail!("--views is only for entries in JSON");
+    }
 
     let src = TextSource::open(&a.sources, meta.to_header())?;
     for w in &src.warnings {

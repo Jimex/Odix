@@ -212,6 +212,34 @@ fn a_cancelled_build_changes_nothing() {
     cancel_everywhere(dir.path(), |job| convert_source_with(&banks(), "x", &plan, dir.path(), &options(), job).map(|_| ()));
 }
 
+/// Entries in JSON are checked in a phase of their own, which can be cancelled at each of them.
+#[test]
+fn a_build_of_json_can_be_watched_and_cancelled() {
+    let dir = tempdir::Dir::new();
+    let words = Records::new(vec![("bank", body("{ \"n\": 1 }")), ("river", body("{\"n\":2}")), ("banks", Record::MDict("@@@LINK=bank".into()))]);
+    let views = |v: &str| odix_core::view::Views([("entry.html".to_owned(), v.to_owned())].into());
+    let o = |v: &str| Options { json: Some((Default::default(), views(v))), ..options() };
+    let run = |v: &str, job: &dyn Job| convert_source_with(&words, "x", &ResourcePlan::Sources(vec![]), dir.path(), &o(v), job);
+    run("old", &NoJob).unwrap();
+    let w = Watch::default();
+    run("old", &w).unwrap();
+    let seen = w.seen.into_inner().unwrap();
+    assert!(seen.windows(2).all(|p| p[0].phase <= p[1].phase), "{seen:?}");
+    let last = seen.iter().rfind(|p| p.phase == Phase::Check).unwrap();
+    assert_eq!((last.done, last.total), (2, Some(2)));
+    cancel_everywhere(dir.path(), |job| run("{{ entry.n }}", job).map(|_| ()));
+    // Wrong entries don't hide that the job was cancelled, and leave the files alone as well.
+    let before = files(dir.path());
+    for n in 0.. {
+        let e = run("{{ entry.none }}", &Watch::cancelling_after(n)).unwrap_err();
+        assert!(files(dir.path()) == before, "check {n}");
+        if !e.is::<Cancelled>() {
+            assert!(format!("{e:#}").contains("2 entries are wrong"), "{e:#}");
+            break;
+        }
+    }
+}
+
 #[test]
 fn a_cancelled_merge_changes_nothing() {
     let dir = tempdir::Dir::new();

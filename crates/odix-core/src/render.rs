@@ -4,9 +4,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
+use odix_view::{json, Engine, Fields, Limits, Views};
+
 use crate::error::{corrupt, Result};
-use crate::format::ContentType;
-use crate::varint;
+use crate::format::{ContentType, Meta};
+use crate::{text, varint, Error};
 
 pub type Styles = HashMap<u32, (String, String)>;
 
@@ -155,12 +157,81 @@ pub fn html_in_markdown(html: &str) -> bool {
     html[at..].trim().is_empty() && (paragraphs == 0 || paragraphs + blocks == 1)
 }
 
+/// The HTML of a body that needs nothing but the compact styles; for JSON see [`Renderer`].
 pub fn body_to_html<'a>(ct: ContentType, body: &'a str, styles: &Styles) -> Cow<'a, str> {
     match ct {
         ContentType::Html => Cow::Borrowed(body),
+        ContentType::Json => Cow::Owned(odix_view::plain_view(body, "no views")),
         ContentType::HtmlCompact => Cow::Owned(expand_compact(body, styles)),
         ContentType::Markdown => Cow::Owned(markdown_to_html(body)),
         ContentType::Text => Cow::Owned(text_to_html(body)),
+    }
+}
+
+/// Makes HTML and the text for search of the entries of one dictionary, for every content type.
+/// Made once; many threads can use it at the same time.
+pub struct Renderer {
+    content: ContentType,
+    styles: Styles,
+    json: Option<(Engine, Fields)>,
+}
+
+impl Renderer {
+    /// `views` are needed for JSON only.
+    pub fn new(meta: &Meta, views: Option<&Views>, limits: Limits) -> Result<Renderer> {
+        let json = match (meta.content, &meta.json, views) {
+            (ContentType::Json, Some(j), Some(v)) => Some((Engine::new(v, limits)?, j.fields()?)),
+            (ContentType::Json, ..) => return corrupt("entries in JSON need META json and views"),
+            _ => None,
+        };
+        Ok(Renderer { content: meta.content, styles: styles_from_meta(&meta.compact_styles), json })
+    }
+
+    /// The HTML of a stored body. Only JSON can fail.
+    pub fn html(&self, headword: &str, body: String) -> Result<String> {
+        match &self.json {
+            Some((engine, _)) => Ok(engine.html(headword, &body)?),
+            None => Ok(match body_to_html(self.content, &body, &self.styles) {
+                Cow::Borrowed(_) => body,
+                Cow::Owned(s) => s,
+            }),
+        }
+    }
+
+    /// Appends what search finds in a stored body: the text of its HTML, and for JSON its strings
+    /// by the rules in META, without making HTML.
+    pub fn text(&self, body: &str, out: &mut String) -> Result<()> {
+        match &self.json {
+            Some((_, fields)) => fields.text(&json::parse(body)?, &text::html_to_text, out),
+            None => text::html_to_text(&body_to_html(self.content, body, &self.styles), out),
+        }
+        Ok(())
+    }
+
+    /// Everything the format asks of an entry in JSON: its normal form, its [`Fields`] and that its
+    /// views make HTML of it. Marks in `used` the pointers that name something in it. Nothing to
+    /// check in the other content types.
+    pub fn check(&self, headword: &str, body: &str, used: &mut [bool]) -> Result<()> {
+        let Some((engine, fields)) = &self.json else { return Ok(()) };
+        let entry = json::parse(body)?;
+        if !json::is_compact(body) {
+            return Err(odix_view::Error::NotNormal.into());
+        }
+        fields.check(&entry, used)?;
+        engine.html_of(headword, entry)?;
+        Ok(())
+    }
+
+    /// The fields that mean something in JSON.
+    pub fn fields(&self) -> Option<&Fields> {
+        self.json.as_ref().map(|j| &j.1)
+    }
+}
+
+impl Error {
+    /// Whether only this entry can't be shown, so that a page can go on with the others.
+    pub fn is_of_entry(&self) -> bool {
+        matches!(self, Error::Entry(_))
     }
 }
 

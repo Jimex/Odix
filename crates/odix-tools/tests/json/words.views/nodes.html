@@ -1,0 +1,7 @@
+{%- if n is string %}{{ n }}
+{%- elif n is sequence %}{% for n in n %}{% include "nodes.html" %}{% endfor %}
+{%- elif n.b is defined %}<b>{% with n = n.b %}{% include "nodes.html" %}{% endwith %}</b>
+{%- elif n.i is defined %}<i>{% with n = n.i %}{% include "nodes.html" %}{% endwith %}</i>
+{%- elif n.entry is defined %}<a href="{{ n.entry|entry_link }}">{{ n.text|default(n.entry) }}</a>
+{%- elif n.ipa is defined %}<span class="ipa">{{ n.ipa }}</span>
+{%- else %}{{ n }}{% endif -%}

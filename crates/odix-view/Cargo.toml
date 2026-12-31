@@ -1,0 +1,10 @@
+[package]
+name = "odix-view"
+description = "ODIX entries in JSON: their normal form, their fields and the views that make HTML of them"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+minijinja = { version = "=3.1.0", default-features = false, features = ["builtins", "multi_template", "fuel", "preserve_order"] }

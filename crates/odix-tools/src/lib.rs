@@ -11,6 +11,7 @@ pub mod sortcheck;
 pub mod source_text;
 pub mod templates;
 pub mod user_data;
+pub mod views;
 
 pub use odix_build::{job, TempFile};
 
