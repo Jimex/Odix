@@ -21,7 +21,7 @@ use jni::JNIEnv;
 
 use odix_core::format::sec;
 use odix_core::resource::{self, CaseMatch};
-use odix_core::{render, CaseFold, HostPage, Odix, Part};
+use odix_core::{render, CaseFold, EntryRef, Found, HostPage, Odix, PageEntry, Part};
 
 pub struct Dict {
     pub odix: Odix,
@@ -52,6 +52,22 @@ pub fn find_resource_ignoring_case<'a>(path: &str, names: &'a str) -> anyhow::Re
         CaseMatch::One(n) => Ok(Some(n)),
         CaseMatch::Ambiguous(v) => anyhow::bail!("resource {path:?} is ambiguous without regard to case: {}", v.join(", ")),
     }
+}
+
+/// The row of [`Dict::entry_ref`] read again.
+fn entry_ref_row(row: &str) -> anyhow::Result<EntryRef> {
+    let f: Vec<&str> = row.strip_suffix(ROW).unwrap_or(row).split(FIELD).collect();
+    let number = |s: &str| s.parse::<u32>().ok();
+    match f[..] {
+        [headword, hash, occurrence, hint] => number(occurrence).zip(number(hint)).map(|(occurrence, hint)| EntryRef { headword: headword.into(), hash: hash.into(), occurrence, hint }),
+        _ => None,
+    }
+    .ok_or_else(|| anyhow::anyhow!("not an entry reference: {row:?}"))
+}
+
+/// An entry in JSON laid out for an editor (see [`odix_core::view::json::format`]).
+pub fn format_json(text: &str, indent: i32) -> anyhow::Result<String> {
+    Ok(odix_core::view::json::format(text, indent.max(0) as usize)?)
 }
 
 pub const FIELD: char = '\u{1f}';
@@ -95,14 +111,57 @@ impl Dict {
     /// converter moved out of the entries), then each entry with its header
     /// and footer.
     pub fn entries_html(&self, ids: &[u32]) -> anyhow::Result<String> {
+        self.with_page_head(self.odix.entries_fragment(ids)?)
+    }
+
+    /// What [`Dict::entries_html`] gives for entry `id` if its text were `source`, in the
+    /// dictionary's own content type: a user's edit. `headword` is the entry's own when None.
+    pub fn entries_html_with(&self, id: u32, headword: Option<&str>, source: &str) -> anyhow::Result<String> {
+        let headword = match headword {
+            Some(h) => h.to_owned(),
+            None => self.odix.headword(id)?,
+        };
+        let html = self.odix.source_html(&headword, source.to_owned())?.into();
+        let mut page = self.odix.page_content(&[])?;
+        page.entries.push(PageEntry { id, headword: headword.into(), html });
+        self.with_page_head(page.entries_fragment(&HostPage::default()))
+    }
+
+    fn with_page_head(&self, entries: String) -> anyhow::Result<String> {
         let t = self.odix.templates()?;
         let mut out = String::new();
         if !t.page_head.is_empty() {
             odix_core::render::fill(&t.page_head, None, &self.odix.meta.title, &mut out);
             out.push('\n');
         }
-        out.push_str(&self.odix.entries_fragment(ids)?);
+        out.push_str(&entries);
         Ok(out)
+    }
+
+    /// Which entry `id` is, to find it again in a later build ([`Dict::find_entry`]): one row of
+    /// headword, `base_hash`, occurrence and hint, see [`EntryRef`].
+    pub fn entry_ref(&self, id: u32) -> anyhow::Result<String> {
+        let r = self.odix.entry_ref(id)?;
+        Ok(format!("{}{FIELD}{}{FIELD}{}{FIELD}{}{ROW}", r.headword, r.hash, r.occurrence, r.hint))
+    }
+
+    /// The entry that a row of [`Dict::entry_ref`] means here: 0 and its id when it is found, 1 and
+    /// the id of the one in its place when its text changed, 2 when its headword is gone.
+    pub fn find_entry(&self, row: &str) -> anyhow::Result<(i32, Option<u32>)> {
+        Ok(match self.odix.find_entry(&entry_ref_row(row)?)? {
+            Found::Found(id) => (0, Some(id)),
+            Found::Changed(id) => (1, Some(id)),
+            Found::Gone => (2, None),
+        })
+    }
+
+    /// What is wrong with `source` as an entry of this dictionary; None when a merge would take it.
+    pub fn check_source(&self, headword: &str, source: &str) -> anyhow::Result<Option<String>> {
+        match self.odix.check_source(headword, source) {
+            Ok(_) => Ok(None),
+            Err(e) if e.is_of_entry() => Ok(Some(e.to_string())),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// A whole page with the application's additions, `host` (a [`HostPage`] as JSON). With
@@ -692,6 +751,72 @@ pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_entryHtml(mut e
     guard(&mut env, std::ptr::null_mut(), |env| {
         let s = dict(h)?.odix.entry_html(id as u32)?;
         out_str(env, &s)
+    })
+}
+
+/// Which entry this is, to find it again in a later build: one row (see [`Dict::entry_ref`]).
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_entryRef(mut env: JNIEnv, _c: JClass, h: jlong, id: jint) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let s = dict(h)?.entry_ref(id as u32)?;
+        out_str(env, &s)
+    })
+}
+
+/// What became of the entry of an `entryRef` row, and an entry id (see [`Dict::find_entry`]); the id
+/// is -1 when the entry is gone.
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_findEntry(mut env: JNIEnv, _c: JClass, h: jlong, row: JString) -> jintArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let row = jstr(env, &row)?;
+        let (state, id) = dict(h)?.find_entry(&row)?;
+        int_array(env, &[state as u32, id.unwrap_or(u32::MAX)])
+    })
+}
+
+/// The entry as it is stored, in the dictionary's own content type.
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_entrySource(mut env: JNIEnv, _c: JClass, h: jlong, id: jint) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let s = dict(h)?.odix.entry_source(id as u32)?;
+        out_str(env, &s)
+    })
+}
+
+/// The entry's text, as search sees it.
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_entryText(mut env: JNIEnv, _c: JClass, h: jlong, id: jint) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let s = dict(h)?.odix.entry_text(id as u32)?;
+        out_str(env, &s)
+    })
+}
+
+/// `entriesHtml` of one entry with another text (see [`Dict::entries_html_with`]). `headword` may be null.
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_entriesHtmlWith(mut env: JNIEnv, _c: JClass, h: jlong, id: jint, headword: JString, source: JString) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let (headword, source) = (jstr_opt(env, &headword)?, jstr(env, &source)?);
+        let s = dict(h)?.entries_html_with(id as u32, headword.as_deref(), &source)?;
+        out_str(env, &s)
+    })
+}
+
+/// Null when `source` can be an entry of the dictionary, else what is wrong with it.
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_checkSource(mut env: JNIEnv, _c: JClass, h: jlong, headword: JString, source: JString) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let (headword, source) = (jstr(env, &headword)?, jstr(env, &source)?);
+        dict(h)?.check_source(&headword, &source)?.map_or(Ok(std::ptr::null_mut()), |e| out_str(env, &e))
+    })
+}
+
+/// An entry in JSON laid out for an editor; throws when it isn't one.
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_formatJson(mut env: JNIEnv, _c: JClass, text: JString, indent: jint) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let text = jstr(env, &text)?;
+        out_str(env, &format_json(&text, indent)?)
     })
 }
 

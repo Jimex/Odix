@@ -80,6 +80,7 @@ pub struct Odix {
     templates: OnceLock<Templates>,
     user_items: OnceLock<Vec<UserItem>>,
     renderer: OnceLock<Renderer>,
+    checker: OnceLock<Renderer>,
     state: Mutex<Option<DecodeState>>,
     cache_capacity: usize,
 }
@@ -143,6 +144,11 @@ impl<'a> SpellingWalk<'a> {
             self.advance();
         }
     }
+}
+
+/// The hash of an entry's bytes, for [`Odix::entry_hash`].
+pub fn hash_of(bytes: &[u8]) -> String {
+    format!("{:016x}", xxhash_rust::xxh3::xxh3_64(bytes))
 }
 
 impl Odix {
@@ -257,6 +263,7 @@ impl Odix {
             templates: OnceLock::new(),
             user_items: OnceLock::new(),
             renderer: OnceLock::new(),
+            checker: OnceLock::new(),
             state: Mutex::new(None),
             cache_capacity: 32,
         })
@@ -731,7 +738,8 @@ impl Odix {
         self.with_entry(id, |b| b.to_vec())
     }
 
-    fn entry_source(&self, id: u32) -> Result<String> {
+    /// The entry as it is stored, in the dictionary's own content type.
+    pub fn entry_source(&self, id: u32) -> Result<String> {
         Ok(String::from_utf8(self.entry_raw(id)?).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 
@@ -749,12 +757,36 @@ impl Odix {
         Ok(self.renderer.get_or_init(|| r))
     }
 
+    /// [`Odix::renderer`] with the limits of a build, for text that isn't in the file yet.
+    fn checker(&self) -> Result<&Renderer> {
+        if let Some(r) = self.checker.get() {
+            return Ok(r);
+        }
+        let r = Renderer::new(&self.meta, self.views()?.as_ref(), odix_view::Limits::BUILD)?;
+        Ok(self.checker.get_or_init(|| r))
+    }
+
     /// The entry converted to HTML (compact markers expanded, Markdown and
     /// text rendered, JSON through the views), without the entry header and footer. An entry in
     /// JSON that its views fail with comes in a plain form that says so (`data-odix-error`).
     pub fn entry_html(&self, id: u32) -> Result<String> {
-        match self.entry_html_checked(id) {
-            Err(e) if e.is_of_entry() => Ok(odix_view::plain_view(&self.entry_source(id)?, &e.to_string())),
+        self.source_html(&self.headword_for_views(id)?, self.entry_source(id)?)
+    }
+
+    /// The headword where the views need it; reading it for every other entry would cost time.
+    fn headword_for_views(&self, id: u32) -> Result<String> {
+        if self.meta.content == ContentType::Json { self.headword(id) } else { Ok(String::new()) }
+    }
+
+    /// What [`Odix::entry_html`] gives for an entry with this text, which is written in the
+    /// dictionary's own content type: for one that isn't in the file, such as a user's edit.
+    pub fn source_html(&self, headword: &str, source: String) -> Result<String> {
+        if self.meta.content != ContentType::Json {
+            return self.renderer()?.html(headword, source);
+        }
+        // Views that can't be read at all are an error of each entry too.
+        match self.renderer().and_then(|r| r.html(headword, source.clone())) {
+            Err(e) if e.is_of_entry() => Ok(odix_view::plain_view(&source, &e.to_string())),
             x => x,
         }
     }
@@ -764,8 +796,7 @@ impl Odix {
         // The block cache is locked only while the entry is copied, so no thread waits for
         // another's rendering.
         let body = self.entry_source(id)?;
-        let headword = if self.meta.content == ContentType::Json { self.headword(id)? } else { String::new() };
-        self.renderer()?.html(&headword, body)
+        self.renderer()?.html(&self.headword_for_views(id)?, body)
     }
 
     /// Whether an entry is what the format wants it to be, beyond that it can be read: for JSON its
@@ -780,6 +811,19 @@ impl Odix {
         r.check(&self.headword(id)?, &body, used)
     }
 
+    /// Whether a text can be an entry of this dictionary; gives it as it would be stored. For JSON
+    /// this is what a build asks of it, so an editor and a merge accept the same. The other content
+    /// types take any text.
+    pub fn check_source(&self, headword: &str, source: &str) -> Result<String> {
+        if self.meta.content != ContentType::Json {
+            return Ok(source.to_owned());
+        }
+        let r = self.checker()?;
+        let body = odix_view::json::normalize(source)?;
+        r.check(headword, &body, &mut vec![false; r.fields().map_or(0, |f| f.len())])?;
+        Ok(body)
+    }
+
     /// What search finds in an entry, as the full-text index has it.
     pub fn entry_text(&self, id: u32) -> Result<String> {
         let mut out = String::new();
@@ -790,11 +834,10 @@ impl Odix {
     /// The hash that says whether an entry is still the same (a change's `base_hash`): XXH3-64, as 16
     /// lowercase hex digits, of its HTML; for JSON of the entry as it is stored, whatever the views.
     pub fn entry_hash(&self, id: u32) -> Result<String> {
-        let of = |b: &[u8]| format!("{:016x}", xxhash_rust::xxh3::xxh3_64(b));
         if self.meta.content == ContentType::Json {
-            return self.with_entry(id, of);
+            return self.with_entry(id, hash_of);
         }
-        Ok(of(self.entry_html(id)?.as_bytes()))
+        Ok(hash_of(self.entry_html(id)?.as_bytes()))
     }
 
     // ----- templates and pages ---------------------------------------------

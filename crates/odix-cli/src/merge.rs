@@ -15,8 +15,8 @@ pub struct Args {
     /// Patch files, applied in order. MDict source text (.txt): each headword's entries and
     /// redirects replace the file's, new headwords are added, a text of @@@DELETE removes
     /// one. JSON Lines (.jsonl, .json): one change per line, {"op": "replace", "add",
-    /// "delete", "note-before", "note-after", "redirect" or "unlink", ...}; its HTML is
-    /// refused for a plain text dictionary.
+    /// "delete", "note-before", "note-after", "redirect" or "unlink", ...}. New text is in
+    /// "html", or in "json" for a dictionary whose entries are JSON; plain text takes neither.
     #[arg(required = true)]
     patches: Vec<PathBuf>,
     /// Write the result here instead of replacing the file.
@@ -29,7 +29,8 @@ pub struct Args {
     #[arg(long)]
     dry_run: bool,
     /// Apply changes that are conflicts: whose base_hash no longer matches the entry, or whose
-    /// HTML the dictionary's content type would show as something else.
+    /// HTML the dictionary's content type would show as something else. Entries in JSON that are
+    /// wrong stay out all the same.
     #[arg(long)]
     force: bool,
     /// Write nothing when a change is not found or conflicts.
@@ -83,7 +84,10 @@ pub fn run(a: Args) -> Result<()> {
         println!("  not found: {x}");
     }
     for x in &r.conflicts {
-        println!("  conflict (skipped; --force applies it): {x}");
+        println!("  conflict (skipped{}): {x}", if r.wrong == 0 { "; --force applies it" } else { "" });
+    }
+    if r.wrong > 0 {
+        println!("  wrong entries among the conflicts: {} (--force doesn't apply these)", r.wrong);
     }
     if let Some(b) = &r.build {
         if let Some(v) = &b.verify {

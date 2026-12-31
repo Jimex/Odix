@@ -89,11 +89,13 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 
 ### Entries in JSON
 
-[docs/spec.md](docs/spec.md#json) has the rules, [docs/json-content.md](docs/json-content.md) the design and the phases that are still to come (`merge`, the apps, projects).
+[docs/spec.md](docs/spec.md#json) has the rules, [docs/json-content.md](docs/json-content.md) the design and the phases that are still to come (the apps, projects).
 
 - Entries are stored as JSON and made into HTML at reading time by `odix-view`. `base_hash` is of the stored JSON, never of the HTML.
 - Never pass an entry through `serde_json` or another general library: it loses the order of fields and the characters of numbers. `odix_view::json` is the only reader of entries.
 - What `odix-view-1` accepts and puts out is part of the format. The engine (MiniJinja) is pinned to one version; `tests/json/words.html` and the engine's tests must pass unchanged before it is updated. Anything new for views needs a new rules name.
+- Text that isn't in the file yet (a patch, an editor) is checked by `Odix::check_source`, with the limits of a build, so an editor and a merge accept the same.
+- [identity.rs](crates/odix-core/src/identity.rs) says which entry a stored edit belongs to. A merge follows the same rules for a change with `base_hash`, but on its own records, because earlier changes of the patch count.
 - `markup` puts out what the author wrote or fails; it must never change a tag or attribute.
 - Everything that renders or takes text out of an entry goes through `Renderer` in [render.rs](crates/odix-core/src/render.rs), which knows every content type.
 

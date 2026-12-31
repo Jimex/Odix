@@ -73,6 +73,15 @@ fn reads_the_demo_dictionary() {
 
     assert_eq!(take(odix_normalize(d, c("Crème  Brûlée").as_ptr())), "crème brûlée");
     assert_eq!(take(odix_entry_hash(d, found[0])).len(), 16);
+
+    // The calls for edits know every content type; any text can be an entry in HTML.
+    let mut id = 0;
+    assert_eq!(odix_find_entry(d, c(&take(odix_entry_ref(d, found[0]))).as_ptr(), &mut id), 0);
+    let source = take(odix_entry_source(d, id));
+    assert_eq!((id, &source), (found[0], &take(odix_entry_html(d, id))));
+    assert_eq!(take(odix_entries_html_with(d, id, std::ptr::null(), c(&source).as_ptr())), html);
+    assert!(take(odix_entry_text(d, id)).contains("narrow near the stalk"));
+    assert!(odix_check_source(d, c("pear").as_ptr(), c("<b").as_ptr()).is_null());
     odix_prefetch(d);
     odix_close(d);
 }

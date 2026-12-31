@@ -434,10 +434,73 @@ pub extern "C" fn odix_merge(
     })
 }
 
-/// The `base_hash` of an entry: XXH3-64 of its HTML, as 16 lowercase hex digits.
+/// The `base_hash` of an entry: XXH3-64 of its HTML, or of the stored entry for JSON, as 16
+/// lowercase hex digits.
 #[no_mangle]
 pub extern "C" fn odix_entry_hash(d: *const Dict, id: u32) -> *mut c_char {
     guard(std::ptr::null_mut(), || Ok(out(odix_tools::merge::entry_hash(&dict(d)?.odix, id)?)))
+}
+
+/// Which entry this is, to find it again in a later build of the dictionary: one row of headword,
+/// `base_hash`, occurrence and hint.
+#[no_mangle]
+pub extern "C" fn odix_entry_ref(d: *const Dict, id: u32) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(dict(d)?.entry_ref(id)?)))
+}
+
+/// The entry of an [`odix_entry_ref`] row: 0 with its id, 1 with the id of the entry in its place
+/// when its text changed, 2 when its headword is gone (`id` stays as it was), -1 on failure.
+#[no_mangle]
+pub extern "C" fn odix_find_entry(d: *const Dict, entry_ref: *const c_char, id: *mut u32) -> i32 {
+    guard(-1, || {
+        if id.is_null() {
+            anyhow::bail!("id is null");
+        }
+        let (state, found) = dict(d)?.find_entry(arg(entry_ref, "entry_ref")?)?;
+        if let Some(x) = found {
+            // SAFETY: checked above.
+            unsafe { *id = x };
+        }
+        Ok(state)
+    })
+}
+
+/// The entry as it is stored, in the dictionary's own content type.
+#[no_mangle]
+pub extern "C" fn odix_entry_source(d: *const Dict, id: u32) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(dict(d)?.odix.entry_source(id)?)))
+}
+
+/// The entry's text, as search sees it.
+#[no_mangle]
+pub extern "C" fn odix_entry_text(d: *const Dict, id: u32) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(dict(d)?.odix.entry_text(id)?)))
+}
+
+/// What [`odix_entries_html`] gives for entry `id` if its text were `source`: a user's edit.
+/// `headword` may be NULL for the entry's own.
+#[no_mangle]
+pub extern "C" fn odix_entries_html_with(d: *const Dict, id: u32, headword: *const c_char, source: *const c_char) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(dict(d)?.entries_html_with(id, opt_arg(headword, "headword")?, arg(source, "source")?)?)))
+}
+
+/// NULL when `source` can be an entry of the dictionary, else what is wrong with it (free it).
+#[no_mangle]
+pub extern "C" fn odix_check_source(d: *const Dict, headword: *const c_char, source: *const c_char) -> *mut c_char {
+    // A failure is a message too: NULL would say that the text is fine.
+    let r = catch_unwind(AssertUnwindSafe(|| dict(d)?.check_source(arg(headword, "headword")?, arg(source, "source")?)));
+    match r {
+        Ok(Ok(None)) => std::ptr::null_mut(),
+        Ok(Ok(Some(e))) => out(e),
+        Ok(Err(e)) => out(format!("ODIX: {e:#}")),
+        Err(_) => out("ODIX panic".into()),
+    }
+}
+
+/// An entry in JSON laid out for an editor, `indent` spaces for each level. NULL when it isn't one.
+#[no_mangle]
+pub extern "C" fn odix_format_json(text: *const c_char, indent: i32) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(crate::format_json(arg(text, "text")?, indent)?)))
 }
 
 #[no_mangle]

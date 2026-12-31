@@ -99,6 +99,43 @@ object OdixNative {
      */
     @JvmStatic external fun merge(odixPath: String, patches: String, resourcesAdd: String, level: Int, backup: Boolean, force: Boolean, strict: Boolean): String
 
-    /** The `base_hash` of an entry: XXH3-64 of [entryHtml], as 16 lowercase hex digits. */
+    /**
+     * The `base_hash` of an entry: XXH3-64 of [entryHtml], or of [entrySource] when the entries are JSON
+     * (`meta.content` is `json`), as 16 lowercase hex digits.
+     */
     @JvmStatic external fun entryHash(handle: Long, id: Int): String
+
+    /**
+     * Which entry this is, to find it again in a later build with [findEntry]: one row of (headword,
+     * `base_hash`, occurrence, hint). Entry ids change with every rebuild and must not be stored.
+     */
+    @JvmStatic external fun entryRef(handle: Long, id: Int): String
+
+    /**
+     * What became of the entry of an [entryRef] row, and an entry id: (0, its id) when it is there;
+     * (1, the id of the entry in its place) when its text changed, to propose that one and not to apply
+     * an edit to it; (2, -1) when its headword is gone.
+     */
+    @JvmStatic external fun findEntry(handle: Long, entryRef: String): IntArray
+
+    /** The entry as it is stored, in the dictionary's own content type, such as JSON or Markdown. */
+    @JvmStatic external fun entrySource(handle: Long, id: Int): String
+
+    /** The entry's text, as search sees it. */
+    @JvmStatic external fun entryText(handle: Long, id: Int): String
+
+    /**
+     * What [entriesHtml] gives for this one entry if its text were [source], in the dictionary's own
+     * content type: a user's edit. [headword] is null for the entry's own.
+     */
+    @JvmStatic external fun entriesHtmlWith(handle: Long, id: Int, headword: String?, source: String): String
+
+    /**
+     * Null if [merge] would take [source] as an entry of [headword], else what is wrong with it. An
+     * error in the JSON itself starts with its place, `line 3, column 5: `.
+     */
+    @JvmStatic external fun checkSource(handle: Long, headword: String, source: String): String?
+
+    /** An entry in JSON laid out for an editor, without changing a token. Throws if [text] isn't one. */
+    @JvmStatic external fun formatJson(text: String, indent: Int): String
 }

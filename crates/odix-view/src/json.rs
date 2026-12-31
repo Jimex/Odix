@@ -72,6 +72,58 @@ fn without_space(s: &str) -> String {
     out
 }
 
+/// An entry laid out for an editor: each field and item on a line of its own, `indent` spaces (at
+/// most 16) for each level. Every token stays as it is, so the [`normalize`]d text is the same as before.
+pub fn format(s: &str, indent: usize) -> Result<String> {
+    let s = normalize(s)?;
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len() * 2);
+    let line = |level: usize, out: &mut String| {
+        out.push('\n');
+        out.push_str(&" ".repeat(level * indent.min(16)));
+    };
+    let (mut level, mut i) = (0, 0);
+    while i < b.len() {
+        let from = i;
+        i += 1;
+        match b[from] {
+            b'{' | b'[' if matches!(b[i], b'}' | b']') => {
+                i += 1;
+                out.push_str(&s[from..i]);
+            }
+            c @ (b'{' | b'[') => {
+                level += 1;
+                out.push(char::from(c));
+                line(level, &mut out);
+            }
+            c @ (b'}' | b']') => {
+                level -= 1;
+                line(level, &mut out);
+                out.push(char::from(c));
+            }
+            b',' => {
+                out.push(',');
+                line(level, &mut out);
+            }
+            b':' => out.push_str(": "),
+            b'"' => {
+                while b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                out.push_str(&s[from..i]);
+            }
+            _ => {
+                while !matches!(b[i], b',' | b'}' | b']') {
+                    i += 1;
+                }
+                out.push_str(&s[from..i]);
+            }
+        }
+    }
+    Ok(out)
+}
+
 struct Parser<'a> {
     s: &'a str,
     b: &'a [u8],
@@ -345,5 +397,19 @@ mod tests {
             assert_eq!(normalize(n).unwrap(), n);
             assert!(is_compact(n) && !is_compact(&format!("{n} ")));
         }
+    }
+
+    #[test]
+    fn laid_out() {
+        let s = " {\"a\" :[1.10,{\"b\":\"x, \\\"[{:\\u00e9\\\\\"} ,[ ], { }],\"é\":-0,\"n\":null}";
+        let want = "{\n  \"a\": [\n    1.10,\n    {\n      \"b\": \"x, \\\"[{:\\u00e9\\\\\"\n    },\n    [],\n    {}\n  ],\n  \"é\": -0,\n  \"n\": null\n}";
+        assert_eq!(super::format(s, 2).unwrap(), want);
+        assert_eq!(super::format(want, 2).unwrap(), want);
+        assert_eq!(super::format("{\"a\":{\"b\":1}}", 0).unwrap(), "{\n\"a\": {\n\"b\": 1\n}\n}");
+        assert_eq!(super::format("{ }", 4).unwrap(), "{}");
+        for n in [0, 1, 4, 99] {
+            assert_eq!(normalize(&super::format(s, n).unwrap()).unwrap(), normalize(s).unwrap());
+        }
+        assert!(super::format("{\"a\":}", 2).is_err());
     }
 }

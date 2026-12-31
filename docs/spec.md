@@ -391,6 +391,12 @@ Everything else is an error in the view: calculating, calling functions, macros,
 
 A builder renders every entry and writes no file if one fails. A reader shows an entry that its views fail with in a plain form, its fields and values escaped, in an element with the attribute `data-odix-error`; the other entries of the page aren't affected. Readers limit what a view may do. The reference reader allows 20 million engine steps, 16 MB of HTML and 500 levels of includes and nesting; the builder allows less, so that what could be built can be shown.
 
+#### Finding an entry again
+
+Entry ids change with every rebuild. An application that keeps something with an entry in JSON, such as a user's edit, stores the file's UUID, the headword as displayed (`HWRD`), the `base_hash` and the **occurrence**: 0, or its number among the entries that have this headword and hash, in the file's order. In a later file with the same UUID, it is the entry of exactly this headword and hash with this occurrence, or the last of them when there are fewer. If none has the hash, the entry has changed: what was stored must not be applied to another one unasked. It is never looked for under other headwords.
+
+A place in an entry, an anchor, is not part of this. The same entry can be reached at several places.
+
 ### Full-text indexing
 
 Each type is reduced to plain text before tokenizing:

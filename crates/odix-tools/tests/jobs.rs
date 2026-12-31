@@ -251,6 +251,22 @@ fn a_cancelled_merge_changes_nothing() {
     cancel_everywhere(dir.path(), |job| merge_with(&r.odix_path, std::slice::from_ref(&p), &o, &mut |w| panic!("{w}"), job).map(|_| ()));
 }
 
+/// So does one into entries in JSON, with changes that are conflicts beside the others.
+#[test]
+fn a_cancelled_merge_of_json_changes_nothing() {
+    let dir = tempdir::Dir::new();
+    let words = Records::new(vec![("bank", body("{\"n\":1}")), ("river", body("{\"n\":2}")), ("banks", Record::MDict("@@@LINK=bank".into()))]);
+    let views = odix_core::view::Views([("entry.html".to_owned(), "{{ entry.n }}".to_owned())].into());
+    let r = convert_source(&words, "x", &ResourcePlan::Sources(vec![]), dir.path(), &Options { json: Some((Default::default(), views)), ..options() }).unwrap();
+    let p = dir.path().join("p.jsonl");
+    std::fs::write(&p, "{\"op\":\"add\",\"headword\":\"cat\",\"json\":\"{ \\\"n\\\": 3 }\"}\n{\"op\":\"replace\",\"headword\":\"river\",\"json\":\"{}\"}\n").unwrap();
+    let mut o = MergeOptions::default();
+    o.convert.settings.level = 1;
+    cancel_everywhere(dir.path(), |job| merge_with(&r.odix_path, std::slice::from_ref(&p), &o, &mut |w| panic!("{w}"), job).map(|m| assert_eq!((m.added, m.wrong), (1, 1))));
+    let o = Odix::open(&r.odix_path).unwrap();
+    assert_eq!((found(&o, "cat"), found(&o, "river"), found(&o, "banks")), (vec!["3".to_owned()], vec!["2".to_owned()], vec!["1".to_owned()]));
+}
+
 /// The same source, settings, UUID and dates give the same bytes, however many threads there are.
 #[test]
 fn builds_are_reproducible() {

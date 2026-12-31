@@ -84,7 +84,7 @@ Map each kind of link in one place only. An application that rewrites `entry://`
 - Anything else, also `""`: it goes into the page as it is. No links are mapped, no templates or placeholders are filled in, and `entry_start` and `entry_end` are not added again. The entries are not read from the file; `ids` are only what `odix:entries` reports.
 - Make it with the same `host_json`. Not with `odix_entries_html`, whose page head would then be in the page twice.
 
-`odix_entries_html` (page head and entries, links as stored) and `odix_entry_html` (one body) keep their output to the byte. Applications that store hashes of it go on using them for that.
+`odix_entries_html` (page head and entries, links as stored) and `odix_entry_html` (one body) keep their output to the byte. Applications that store hashes of it go on using them for that. `odix_entries_html_with` gives what `odix_entries_html` gives for one entry, with another text in it.
 
 ## The `odix:entries` event
 

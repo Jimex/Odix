@@ -15,13 +15,17 @@
 //! Headwords are matched as spelled; when nothing is spelled the same, by the file's key
 //! rules (so `Apple` finds `apple` when the keys ignore case).
 //!
-//! Source text holds the dictionary's own content type; the changes of JSON Lines hold HTML:
+//! Source text holds the dictionary's own content type. The changes of JSON Lines hold HTML, or
+//! entries of a dictionary in JSON:
 //!
 //! - **HTML** takes them as they are.
 //! - **Compact HTML** too, but a change with something that reads as a style marker is a conflict.
 //! - **Markdown** may hold HTML. Notes become blocks of their own, and a change that Markdown
 //!   would show as something else is a conflict (see [`html_in_markdown`]).
 //! - **Plain text** would show the tags, so one change with HTML stops the merge.
+//! - **JSON** takes `json` instead of `html`, and `html` stops the merge, also as a note. The other
+//!   types refuse `json` the same way. `base_hash` chooses among the entries of a headword (see
+//!   [`Change::Replace`]), and an entry that no build would accept is a conflict, also by force.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -31,6 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use odix_build::job::{self, Job, NoJob, Phase};
 use odix_core::render::{has_marker, html_in_markdown, markdown_to_html, Templates};
+use odix_core::reader::hash_of;
 use odix_core::{ContentType, Odix};
 
 use crate::convert::{convert_source_with, Link, Options, Record, Report, ResourcePlan, Source};
@@ -42,21 +47,68 @@ pub fn entry_hash(odix: &Odix, id: u32) -> Result<String> {
     Ok(odix.entry_hash(id)?)
 }
 
+/// The text of a change: the field `html` or `json`, each a string. JSON is a string too, because
+/// programs that read and write a patch would change an object.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(try_from = "TextFields", into = "TextFields")]
+pub enum Text {
+    Html(String),
+    Json(String),
+}
+
+#[derive(Serialize, Deserialize)]
+struct TextFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json: Option<String>,
+}
+
+impl TryFrom<TextFields> for Text {
+    type Error = &'static str;
+    fn try_from(f: TextFields) -> std::result::Result<Text, &'static str> {
+        match (f.html, f.json) {
+            (Some(h), None) => Ok(Text::Html(h)),
+            (None, Some(j)) => Ok(Text::Json(j)),
+            (None, None) => Err("missing field `html` (or `json`, for a dictionary whose entries are JSON)"),
+            _ => Err("a change has `html` or `json`, not both"),
+        }
+    }
+}
+
+impl From<Text> for TextFields {
+    fn from(t: Text) -> TextFields {
+        match t {
+            Text::Html(h) => TextFields { html: Some(h), json: None },
+            Text::Json(j) => TextFields { html: None, json: Some(j) },
+        }
+    }
+}
+
 /// One change of a JSON Lines patch.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum Change {
-    /// The entries of `headword` (or only the `index`-th, counting from 0) get `html`.
+    /// The entries of `headword` (or only the `index`-th, counting from 0) get another text.
+    ///
+    /// In a dictionary whose entries are JSON, `base_hash` says which of them is meant: the one
+    /// spelled `headword` that has it, wherever it is now. `index` then is its place in the file
+    /// before the merge, and only chooses when several have it.
     Replace {
         headword: String,
-        html: String,
+        #[serde(flatten)]
+        text: Text,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_hash: Option<String>,
     },
     /// A new entry, even when the headword is already there.
-    Add { headword: String, html: String },
+    Add {
+        headword: String,
+        #[serde(flatten)]
+        text: Text,
+    },
     /// Removes the entries of `headword` (or the `index`-th) and its redirects.
     #[serde(alias = "hide")]
     Delete {
@@ -96,11 +148,12 @@ pub enum Change {
 }
 
 impl Change {
-    /// The headword and the HTML of a change that has some.
-    fn html(&self) -> Option<(&str, &str)> {
+    /// The headword of a change with HTML, or of one with JSON.
+    fn text(&self) -> (Option<&str>, Option<&str>) {
         match self {
-            Change::Replace { headword, html, .. } | Change::Add { headword, html } | Change::NoteBefore { headword, html, .. } | Change::NoteAfter { headword, html, .. } => Some((headword, html)),
-            Change::Delete { .. } | Change::Redirect { .. } | Change::Unlink { .. } => None,
+            Change::Replace { headword, text: Text::Json(_), .. } | Change::Add { headword, text: Text::Json(_) } => (None, Some(headword)),
+            Change::Replace { headword, .. } | Change::Add { headword, .. } | Change::NoteBefore { headword, .. } | Change::NoteAfter { headword, .. } => (Some(headword), None),
+            Change::Delete { .. } | Change::Redirect { .. } | Change::Unlink { .. } => (None, None),
         }
     }
 }
@@ -133,6 +186,15 @@ pub fn read_changes(path: &Path) -> Result<Vec<Change>> {
         }
     }
     Ok(out)
+}
+
+fn at_index(index: Option<usize>) -> String {
+    index.map(|n| format!(" #{n}")).unwrap_or_default()
+}
+
+/// Whether a record of source text is a redirect.
+fn is_link_text(body: &str) -> bool {
+    body.trim_start().starts_with("@@@LINK=")
 }
 
 #[derive(Clone, Debug)]
@@ -188,8 +250,12 @@ pub struct MergeReport {
     /// Changes whose headword isn't in the dictionary.
     pub not_found: Vec<String>,
     /// Changes skipped because the entry no longer matches their `base_hash`, or because their
-    /// HTML would show as something else in a dictionary of this content type.
+    /// HTML would show as something else in a dictionary of this content type, or their JSON
+    /// can't be an entry of this one.
     pub conflicts: Vec<String>,
+    /// How many of the conflicts not even [`MergeOptions::force`] applies: the wrong entries in JSON.
+    #[serde(skip)]
+    pub wrong: usize,
     pub entries_before: u32,
     pub entries_after: usize,
     #[serde(skip)]
@@ -279,16 +345,63 @@ impl<'a> Model<'a> {
         pick(self.by_norm.get(&self.odix.normalize(key)))
     }
 
+    /// The entries spelled `headword`, also those that are gone by now.
+    fn spelled(&self, headword: &str) -> impl Iterator<Item = usize> + '_ {
+        self.by_key.get(headword).into_iter().flatten().copied().filter(|&i| !self.recs[i].body.is_link())
+    }
+
+    /// The entry in JSON that a change with a `base_hash` means: the one of exactly this headword
+    /// that has it, as [`Odix::find_entry`] finds an entry. `index` counts the entries that are
+    /// gone too, so it goes on naming the same one whatever the patch has changed before.
+    fn same_entry(&mut self, what: &str, headword: &str, index: Option<usize>, base_hash: &str) -> Result<Option<Vec<usize>>> {
+        let live: Vec<usize> = self.spelled(headword).filter(|&i| self.recs[i].live).collect();
+        let at = index.and_then(|n| self.spelled(headword).nth(n)).filter(|i| live.contains(i));
+        let mut same = Vec::new();
+        for &i in &live {
+            let hash = match &self.recs[i].body {
+                Body::Base(id) => entry_hash(self.odix, *id)?,
+                _ => hash_of(self.text_of(i)?.as_bytes()),
+            };
+            if hash.eq_ignore_ascii_case(base_hash) {
+                same.push(i);
+            }
+        }
+        if let Some(i) = at.filter(|i| same.contains(i)) {
+            return Ok(Some(vec![i]));
+        }
+        let why = match same.len() {
+            _ if live.is_empty() => String::new(),
+            1 => return Ok(Some(same)),
+            // By force, equal ones still come before others; then the one in the old one's place.
+            n if n > 1 && self.force => return Ok(Some(if index.is_some() { vec![same[0]] } else { same })),
+            _ if self.force && index.is_none() => return Ok(Some(live)),
+            _ if self.force => match at {
+                Some(i) => return Ok(Some(vec![i])),
+                None => String::new(),
+            },
+            0 => "the entry changed since the edit was made".to_owned(),
+            n => format!("{n} of its entries have this text, and index doesn't say which of them is meant"),
+        };
+        if why.is_empty() {
+            self.report.not_found.push(format!("{what} {headword:?}{}", at_index(index)));
+        } else {
+            self.report.conflicts.push(format!("{what} {headword:?}: {why}"));
+        }
+        Ok(None)
+    }
+
     /// The entries a change acts on: all of `headword`'s, or the `index`-th.
     fn targets(&mut self, what: &str, headword: &str, index: Option<usize>, base_hash: Option<&str>) -> Result<Option<Vec<usize>>> {
+        if let (ContentType::Json, Some(h)) = (self.odix.meta.content, base_hash) {
+            return self.same_entry(what, headword, index, h);
+        }
         let all = self.find(headword, false);
         let picked = match index {
             None => all,
             Some(n) => all.get(n).map(|&i| vec![i]).unwrap_or_default(),
         };
         if picked.is_empty() {
-            let at = index.map(|n| format!(" #{n}")).unwrap_or_default();
-            self.report.not_found.push(format!("{what} {headword:?}{at}"));
+            self.report.not_found.push(format!("{what} {headword:?}{}", at_index(index)));
             return Ok(None);
         }
         if let (Some(h), false) = (base_hash, self.force) {
@@ -316,6 +429,33 @@ impl<'a> Model<'a> {
         };
         self.report.conflicts.push(format!("{what} {headword:?}: {why}"));
         true
+    }
+
+    /// An entry in JSON as it is stored. None, and a conflict, when no build would accept it.
+    fn checked_json(&mut self, what: &str, headword: &str, json: &str) -> Result<Option<String>> {
+        match self.odix.check_source(headword, json) {
+            Ok(stored) => Ok(Some(stored)),
+            Err(e) if e.is_of_entry() => {
+                self.report.conflicts.push(format!("{what} {headword:?}: the new entry is wrong: {e}"));
+                self.report.wrong += 1;
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The text that a change gives the entry `key`, as the converter takes it. None when that is a conflict.
+    fn new_text(&mut self, what: &str, headword: &str, key: &str, text: &Text) -> Result<Option<String>> {
+        match text {
+            Text::Json(j) => self.checked_json(what, key, j),
+            Text::Html(h) if self.misread(what, headword, h) => Ok(None),
+            Text::Html(h) => Ok(Some(self.stored(h))),
+        }
+    }
+
+    /// HTML as an entry: Markdown is stored as it is, while the converter tidies HTML.
+    fn stored(&self, html: &str) -> String {
+        if self.odix.meta.content == ContentType::Markdown { crate::links::rewrite(html.trim()).into_owned() } else { html.to_owned() }
     }
 
     /// The text of an entry as it is now, without its notes.
@@ -349,32 +489,37 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    /// Makes one change. HTML for a dictionary of plain text is an error.
+    /// Makes one change. HTML for a dictionary of plain text or JSON is an error, and so is JSON for
+    /// any other than that.
     pub fn apply(&mut self, c: &Change) -> Result<()> {
         let markdown = self.odix.meta.content == ContentType::Markdown;
-        if let (ContentType::Text, Some((headword, _))) = (self.odix.meta.content, c.html()) {
-            bail!("the patch has HTML for {headword:?}, but the dictionary's entries are plain text, which would show the tags; nothing written. Use a patch in MDict source text (.txt) instead");
+        match (self.odix.meta.content, c.text()) {
+            (ContentType::Text, (Some(headword), _)) => bail!("the patch has HTML for {headword:?}, but the dictionary's entries are plain text, which would show the tags; nothing written. Use a patch in MDict source text (.txt) instead"),
+            (ContentType::Json, (Some(headword), _)) => bail!("the patch has HTML for {headword:?}, but the dictionary's entries are JSON; nothing written. Changes to them have `json`, the text of an entry as a string, and there are no notes"),
+            (ContentType::Json, _) | (_, (_, None)) => {}
+            (_, (_, Some(headword))) => bail!("the patch has JSON for {headword:?}, but the dictionary's entries aren't JSON; nothing written"),
         }
-        // Markdown entries are stored as they are, while the converter tidies HTML.
-        let stored = |html: &str| if markdown { crate::links::rewrite(html.trim()).into_owned() } else { html.to_owned() };
         match c {
-            Change::Replace { headword, html, index, base_hash } => {
+            Change::Replace { headword, text, index, base_hash } => {
                 if let Some(t) = self.targets("replace", headword, *index, base_hash.as_deref())? {
-                    if self.misread("replace", headword, html) {
-                        return Ok(());
+                    let mut texts = Vec::with_capacity(t.len());
+                    for &i in &t {
+                        let key = self.recs[i].key.clone();
+                        let Some(x) = self.new_text("replace", headword, &key, text)? else { return Ok(()) };
+                        texts.push(x);
                     }
-                    for i in t {
+                    for (i, x) in t.into_iter().zip(texts) {
                         let r = &mut self.recs[i];
-                        r.body = Body::Text(stored(html));
+                        r.body = Body::Text(x);
                         r.before.clear();
                         r.after.clear();
                         self.report.replaced += 1;
                     }
                 }
             }
-            Change::Add { headword, html } => {
-                if !self.misread("add", headword, html) {
-                    self.push(headword.clone(), Body::Text(stored(html)));
+            Change::Add { headword, text } => {
+                if let Some(x) = self.new_text("add", headword, headword, text)? {
+                    self.push(headword.clone(), Body::Text(x));
                     self.report.added += 1;
                 }
             }
@@ -390,7 +535,8 @@ impl<'a> Model<'a> {
                             }
                         }
                     }
-                    if index.is_none() {
+                    // `base_hash` may have chosen one of several: then the headword stays.
+                    if index.is_none() && !self.spelled(headword).any(|i| self.recs[i].live) {
                         for i in self.find(headword, true) {
                             self.recs[i].live = false;
                             self.report.redirects_removed += 1;
@@ -405,7 +551,7 @@ impl<'a> Model<'a> {
                         return Ok(());
                     }
                     if markdown {
-                        return self.note_markdown(headword, t, &stored(html), before);
+                        return self.note_markdown(headword, t, &self.stored(html), before);
                     }
                     for i in t {
                         let r = &mut self.recs[i];
@@ -471,6 +617,20 @@ impl<'a> Model<'a> {
             let delete = recs.iter().any(|&i| src.body(i).trim() == "@@@DELETE");
             let old_entries = self.find(k, false);
             let old_links = self.find(k, true);
+            // JSON as it is stored; a headword with a wrong entry stays as it is.
+            let mut stored: HashMap<usize, String> = HashMap::new();
+            if self.odix.meta.content == ContentType::Json && !delete {
+                for &i in recs.iter().filter(|&&i| !is_link_text(src.body(i))) {
+                    if let Some(x) = self.checked_json("replace", k, src.body(i))? {
+                        stored.insert(i, x);
+                    } else {
+                        break;
+                    }
+                }
+                if recs.iter().any(|&i| !is_link_text(src.body(i)) && !stored.contains_key(&i)) {
+                    continue;
+                }
+            }
             if delete {
                 if old_entries.is_empty() && old_links.is_empty() {
                     self.report.not_found.push(format!("delete {k:?}"));
@@ -486,10 +646,10 @@ impl<'a> Model<'a> {
                             self.push(k.to_owned(), Body::LinkText(t.lines().next().unwrap_or("").trim().to_owned()));
                             self.report.redirects_added += 1;
                         }
-                        None => self.push(k.to_owned(), Body::Text(body.to_owned())),
+                        None => self.push(k.to_owned(), Body::Text(stored.remove(&i).unwrap_or_else(|| body.to_owned()))),
                     }
                 }
-                let new_entries = recs.iter().filter(|&&i| !src.body(i).trim_start().starts_with("@@@LINK=")).count();
+                let new_entries = recs.iter().filter(|&&i| !is_link_text(src.body(i))).count();
                 let replaced = new_entries.min(old_entries.len());
                 self.report.replaced += replaced;
                 self.report.added += new_entries - replaced;
@@ -532,7 +692,7 @@ impl<'a> Model<'a> {
             r.only = r.only.and_then(|i| number[i]);
         }
         report.entries_after = recs.iter().filter(|r| !r.body.is_link()).count();
-        Ok((MergeSource { odix: self.odix, recs, header: meta.to_header(), given, tm, markdown: self.odix.meta.content == ContentType::Markdown, name: "merge".into() }, report))
+        Ok((MergeSource { odix: self.odix, recs, header: meta.to_header(), given, tm, content: self.odix.meta.content, name: "merge".into() }, report))
     }
 }
 
@@ -544,8 +704,7 @@ pub struct MergeSource<'a> {
     /// The file has given templates.
     given: bool,
     tm: Templates,
-    /// Notes are blocks of their own.
-    markdown: bool,
+    content: ContentType,
     name: String,
 }
 
@@ -568,7 +727,8 @@ impl Source for MergeSource<'_> {
                 })?;
                 continue;
             }
-            let gap = |note: &str| if self.markdown && !note.is_empty() { "\n\n" } else { "" };
+            // In Markdown, notes are blocks of their own.
+            let gap = |note: &str| if self.content == ContentType::Markdown && !note.is_empty() { "\n\n" } else { "" };
             let text = match &r.body {
                 Body::Link(t, anchor) => {
                     let to = t.trim().to_owned();
@@ -576,6 +736,11 @@ impl Source for MergeSource<'_> {
                         Some(a) => Record::Anchored(Link::Headword(to), a.clone()),
                         None => Record::Redirect(to),
                     })?;
+                    continue;
+                }
+                // Its normal form, which the converter doesn't change; nothing goes around it.
+                Body::Base(id) if self.content == ContentType::Json => {
+                    f(i, Record::Body(self.odix.entry_source(*id)?))?;
                     continue;
                 }
                 // Stored text again: preparing it a second time would drop a space at its end that
@@ -678,9 +843,6 @@ pub fn merge_with(base: &Path, patches: &[PathBuf], opts: &MergeOptions, warn: &
 
     let built = {
         let odix = Odix::open(base).with_context(|| format!("opening {}", base.display()))?;
-        if odix.meta.content == ContentType::Json {
-            bail!("a dictionary whose entries are JSON can't be merged into yet");
-        }
         let mut model = Model::load(&odix)?;
         model.force = opts.force;
         for p in patches {
@@ -713,6 +875,7 @@ pub fn merge_with(base: &Path, patches: &[PathBuf], opts: &MergeOptions, warn: &
         o.author = meta.author.clone();
         o.licence = meta.licence.clone();
         o.custom = meta.custom;
+        o.json = odix.meta.json.clone().zip(odix.views()?);
         o.user_data = odix.user_section().map(|s| s.to_vec());
         o.uuid = Some(odix.header.uuid);
         // Where the dictionary came from and when it was made stay; the merge is dated and
@@ -801,11 +964,28 @@ mod tests {
     #[test]
     fn changes_parse() {
         let c: Change = serde_json::from_str(r#"{"op":"replace","headword":"a","html":"<b>a</b>","base_hash":"00ff"}"#).unwrap();
-        assert_eq!(c, Change::Replace { headword: "a".into(), html: "<b>a</b>".into(), index: None, base_hash: Some("00ff".into()) });
+        assert_eq!(c, Change::Replace { headword: "a".into(), text: Text::Html("<b>a</b>".into()), index: None, base_hash: Some("00ff".into()) });
         let c: Change = serde_json::from_str(r#"{"op":"hide","headword":"a","index":1}"#).unwrap();
         assert_eq!(c, Change::Delete { headword: "a".into(), index: Some(1), base_hash: None });
         let c: Change = serde_json::from_str(r#"{"op":"note-after","headword":"a","html":"x"}"#).unwrap();
         assert!(matches!(c, Change::NoteAfter { .. }));
         assert!(serde_json::from_str::<Change>(r#"{"op":"rename","headword":"a"}"#).is_err());
+
+        // JSON is a string, and nothing in it is read here.
+        let line = r#"{"op":"replace","headword":"a","json":"{\"n\": 1.10 }","index":1}"#;
+        let c: Change = serde_json::from_str(line).unwrap();
+        assert_eq!(c, Change::Replace { headword: "a".into(), text: Text::Json("{\"n\": 1.10 }".into()), index: Some(1), base_hash: None });
+        assert_eq!(serde_json::to_string(&c).unwrap(), line);
+        let c = Change::Add { headword: "a".into(), text: Text::Html("x".into()) };
+        assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"op":"add","headword":"a","html":"x"}"#);
+        for (line, want) in [
+            (r#"{"op":"add","headword":"a"}"#, "missing field `html`"),
+            (r#"{"op":"add","headword":"a","html":"x","json":"{}"}"#, "not both"),
+            (r#"{"op":"add","headword":"a","json":{"n":1}}"#, "expected a string"),
+            (r#"{"op":"note-after","headword":"a","json":"{}"}"#, "missing field `html`"),
+        ] {
+            let e = serde_json::from_str::<Change>(line).unwrap_err().to_string();
+            assert!(e.contains(want), "{line}: {e}");
+        }
     }
 }

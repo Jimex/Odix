@@ -1008,10 +1008,19 @@ fn json_entries() {
     let e = html(&as_text, "one");
     assert!(e.get("json").is_none() && e["html"].as_str().unwrap().contains("{&quot;a&quot;: 1}") || e["html"].as_str().unwrap().contains("{\"a\": 1}"), "{e}");
     assert!(fails(&["build", s(&own), "--format", "text", "--views", s(&dir.path().join("own.views")), "--force"]).contains("only for entries in JSON"));
-    // The merge is for a later version, and changes nothing.
-    let (before, patch) = (std::fs::read(&own_odix).unwrap(), dir.path().join("p.txt"));
-    std::fs::write(&patch, "new\n{}\n</>\n").unwrap();
-    assert!(fails(&["merge", s(&own_odix), s(&patch)]).contains("JSON can't be merged into yet"));
+
+    // A merge with the base_hash that lookup shows, and with an entry that the view can't show.
+    let patch = dir.path().join("p.jsonl");
+    let hash = html(&own_odix, "one")["base_hash"].as_str().unwrap().to_owned();
+    std::fs::write(&patch, format!("{{\"op\":\"replace\",\"headword\":\"one\",\"json\":\"{{ \\\"a\\\": 1.10 }}\",\"base_hash\":\"{hash}\"}}\n{{\"op\":\"add\",\"headword\":\"new\",\"json\":\"{{}}\"}}\n")).unwrap();
+    let out = ok(&["merge", s(&own_odix), s(&patch), "--no-backup"]);
+    assert!(out.contains("1 replaced, 0 added") && out.contains("conflict (skipped): add \"new\": the new entry is wrong: ") && out.contains("(in entry.html:1)") && out.contains("wrong entries among the conflicts: 1"), "{out}");
+    assert_eq!((&html(&own_odix, "one")["html"], &html(&own_odix, "one")["json"]), (&"<b>1.10</b>".into(), &"{\"a\":1.10}".into()));
+    assert!(ok(&["verify", s(&own_odix)]).trim_end().ends_with("OK"));
+    // Notes and HTML aren't for JSON.
+    let (before, notes) = (std::fs::read(&own_odix).unwrap(), dir.path().join("n.jsonl"));
+    std::fs::write(&notes, "{\"op\":\"note-after\",\"headword\":\"one\",\"html\":\"x\"}").unwrap();
+    assert!(fails(&["merge", s(&own_odix), s(&notes), "--force"]).contains("entries are JSON; nothing written"));
     assert_eq!(std::fs::read(&own_odix).unwrap(), before);
 
     // An error says which entry, and where in it.

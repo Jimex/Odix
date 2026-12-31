@@ -11,7 +11,7 @@ use odix_core::{ContentType, NormProfile};
 use odix_tools::convert::{head_tags, page_head_keys, prepare, Options, Record, Report, Source};
 use odix_tools::job::{check, Job};
 use odix_tools::links;
-use odix_tools::merge::{check_anchor, read_changes, Change};
+use odix_tools::merge::{check_anchor, read_changes, Change, Text};
 
 use super::{content_name, line_of, links_rewritten, moved_cuts, newest_of, temporary_file, About, Choice, Comparison, Cutter, Group, Item, Reason, RedirectItem, SourceTexts};
 use crate::db::{Compared, ComparedRedirect, Cut, Move, Target};
@@ -349,7 +349,10 @@ impl<'a> Model<'a> {
 
     fn apply(&mut self, c: &Change) -> Result<()> {
         match c {
-            Change::Replace { headword, html, index, base_hash } => {
+            Change::Replace { headword, text: Text::Json(_), .. } | Change::Add { headword, text: Text::Json(_) } => {
+                return Err(Error::Invalid(format!("the patch has JSON for {headword:?}, but the project's entries are HTML")));
+            }
+            Change::Replace { headword, text: Text::Html(html), index, base_hash } => {
                 let (base, marker) = (base_hash.as_deref(), self.marks(html));
                 match self.targets("replace", headword, *index, base, Want::Text(html))? {
                     Some(Found::At(v)) => for Hit { at, doubt, .. } in v {
@@ -364,7 +367,7 @@ impl<'a> Model<'a> {
                     None => {}
                 }
             }
-            Change::Add { headword, html } => {
+            Change::Add { headword, text: Text::Html(html) } => {
                 let text = self.text(html);
                 self.add(headword, text);
             }

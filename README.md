@@ -186,7 +186,7 @@ The views go in a folder `<source name>.views` beside it, or in one given with `
 }
 ```
 
-`build` renders every entry. If some are wrong, it names the first 20 and writes nothing. `export` writes the entries, the settings and the views back, and `build` makes the same dictionary of them. `merge` and dictionary projects can't handle JSON yet, and versions of `odix-cli` and the apps from before it refuse such a file.
+`build` renders every entry. If some are wrong, it names the first 20 and writes nothing. `export` writes the entries, the settings and the views back, and `build` makes the same dictionary of them. `merge` takes changes in JSON too, see [below](#patches-for-odix-cli-merge). Dictionary projects can't hold JSON yet, and versions of `odix-cli` and the apps from before it refuse such a file.
 
 ### Dictionary projects
 
@@ -230,7 +230,13 @@ Media that several dictionaries use, such as a stylesheet or fonts, can be in on
 {"op": "unlink", "key": "kitty"}
 ```
 
-`replace`, `delete` and the notes act on every entry of the headword, or on the `index`-th (from 0) of its entries when there are several. With `base_hash` (XXH3-64 of the entry's HTML, as `odix-cli lookup` shows it), a change whose entry has changed since is skipped as a conflict. `delete` also accepts `hide`. Headwords are matched as spelled, or else by the dictionary's key rules. A redirect whose target is deleted is dropped and reported. `anchor`, which can be left out, is the place in the entry a redirect leads to; `target` is always a whole word, also when it contains `#`.
+For a dictionary whose entries are [JSON](#entries-in-json), `replace` and `add` have `json` instead of `html`: the text of the entry **as a string**, so that no program that handles the patch changes a number or the order of fields in it:
+
+```text
+{"op": "replace", "headword": "run", "json": "{\"senses\": [{\"id\": \"run-1\", \"definition\": \"to move <b>fast</b>\"}]}", "base_hash": "00aa3bf2b2567935"}
+```
+
+`replace`, `delete` and the notes act on every entry of the headword, or on the `index`-th (from 0) of its entries when there are several. With `base_hash` (XXH3-64 of the entry's HTML, or of the stored JSON; `odix-cli lookup` shows it), a change whose entry has changed since is skipped as a conflict. For JSON, `base_hash` also says which entry of the headword is meant, wherever it is now; `index` only chooses when several are equal, and is the entry's place before the merge. `delete` also accepts `hide`. Headwords are matched as spelled, or else by the dictionary's key rules. A redirect whose target is deleted is dropped and reported. `anchor`, which can be left out, is the place in the entry a redirect leads to; `target` is always a whole word, also when it contains `#`.
 
 A source text patch holds what the dictionary's entries are written in. The `html` of JSON Lines is always HTML, so the dictionary's content type decides what becomes of it:
 
@@ -240,8 +246,9 @@ A source text patch holds what the dictionary's entries are written in. The `htm
 | Compact HTML | Taken, but HTML with something that reads as a style marker (`` `1` ``) is a conflict. Write its backticks as `&#96;`. |
 | Markdown | Taken, because Markdown may hold HTML. A note becomes a block of its own, with a blank line between it and the entry's text. HTML that Markdown would show as something else is a conflict: blank lines inside an element, or `*` and other Markdown syntax outside block elements. HTML in a `<div>` without blank lines always stays as it is. |
 | Plain text | Refused: the tags would show. The merge stops and writes nothing, also with `--force`. Use a source text patch. |
+| JSON | Refused in the same way, also as notes. Changes with `json` are for this type only; the others refuse them. |
 
-`delete`, `redirect` and `unlink` have no HTML and work for every content type. Conflicts are listed and skipped, and `--force` applies them.
+`delete`, `redirect` and `unlink` have no HTML and work for every content type. Conflicts are listed and skipped, and `--force` applies them. An entry in JSON that `build` would refuse is a conflict too, in both kinds of patch, but `--force` doesn't apply it.
 
 ## License
 

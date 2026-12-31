@@ -188,7 +188,7 @@ ran
 }
 ```
 
-`build` 会渲染每个词条。如果有词条出错，它会列出前 20 个，并且不写出任何文件。`export` 会写出词条、设置和视图，`build` 可以用它们生成同一部词典。`merge` 和词典项目目前还不能处理 JSON；早于此功能的 `odix-cli` 和应用会拒绝打开这样的文件。
+`build` 会渲染每个词条。如果有词条出错，它会列出前 20 个，并且不写出任何文件。`export` 会写出词条、设置和视图，`build` 可以用它们生成同一部词典。`merge` 也接受 JSON 形式的修改，见[下文](#odix-cli-merge-的补丁)。词典项目目前还不能包含 JSON 词条；早于此功能的 `odix-cli` 和应用会拒绝打开这样的文件。
 
 ### 词典项目
 
@@ -232,7 +232,13 @@ odix-cli project update example/example.odixproj example-2027.mdx --newer
 {"op": "unlink", "key": "kitty"}
 ```
 
-`replace`、`delete` 和两种注释作用于该词头的所有词条；词头有多个词条时，也可以用 `index`（从 0 开始）指定其中一个。带有 `base_hash`（词条 HTML 的 XXH3-64，即 `odix-cli lookup` 显示的值）时，如果该词条之后已被修改，这项修改会作为冲突跳过。`delete` 也可写作 `hide`。词头先按拼写匹配，否则按词典的键规则匹配。目标被删除的重定向会被去掉并报告。`anchor` 可以省略，是重定向在词条中指向的位置；`target` 始终是整个词，即使其中含有 `#`。
+如果词典的词条是 [JSON](#json-词条)，`replace` 和 `add` 用 `json` 代替 `html`：其值是词条的文本，**写成一个字符串**，这样处理补丁的程序就不会改动其中的数字写法或字段顺序：
+
+```text
+{"op": "replace", "headword": "run", "json": "{\"senses\": [{\"id\": \"run-1\", \"definition\": \"to move <b>fast</b>\"}]}", "base_hash": "00aa3bf2b2567935"}
+```
+
+`replace`、`delete` 和两种注释作用于该词头的所有词条；词头有多个词条时，也可以用 `index`（从 0 开始）指定其中一个。带有 `base_hash`（词条 HTML 的 XXH3-64，JSON 词条则为所存 JSON 的 XXH3-64，即 `odix-cli lookup` 显示的值）时，如果该词条之后已被修改，这项修改会作为冲突跳过。对于 JSON 词条，`base_hash` 还说明所指的是该词头的哪个词条，无论它现在排在第几；`index` 是词条在合并前的位置，只在有多个相同词条时用来选择。`delete` 也可写作 `hide`。词头先按拼写匹配，否则按词典的键规则匹配。目标被删除的重定向会被去掉并报告。`anchor` 可以省略，是重定向在词条中指向的位置；`target` 始终是整个词，即使其中含有 `#`。
 
 源文本补丁使用词典词条本身的内容类型。JSON Lines 中的 `html` 始终是 HTML，因此如何处理取决于词典的内容类型：
 
@@ -242,8 +248,9 @@ odix-cli project update example/example.odixproj example-2027.mdx --newer
 | 紧凑 HTML | 采用；但如果 HTML 中含有会被当作样式标记的内容（`` `1` ``），则视为冲突。请把其中的反引号写成 `&#96;`。 |
 | Markdown | 采用，因为 Markdown 中可以有 HTML。注释自成一块，与词条正文之间隔一个空行。如果 HTML 经 Markdown 处理后会显示成别的内容，则视为冲突，例如元素内部有空行，或块级元素之外有 `*` 等 Markdown 语法。放在 `<div>` 中且没有空行的 HTML 总能保持原样。 |
 | 纯文本 | 拒绝，因为标签会直接显示出来。合并会停止，什么也不写，加上 `--force` 也一样。请改用源文本补丁。 |
+| JSON | 同样拒绝，注释也不例外。带有 `json` 的修改只适用于这种类型，其他类型会拒绝它们。 |
 
-`delete`、`redirect` 和 `unlink` 不含 HTML，适用于所有内容类型。冲突的修改会被列出并跳过，`--force` 则会应用它们。
+`delete`、`redirect` 和 `unlink` 不含 HTML，适用于所有内容类型。冲突的修改会被列出并跳过，`--force` 则会应用它们。在两种补丁中，`build` 会拒绝的 JSON 词条同样视为冲突，但 `--force` 也不会应用它。
 
 ## 许可证
 

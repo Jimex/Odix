@@ -1,6 +1,6 @@
 # JSON as a content type
 
-**Status: phase 1 is built:** JSON entries can be stored, read, searched, built, exported and verified. The rules are in the [format specification](spec.md#json), which counts where the two differ; this document says why they are as they are, and what is still to come. The [phases](#phases) after it aren't started. [Phase 0](#phase-0) was a prototype on the branch `json-phase-0`, which is local: it is not published in this repository and not merged.
+**Status: phases 1 and 2 are built:** JSON entries can be stored, read, searched, built, exported, verified and merged, and the library has the calls that the apps need. The rules are in the [format specification](spec.md#json), which counts where the two differ; this document says why they are as they are, and what is still to come. The [phases](#phases) after them aren't started. [Phase 0](#phase-0) was a prototype on the branch `json-phase-0`, which is local: it is not published in this repository and not merged.
 
 A dictionary's entries can be JSON, stored in the `.odix` file and made into HTML when they are shown. The author chooses the fields and writes the templates, here called **views**. ODIX has no schema of its own.
 
@@ -128,7 +128,7 @@ So whatever means a place stores a **location**: a bookmark of one sense, a link
 
 ### Finding an entry again
 
-One function in the core, for both apps, the merge and the command line:
+One function in the core for the apps, `Odix::find_entry`. The merge follows the same rules on its own list of entries, because the changes before in the same patch count:
 
 1. Take the entries with exactly this headword. None: **gone**.
 2. Of these, take those with the content hash. If there are more of them than the occurrence says, the one that it names: **found**.
@@ -368,10 +368,10 @@ Three things in the apps have to follow:
 ## Merging
 
 - A JSON Lines change has `json` instead of `html`: `{"op":"replace","headword":"run","json":"{…}","base_hash":"…"}`. It is a **string** with the entry's text. As an object, the libraries that read and write the patch would change it.
-- The entry is found as described under [Finding an entry again](#finding-an-entry-again), with `headword` and `base_hash`. `index` is the hint, and chooses if several are equal; if it names none of these, the change is a conflict. So a homograph that was added in the meantime is no conflict any more. For the other content types nothing changes.
-- `add` works the same way. `delete`, `redirect` and `unlink` don't change.
+- The entry is found as described under [Finding an entry again](#finding-an-entry-again), with `headword` and `base_hash`. `index` is the hint, and chooses if several are equal; if it names none of these, the change is a conflict. So a homograph that was added in the meantime is no conflict any more. With `base_hash`, `index` is the place in the file before the merge, so it goes on naming the same entry after others were deleted. Without `base_hash`, `index` and the headword work as for the other content types, for which nothing changes.
+- `add` works the same way. `redirect` and `unlink` don't change, and `delete` finds its entry as `replace` does. When it takes one of several, the redirects of the headword stay.
 - A change with `html` for a JSON dictionary is an error and nothing is written, as with plain text today, and so are notes. A change with `json` for any other dictionary is an error too.
-- The merge checks each new entry, takes out the white space and renders it. One that can't be rendered is a conflict.
+- The merge checks each new entry, takes out the white space and renders it. One that can't be rendered is a conflict, which `--force` doesn't apply either, because the writer would refuse the file. In a source text patch, a headword with a wrong entry stays as it was.
 - `VIEW` and `META` `json` are carried through `merge`, `export` and `build --like`. Views never come from the entries: looking for markup that all entries share is for HTML only, as today.
 
 ## Search
@@ -389,16 +389,16 @@ A word whose letters are spread over nodes, `["un", {"b": "do"}]`, is found only
 
 ## Library calls
 
-New in `odix.h`, and the same in JNI and in the sample app's copy of `OdixNative`:
+In `odix.h`, and the same in JNI and in the sample app's copy of `OdixNative`. They work for every content type:
 
 | Call | For |
 |---|---|
-| `odix_entry_ref(d, id)` | An entry's identity: headword, hash, occurrence, and the hint |
-| `odix_find_entry(d, ref, id)` | Found, changed (with a proposal) or gone |
+| `odix_entry_ref(d, id)` | An entry's identity as one row: headword, hash, occurrence, and the hint |
+| `odix_find_entry(d, ref, id)` | 0 found, 1 changed (`id` is a proposal), 2 gone |
 | `odix_entry_source(d, id)` | The entry as it is stored |
 | `odix_entry_text(d, id)` | Its text, as search sees it |
 | `odix_entries_html_with(d, id, headword, source)` | What `odix_entries_html` gives for one entry, with other text: a user's edit |
-| `odix_check_source(d, headword, source)` | NULL, or the error with its place, for an editor |
+| `odix_check_source(d, headword, source)` | NULL, or the error with its place, for an editor: what a merge would say |
 | `odix_format_json(text, indent)` | Formatting, without changing a token |
 
 `odix_entry_html`, `odix_entries_html`, `odix_page` and `odix_entries_fragment` render JSON themselves. For the other content types their output doesn't change by a byte.
@@ -455,7 +455,7 @@ These are from a trial on a desktop computer with made-up entries. On a phone no
 |---|---|---|
 | **0** | The whole way from source to page as a prototype, see [below](#phase-0) | Every point there is met, or this design is changed |
 | **1**, built | `odix-view`; content type, `VIEW`, hash, text and lock in the reader; writer; `build`, `export`, `info`, `verify` | `export` then `build` gives the same file. HTML, compact HTML, Markdown and text give the same bytes as before. |
-| **2** | `merge` and patches; library calls | A merge keeps every entry it doesn't change, byte for byte. A failed or cancelled one changes nothing. |
+| **2**, built | `merge` and patches; library calls | A merge keeps every entry it doesn't change, byte for byte. A failed or cancelled one changes nothing. |
 | **3** | Both apps **show and search** JSON, and don't edit it. Release. | Both show the entries of phase 0 as `odix-cli` renders them |
 | **4** | Projects and Studio | A project's build equals what `build` makes of the same source |
 | **5** | Editing in both apps, with the original kept | Changing a view keeps the edits; two words with equal JSON keep theirs apart |
@@ -528,7 +528,7 @@ A report with these results and the changes to this design. If the real source n
 
 ### Results
 
-The prototype (on a local branch, not published) covers the way from source text to the page, with `odix-cli`, the C API and JNI. All 318 tests pass, the older ones unchanged.
+The prototype (on a local branch, not published) covers the way from source text to the page, with `odix-cli`, the C API and JNI. All 276 tests pass, the older ones unchanged.
 
 | | Result |
 |---|---|

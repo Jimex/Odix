@@ -114,11 +114,40 @@ char *odix_convert(const char *mdx, const char *out_dir, const char *strip_chars
                    int32_t level, int32_t fts, int32_t resources);
 /* Applies patch files (one path per line) to an ODIX file and rebuilds it in place; returns a JSON
    report. Close every handle of the file afterwards and open it again. A patch with HTML fails for a
-   dictionary of plain text; "conflicts" in the report lists the changes that were skipped. */
+   dictionary of plain text or JSON, and one with JSON for any other; "conflicts" in the report lists
+   the changes that were skipped. */
 char *odix_merge(const char *odix, const char *patches, const char *resources_add, int32_t level,
                  int32_t backup, int32_t force, int32_t strict);
-/* The base_hash of an entry: XXH3-64 of its HTML, as 16 lowercase hex digits. */
+/* The base_hash of an entry: XXH3-64 of its HTML, or of the entry as it is stored when the entries
+   are JSON (META "content" is "json"), as 16 lowercase hex digits. */
 char *odix_entry_hash(const OdixDict *d, uint32_t id);
+
+/* Entries and their users' edits. Entry ids change with every rebuild and must not be stored. */
+/* Which entry this is, to find it again in a later build: one row of (headword, base_hash,
+   occurrence, hint). Occurrence counts entries with the same headword and hash and is nearly always 0;
+   hint is the entry's place among all entries of its headword. Store it with what is the dictionary's
+   own, its META "uuid" or the application's record of it. */
+char *odix_entry_ref(const OdixDict *d, uint32_t id);
+/* The entry of such a row: 0 with its id; 1 when the headword has no entry with this text any more,
+   with the id of the one in its place, to propose it and not to apply an edit to it; 2 when the
+   headword is gone (id stays as it was); -1 on failure, also when entry_ref isn't such a row. */
+int32_t odix_find_entry(const OdixDict *d, const char *entry_ref, uint32_t *id);
+/* The entry as it is stored, in the dictionary's own content type: JSON without spaces, compact HTML
+   with its markers, Markdown. */
+char *odix_entry_source(const OdixDict *d, uint32_t id);
+/* The entry's text, as search sees it. */
+char *odix_entry_text(const OdixDict *d, uint32_t id);
+/* What odix_entries_html gives for this one entry if its text were source: a user's edit. source is
+   in the dictionary's own content type. headword is NULL for the entry's own. JSON that can't be shown
+   comes in the plain form with data-odix-error, as entries of the file do. */
+char *odix_entries_html_with(const OdixDict *d, uint32_t id, const char *headword, const char *source);
+/* NULL if a merge would take source as an entry of this headword, else what is wrong with it (free
+   it). An error in the JSON itself starts with its place, "line 3, column 5: ". The other content types
+   take any text. A failure of the call gives a message too. */
+char *odix_check_source(const OdixDict *d, const char *headword, const char *source);
+/* An entry in JSON laid out for an editor: a line for each field and item, indent spaces (0 to 16) for
+   each level. No token changes, so neither does the base_hash. NULL if text isn't an entry in JSON. */
+char *odix_format_json(const char *text, int32_t indent);
 
 /* The dictionary author's own data (the USER section): named items the format gives no
    meaning. Nothing is read on open. */
