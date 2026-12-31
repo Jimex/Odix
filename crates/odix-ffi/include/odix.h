@@ -110,7 +110,8 @@ char *odix_check_pattern(const char *pattern);
 char *odix_convert(const char *mdx, const char *out_dir, const char *strip_chars, int32_t case_mode,
                    int32_t level, int32_t fts, int32_t resources);
 /* Applies patch files (one path per line) to an ODIX file and rebuilds it in place; returns a JSON
-   report. Close every handle of the file afterwards and open it again. */
+   report. Close every handle of the file afterwards and open it again. A patch with HTML fails for a
+   dictionary of plain text; "conflicts" in the report lists the changes that were skipped. */
 char *odix_merge(const char *odix, const char *patches, const char *resources_add, int32_t level,
                  int32_t backup, int32_t force, int32_t strict);
 /* The base_hash of an entry: XXH3-64 of its HTML, as 16 lowercase hex digits. */

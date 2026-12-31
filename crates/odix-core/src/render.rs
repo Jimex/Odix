@@ -112,12 +112,47 @@ pub fn text_to_html(t: &str) -> String {
     out
 }
 
+fn markdown_parser(md: &str) -> pulldown_cmark::Parser<'_> {
+    use pulldown_cmark::{Options, Parser};
+    Parser::new_ext(md, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_HEADING_ATTRIBUTES)
+}
+
 pub fn markdown_to_html(md: &str) -> String {
-    use pulldown_cmark::{html, Options, Parser};
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_HEADING_ATTRIBUTES;
     let mut out = String::with_capacity(md.len() * 3 / 2);
-    html::push_html(&mut out, Parser::new_ext(md, opts));
+    pulldown_cmark::html::push_html(&mut out, markdown_parser(md));
     out
+}
+
+/// Whether a piece of HTML shows the same when it is the text of a Markdown entry: only a `<p>`
+/// around it, lost space between tags and entities written another way are allowed. A blank line inside
+/// an element, indented tags after one and characters that mean something in Markdown change it.
+pub fn html_in_markdown(html: &str) -> bool {
+    use pulldown_cmark::{Event, Tag};
+    let html = html.trim();
+    let lower = html.to_ascii_lowercase();
+    let in_pre = |at: usize| lower[..at].rfind("<pre") > lower[..at].rfind("</pre");
+    let (mut at, mut paragraphs, mut blocks) = (0, 0, 0);
+    for (e, r) in markdown_parser(html).into_offset_iter() {
+        match e {
+            Event::Start(Tag::Paragraph) => paragraphs += 1,
+            Event::Start(Tag::HtmlBlock) => blocks += 1,
+            Event::End(_) => {}
+            Event::Html(_) | Event::InlineHtml(_) | Event::SoftBreak | Event::Text(_) => {
+                // What the parser passed over: space, or a character that it took for syntax.
+                let gap = html.get(at..r.start).unwrap_or("");
+                if !gap.trim().is_empty() || (!gap.trim_matches('\r').is_empty() && in_pre(at)) {
+                    return false;
+                }
+                let src = &html[r.clone()];
+                if matches!(&e, Event::Text(t) if **t != *src && !(src.starts_with('&') && src.ends_with(';'))) {
+                    return false;
+                }
+                at = r.end;
+            }
+            _ => return false,
+        }
+    }
+    html[at..].trim().is_empty() && (paragraphs == 0 || paragraphs + blocks == 1)
 }
 
 pub fn body_to_html<'a>(ct: ContentType, body: &'a str, styles: &Styles) -> Cow<'a, str> {
@@ -251,6 +286,22 @@ mod tests {
         assert_eq!(expand_compact("a`1`bold\n`2`it", &s), "a<b>bold</b>\n<i>it</i>");
         assert_eq!(expand_compact("plain", &s), "plain");
         assert_eq!(markers("a`1`b`20``3`c`x`4`1234``007`").collect::<Vec<_>>(), [1, 20, 3, 4, 7]);
+    }
+
+    #[test]
+    fn html_that_markdown_leaves_alone() {
+        for s in [
+            "", "new", "<b>A small</b> animal &amp; a < b&nbsp;c.\r\n  <i>x</i>", "<h1>Cat</h1>\n<p>one</p>\n\n<p>*two* `x`</p>\n", "<div>\r\n    <p>one</p>\r\n  2 * 3 * 4\r\n</div>",
+            "<pre>a\n\n  b</pre>", "<div><pre>a\r\n  b</pre></div>", "<div>\n<p>a</p>\n\n<p>b</p>\n</div>", "<a href=\"entry://a_b_c\">[1]</a>", "<script>\n\nf(1 * 2 * 3);\n</script>",
+        ] {
+            assert!(html_in_markdown(s), "{s:?} → {:?}", markdown_to_html(s));
+        }
+        for s in [
+            "<p>a\n\nb</p>", "<div>\n<p>a</p>\n\n    <p>b</p>\n</div>", "<b>2</b>*3*4", "<b>a</b> `x`", "<b>a</b> \\*", "<b>a</b>  \nb", "<b>a</b>\n- b", "[1]: url", "<b>a</b>\n\n[1]: url",
+            "one\n\ntwo", "<div><pre>a\n\n<b>\nb</pre></div>", "<b>x</b><pre>a\n  b</pre>", "a\n---", "<https://example.com>",
+        ] {
+            assert!(!html_in_markdown(s), "{s:?} → {:?}", markdown_to_html(s));
+        }
     }
 
     #[test]

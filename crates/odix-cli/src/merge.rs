@@ -15,7 +15,8 @@ pub struct Args {
     /// Patch files, applied in order. MDict source text (.txt): each headword's entries and
     /// redirects replace the file's, new headwords are added, a text of @@@DELETE removes
     /// one. JSON Lines (.jsonl, .json): one change per line, {"op": "replace", "add",
-    /// "delete", "note-before", "note-after", "redirect" or "unlink", ...}.
+    /// "delete", "note-before", "note-after", "redirect" or "unlink", ...}; its HTML is
+    /// refused for a plain text dictionary.
     #[arg(required = true)]
     patches: Vec<PathBuf>,
     /// Write the result here instead of replacing the file.
@@ -27,7 +28,8 @@ pub struct Args {
     /// Only show what would change.
     #[arg(long)]
     dry_run: bool,
-    /// Apply changes whose base_hash no longer matches the entry.
+    /// Apply changes that are conflicts: whose base_hash no longer matches the entry, or whose
+    /// HTML the dictionary's content type would show as something else.
     #[arg(long)]
     force: bool,
     /// Write nothing when a change is not found or conflicts.

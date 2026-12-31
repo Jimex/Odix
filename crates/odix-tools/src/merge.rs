@@ -14,6 +14,14 @@
 //!
 //! Headwords are matched as spelled; when nothing is spelled the same, by the file's key
 //! rules (so `Apple` finds `apple` when the keys ignore case).
+//!
+//! Source text holds the dictionary's own content type; the changes of JSON Lines hold HTML:
+//!
+//! - **HTML** takes them as they are.
+//! - **Compact HTML** too, but a change with something that reads as a style marker is a conflict.
+//! - **Markdown** may hold HTML. Notes become blocks of their own, and a change that Markdown
+//!   would show as something else is a conflict (see [`html_in_markdown`]).
+//! - **Plain text** would show the tags, so one change with HTML stops the merge.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -22,8 +30,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use odix_build::job::{self, Job, NoJob, Phase};
-use odix_core::render::Templates;
-use odix_core::Odix;
+use odix_core::render::{has_marker, html_in_markdown, markdown_to_html, Templates};
+use odix_core::{ContentType, Odix};
 
 use crate::convert::{convert_source_with, Link, Options, Record, Report, ResourcePlan, Source};
 use crate::export::SourceMeta;
@@ -89,6 +97,16 @@ pub enum Change {
     Unlink { key: String },
 }
 
+impl Change {
+    /// The headword and the HTML of a change that has some.
+    fn html(&self) -> Option<(&str, &str)> {
+        match self {
+            Change::Replace { headword, html, .. } | Change::Add { headword, html } | Change::NoteBefore { headword, html, .. } | Change::NoteAfter { headword, html, .. } => Some((headword, html)),
+            Change::Delete { .. } | Change::Redirect { .. } | Change::Unlink { .. } => None,
+        }
+    }
+}
+
 /// Refuses an anchor that source text can't hold.
 pub fn check_anchor(a: &str) -> Result<()> {
     if a.trim().is_empty() || a.trim() != a || a.contains(char::is_control) {
@@ -136,6 +154,19 @@ impl Body {
     }
 }
 
+/// Two parts of a Markdown entry, the second in a block of its own.
+fn join_blocks(a: &str, b: &str) -> String {
+    let between = if a.is_empty() || b.is_empty() { "" } else { "\n\n" };
+    format!("{a}{between}{b}")
+}
+
+/// Whether two parts of a Markdown entry show together as they do apart. They don't when the first
+/// leaves something open, such as a code block, or one defines a link that the other uses.
+fn blocks_apart(a: &str, b: &str) -> bool {
+    let html = |s: &str| markdown_to_html(&format!("{s}\n"));
+    a.is_empty() || b.is_empty() || html(&join_blocks(a, b)) == html(a) + &html(b)
+}
+
 #[derive(Clone, Debug)]
 struct Rec {
     key: String,
@@ -158,7 +189,8 @@ pub struct MergeReport {
     pub redirects_removed: usize,
     /// Changes whose headword isn't in the dictionary.
     pub not_found: Vec<String>,
-    /// Changes skipped because the entry no longer matches their `base_hash`.
+    /// Changes skipped because the entry no longer matches their `base_hash`, or because their
+    /// HTML would show as something else in a dictionary of this content type.
     pub conflicts: Vec<String>,
     pub entries_before: u32,
     pub entries_after: usize,
@@ -178,7 +210,7 @@ pub struct Model<'a> {
     by_norm: HashMap<String, Vec<usize>>,
     /// Record → the links that lead to it alone ([`Rec::only`]).
     only_links: HashMap<usize, Vec<usize>>,
-    /// Ignore `base_hash` mismatches.
+    /// Apply changes that are conflicts too.
     pub force: bool,
     pub report: MergeReport,
 }
@@ -276,13 +308,66 @@ impl<'a> Model<'a> {
         Ok(Some(picked))
     }
 
+    /// Whether a change is a conflict because its HTML would show as something else here.
+    fn misread(&mut self, what: &str, headword: &str, html: &str) -> bool {
+        let why = match self.odix.meta.content {
+            _ if self.force => return false,
+            ContentType::HtmlCompact if has_marker(html) => "its HTML has something that reads as a compact style marker; write the backticks as &#96;",
+            ContentType::Markdown if !html_in_markdown(html) => "Markdown would change its HTML; a <div> around it and no blank lines in it prevent that",
+            _ => return false,
+        };
+        self.report.conflicts.push(format!("{what} {headword:?}: {why}"));
+        true
+    }
+
+    /// The text of an entry as it is now, without its notes.
+    fn text_of(&self, i: usize) -> Result<String> {
+        Ok(match &self.recs[i].body {
+            Body::Base(id) => String::from_utf8_lossy(&self.odix.entry_raw(*id)?).into_owned(),
+            Body::Text(t) => t.clone(),
+            Body::Link(..) | Body::LinkText(_) => String::new(),
+        })
+    }
+
+    /// Puts a note into Markdown entries, in a block of its own.
+    fn note_markdown(&mut self, headword: &str, entries: Vec<usize>, note: &str, before: bool) -> Result<()> {
+        for &i in entries.iter().filter(|_| !self.force) {
+            let r = &self.recs[i];
+            let whole = join_blocks(&join_blocks(&r.before, &self.text_of(i)?), &r.after);
+            if !(if before { blocks_apart(note, &whole) } else { blocks_apart(&whole, note) }) {
+                self.report.conflicts.push(format!("note {headword:?}: the note and the entry's Markdown would change each other"));
+                return Ok(());
+            }
+        }
+        for i in entries {
+            let r = &mut self.recs[i];
+            if before {
+                r.before = join_blocks(note, &r.before);
+            } else {
+                r.after = join_blocks(&r.after, note);
+            }
+            self.report.noted += 1;
+        }
+        Ok(())
+    }
+
+    /// Makes one change. HTML for a dictionary of plain text is an error.
     pub fn apply(&mut self, c: &Change) -> Result<()> {
+        let markdown = self.odix.meta.content == ContentType::Markdown;
+        if let (ContentType::Text, Some((headword, _))) = (self.odix.meta.content, c.html()) {
+            bail!("the patch has HTML for {headword:?}, but the dictionary's entries are plain text, which would show the tags; nothing written. Use a patch in MDict source text (.txt) instead");
+        }
+        // Markdown entries are stored as they are, while the converter tidies HTML.
+        let stored = |html: &str| if markdown { crate::links::rewrite(html.trim()).into_owned() } else { html.to_owned() };
         match c {
             Change::Replace { headword, html, index, base_hash } => {
                 if let Some(t) = self.targets("replace", headword, *index, base_hash.as_deref())? {
+                    if self.misread("replace", headword, html) {
+                        return Ok(());
+                    }
                     for i in t {
                         let r = &mut self.recs[i];
-                        r.body = Body::Text(html.clone());
+                        r.body = Body::Text(stored(html));
                         r.before.clear();
                         r.after.clear();
                         self.report.replaced += 1;
@@ -290,8 +375,10 @@ impl<'a> Model<'a> {
                 }
             }
             Change::Add { headword, html } => {
-                self.push(headword.clone(), Body::Text(html.clone()));
-                self.report.added += 1;
+                if !self.misread("add", headword, html) {
+                    self.push(headword.clone(), Body::Text(stored(html)));
+                    self.report.added += 1;
+                }
             }
             Change::Delete { headword, index, base_hash } => {
                 if let Some(t) = self.targets("delete", headword, *index, base_hash.as_deref())? {
@@ -316,6 +403,12 @@ impl<'a> Model<'a> {
             Change::NoteBefore { headword, html, index, base_hash } | Change::NoteAfter { headword, html, index, base_hash } => {
                 let before = matches!(c, Change::NoteBefore { .. });
                 if let Some(t) = self.targets("note", headword, *index, base_hash.as_deref())? {
+                    if self.misread("note", headword, html) {
+                        return Ok(());
+                    }
+                    if markdown {
+                        return self.note_markdown(headword, t, &stored(html), before);
+                    }
                     for i in t {
                         let r = &mut self.recs[i];
                         if before {
@@ -441,7 +534,7 @@ impl<'a> Model<'a> {
             r.only = r.only.and_then(|i| number[i]);
         }
         report.entries_after = recs.iter().filter(|r| !r.body.is_link()).count();
-        Ok((MergeSource { odix: self.odix, recs, header: meta.to_header(), given, tm, name: "merge".into() }, report))
+        Ok((MergeSource { odix: self.odix, recs, header: meta.to_header(), given, tm, markdown: self.odix.meta.content == ContentType::Markdown, name: "merge".into() }, report))
     }
 }
 
@@ -453,6 +546,8 @@ pub struct MergeSource<'a> {
     /// The file has given templates.
     given: bool,
     tm: Templates,
+    /// Notes are blocks of their own.
+    markdown: bool,
     name: String,
 }
 
@@ -475,6 +570,7 @@ impl Source for MergeSource<'_> {
                 })?;
                 continue;
             }
+            let gap = |note: &str| if self.markdown && !note.is_empty() { "\n\n" } else { "" };
             let text = match &r.body {
                 Body::Link(t, anchor) => {
                     let to = t.trim().to_owned();
@@ -494,9 +590,9 @@ impl Source for MergeSource<'_> {
                 // go after it, so they don't hide it.
                 Body::Base(id) => {
                     let raw = String::from_utf8_lossy(&self.odix.entry_raw(*id)?).into_owned();
-                    format!("{}{}{}{raw}{}{}", self.tm.page_head, r.before, self.tm.entry_header, self.tm.entry_footer, r.after)
+                    format!("{}{}{}{}{raw}{}{}{}", self.tm.page_head, r.before, gap(&r.before), self.tm.entry_header, self.tm.entry_footer, gap(&r.after), r.after)
                 }
-                Body::Text(t) => format!("{}{t}{}", r.before, r.after),
+                Body::Text(t) => format!("{}{}{t}{}{}", r.before, gap(&r.before), gap(&r.after), r.after),
                 Body::LinkText(t) => format!("@@@LINK={t}"),
             };
             f(i, Record::MDict(text))?;
@@ -519,7 +615,8 @@ pub struct MergeOptions {
     pub out: Option<PathBuf>,
     /// Keep the replaced file as `<name>.odix.bak` (and `<name>.res.zip.bak` when the ZIP is rewritten).
     pub backup: bool,
-    /// Ignore `base_hash` mismatches.
+    /// Apply changes that are conflicts: whose `base_hash` doesn't match, or whose HTML would show as
+    /// something else. HTML for a dictionary of plain text is refused all the same.
     pub force: bool,
     /// Only report what would change.
     pub dry_run: bool,

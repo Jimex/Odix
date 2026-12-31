@@ -389,10 +389,12 @@ fn hashes_fit_the_built_file() {
         // An edit from an app leaves the other entries, and the hashes it knows, alone.
         let hashes = [0, 1].map(|id| entry_hash(&o, id).unwrap());
         drop(o);
-        write(&dir, &[("e.jsonl", r#"{"op":"replace","headword":"c","html":"new"}"#)]);
+        // Plain text takes no HTML, so there the edit is source text.
+        let edit = if content == ContentType::Text { "e.txt" } else { "e.jsonl" };
+        write(&dir, &[("e.jsonl", r#"{"op":"replace","headword":"c","html":"new"}"#), ("e.txt", "c\nnew\n</>\n")]);
         let copy = dir.join("copy.odix");
         std::fs::copy(&g.odix, &copy).unwrap();
-        assert_eq!(merge(&copy, &[dir.join("e.jsonl")], &MergeOptions::default(), &mut |_| {}).unwrap().replaced, 1);
+        assert_eq!(merge(&copy, &[dir.join(edit)], &MergeOptions::default(), &mut |_| {}).unwrap().replaced, 1);
         let o = Odix::open(&copy).unwrap();
         assert_eq!([0, 1].map(|id| entry_hash(&o, id).unwrap()), hashes, "{content:?}");
     }

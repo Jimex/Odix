@@ -491,7 +491,7 @@ A patch is JSON Lines, as `odix-cli merge` reads and DictTango exports it. Its c
 - A new text loses the project's header and footer when it has them.
 - `redirect` adds a redirect. With an `anchor`, one that leads to the same word already gets the new place; without, any place is the same. `unlink` is a conflict, because nothing says what the redirect was. Deleting a headword deletes its redirects too.
 - A change whose headword isn't in the project is listed and left out.
-- Patches hold HTML, so they don't fit a project in Markdown or text. DictTango's other export of edits, `.json`, is refused.
+- Patches hold HTML, so they don't fit a project in Markdown or text. `odix-cli merge` refuses HTML for a file in plain text too, but takes it for one in Markdown, where HTML is allowed: the reader sees the same. A project is what the author goes on writing in, and there the HTML that an app made of an entry would replace its Markdown. DictTango's other export of edits, `.json`, is refused.
 
 ### The shared markup
 
