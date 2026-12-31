@@ -1,6 +1,6 @@
 # JSON as a content type
 
-**Status: the architecture is agreed; only a prototype exists.** It is on the branch `json-phase-0`, which is local: it is not published in this repository and not merged. What [phase 0](#phase-0) has shown is under [Results so far](#results-so-far), and what it still needs under [To decide](#to-decide). With the phases, its parts move into the [format specification](spec.md), [page assembly](page-assembly.md) and [project format](project-format.md).
+**Status: the architecture is agreed; only a prototype exists.** It is on the branch `json-phase-0`, which is local: it is not published in this repository and not merged. What [phase 0](#phase-0) has shown is under [Results](#results), and what has to be decided before phase 1 under [To decide](#to-decide). With the phases, its parts move into the [format specification](spec.md), [page assembly](page-assembly.md) and [project format](project-format.md).
 
 A dictionary's entries can be JSON, stored in the `.odix` file and made into HTML when they are shown. The author chooses the fields and writes the templates, here called **views**. ODIX has no schema of its own.
 
@@ -186,7 +186,7 @@ So a string can be in several:
 | In | Search | Links that are checked and renamed |
 |---|---|---|
 | none | the string | none |
-| `markup` | the string without tags, entities read | `entry://` and `res://` in it |
+| `markup` | the string without tags, attributes, comments, scripts and styles, entities read | `entry://` and `res://` in it |
 | `words` | the string | the string itself |
 | `no_search` | nothing | none |
 | `no_search`, `markup` | nothing | `entry://` and `res://` in it |
@@ -200,7 +200,8 @@ The last is an error in the build because a string can't be HTML and a bare word
 - **Search takes only strings.** Names of fields, numbers, `true`, `false` and `null` are not text. A year that should be found must be a string.
 - The strings come in the order of the entry, each one apart from the next: a space goes between them where neither has one there. A phrase may go over the border of two neighbouring strings, as it may over HTML elements today. With nodes this is needed: `["to ", {"b": "run"}, " fast"]`.
 - A string in `words` may have an anchor: `run#run-v-2`. It means what it means in a redirect: `#` starts an anchor only when nothing has the whole string as its key.
-- **`markup` and the filter `inline` belong together, but neither switches on the other.** The build checks strings in `markup` against the tags that `inline` accepts. If a view uses `inline` for a field that isn't in `markup`, it shows correctly, but search also finds the names of the tags. ODIX can't notice this.
+- **`markup` and the filter `inline` belong together, but neither switches on the other.** The build checks that strings in `markup` [stand by themselves](#markup), as `inline` does. If a view uses `inline` for a field that isn't in `markup`, it shows correctly, but search also finds the names of the tags. ODIX can't notice this.
+- A tag of the author's own separates words in search, as it does in HTML entries today. `<b>`, `<span>` and others like them don't.
 - Renaming an entry changes the string, or the link in it, and no other byte of the entry.
 
 ## Rendering
@@ -221,12 +222,12 @@ MiniJinja is the engine, but the format names our rules, not the engine. What a 
 |---|---|
 | Variables | `entry` and `headword` |
 | Tags | `if`, `for` with `loop`, `set` with a value, `with`, `include` with a fixed name |
-| Filters | `inline`, `entry_link`, `res`, `items`, `join`, `length`, `first`, `last`, `default` |
+| Filters | `inline`, `tojson`, `entry_link`, `res`, `items`, `join`, `length`, `first`, `last`, `default` |
 | Tests | `is defined`, `is string`, `is sequence`, `is mapping` |
 | Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, two values at a time |
 | Logic | `and`, `or`, `not`, and `a if b else c` |
 
-- **Everything put out is escaped.** Only `inline` gives HTML, and it accepts only a short list of tags.
+- **Everything put out is escaped for HTML,** wherever it stands. There are two exceptions, and the view has to ask for them: `inline` puts out [markup](#markup) as it is written, and `tojson` puts out JSON for [scripts](#scripts).
 - **A missing field** can be tested, looped over and given a default. Putting it out is an error, and so is putting out a list or an object.
 - **Numbers, `true` and `false` come out as they are written,** and numbers are compared by their exact value. See [Numbers](#numbers).
 - **A view can't calculate:** `+`, `-`, `*`, `/`, `//`, `%` and `**` are refused. What an entry should show stands in the entry.
@@ -235,6 +236,67 @@ MiniJinja is the engine, but the format names our rules, not the engine. What a 
 - **The engine starts empty** and gets only the filters and tests above. What the check might miss does nothing.
 
 **Structured nodes** need nothing more. A field may hold `["to ", {"b": "run"}]`, and a view that includes itself gives the nodes their meaning.
+
+### Markup
+
+A string is text unless both sides say otherwise: META names it in `markup`, for search and links, and the view puts it out with `inline`.
+
+**`inline` changes nothing.** What the author wrote comes out byte for byte, or the entry is an error. ODIX never renames a tag, never turns one into `span` or `div`, and never drops one.
+
+- **Any tag is accepted:** those of HTML, SVG and MathML, and the author's own. So are all attributes, any nesting, comments, `<canvas>` and `<script>`. There is no list of tags.
+- So selectors, `querySelectorAll`, custom elements, observers and other code of the dictionary find what the author wrote:
+
+```html
+<handwriting data-word="…">
+    <canvas id="strokeCanvas"></canvas>
+</handwriting>
+```
+
+**What is checked is only that the string stands by itself,** so that it can't swallow what the view or the next entry puts after it. Tags are read by the rules of the HTML Standard, so that ODIX and the browser agree on where each one ends. An error is:
+
+| | Example |
+|---|---|
+| A tag that isn't closed, or closed in the wrong order. Tags that HTML lets one leave out must be written. | `<b>a`, `<b><i>a</b></i>` |
+| `/>` on a tag that HTML doesn't know as empty. The browser ignores the `/`, and the tag stays open. | `<handwriting/>` |
+| A tag, comment, script or value in quotes that doesn't end | `<a href="x>`, `<!-- a` |
+| `html`, `head`, `body`, `frameset`, `plaintext`, `<!doctype>` | They change the page around the entry. |
+
+The browser still has its own rules for the tags it knows. It drops a `<tr>` outside a table, for example, as in any HTML.
+
+This check says nothing about security. See [Who is responsible for what](#who-is-responsible-for-what).
+
+### Scripts
+
+A view may hold scripts and may put values into them. ODIX doesn't forbid it, and doesn't look into them.
+
+**Escaping for HTML doesn't make a value safe or right in a script.** A script doesn't read `&#39;` as `'`, so `'{{ entry.word }}'` gives other text than the author wrote, and `\` or a line break can break the script.
+
+For values in scripts there is `tojson`. Its result is a JavaScript value, so no quotes go around it:
+
+```html
+<script>
+viewModel.entryList.push({ word: {{ e.Word|tojson }}, senses: {{ e.Defs|tojson }} });
+</script>
+```
+
+- It takes any value of the entry, also lists and objects. A missing field is an error, as when it is put out.
+- `<`, `>`, `&`, `'` and the two line ends of Unicode are written as `\u003c` and so on. So a value can't end the script element, and the result may also stand in an attribute in **single** quotes: `data-entry='{{ e|tojson }}'`.
+- Numbers keep their characters: `1.10` is `1.10` in the script. What JavaScript makes of it is JavaScript's: `1.1`.
+- It makes data and nothing else. What the script does with it, such as putting it into `innerHTML`, is the author's.
+
+Its use is optional. Without a filter, a value in a script is escaped for HTML, like everywhere else. That is enough for a word or number of which the author knows that it has no such characters.
+
+### Who is responsible for what
+
+| ODIX | The author of the dictionary |
+|---|---|
+| JSON is stored and read back in its [normal form](#normal-form-and-hash), with every token as it was written | What is in the entries |
+| Views do what these rules say, the same in every program | The views |
+| What is escaped, and how, is fixed: for HTML always, as markup or JSON when the view asks for it | Which filter fits a place |
+| Markup comes out as it is written, or the entry is an error | What the markup does in the page |
+| The [limits](#limits) keep a view from hanging the app | **Scripts: what they do and whether they are safe** |
+
+A dictionary with scripts can do what an HTML dictionary with scripts can do today, no less and no more. Neither the check of the markup nor `tojson` makes a script harmless. The same holds for a patch: it can change markup, as a patch for an HTML dictionary can.
 
 ### Numbers
 
@@ -271,7 +333,7 @@ No number becomes a text on the way, and none goes through a binary fraction (`f
 
 ### When rendering fails
 
-The build renders every entry and stops at one that fails. A reader can still meet a failure, with a user's own edit for example. Today one entry that can't be read makes the whole page fail. For JSON, the reader shows that entry with a **built-in plain view** instead: the fields and their values, escaped, in an element with `data-odix-error`. `odix-cli verify` and the editors ask for the error itself.
+The build renders every entry. If some are wrong, it writes no file and names the first 20, in the order of the entries: those that aren't JSON, those with wrong markup and those that a view fails with. A reader can still meet a failure, with a user's own edit for example. Today one entry that can't be read makes the whole page fail. For JSON, the reader shows that entry with a **built-in plain view** instead: the fields and their values, escaped, in an element with `data-odix-error`. `odix-cli verify` and the editors ask for the error itself.
 
 ### Limits
 
@@ -279,7 +341,7 @@ The build renders every entry and stops at one that fails. A reader can still me
 |---|---|---|
 | Engine steps | 20 million | A quarter of it |
 | HTML of an entry | 16 MB | A quarter |
-| Includes and nesting | The engine's 500 levels, which allowed 40 senses inside one another | 400 |
+| Includes and nesting | The engine's 500 levels, about 20 senses inside one another with the views of the tests | 400 |
 
 The gap is there because MiniJinja doesn't promise that a step costs the same in the next version. An entry that could be built must not fail after an update.
 
@@ -379,11 +441,11 @@ New in `odix.h`, and the same in JNI and in the sample app's copy of `OdixNative
 |---|---|
 | One entry of 1.1 KB, read and rendered | 0.04 ms |
 | One entry of 4.6 MB | 0.2 s |
-| The apps' libraries | See [Results so far](#results-so-far) |
+| The apps' libraries | See [Results](#results) |
 
 These are from a trial on a desktop computer with made-up entries. On a phone nothing was measured.
 
-**Views don't make a dictionary safer.** The author's templates may hold scripts, as in any HTML dictionary. Escaping keeps data from breaking the page, and the limits keep a view from hanging the app.
+**Views don't make a dictionary safer.** See [Who is responsible for what](#who-is-responsible-for-what).
 
 ## Phases
 
@@ -460,20 +522,20 @@ Measured on this computer and on at least one older phone. The limits are propos
 
 ### What comes out
 
-A report with these results, the changes to this design, and the list of tags that `inline` accepts. If the real source needs rules that `odix-view-1` doesn't have, they are decided then, before anything is released.
+A report with these results and the changes to this design. If the real source needs rules that `odix-view-1` doesn't have, they are decided then, before anything is released.
 
-### Results so far
+### Results
 
-The prototype (on a local branch, not published) covers the way from source text to the page, with `odix-cli`, the C API and JNI. All 314 tests pass, the older ones unchanged.
+The prototype (on a local branch, not published) covers the way from source text to the page, with `odix-cli`, the C API and JNI. All 318 tests pass, the older ones unchanged.
 
 | | Result |
 |---|---|
 | Storage, page, search, identity, views changed, failure, threads, same input | **Met,** with made-up entries. They are tests now. |
-| Rendering | **Met.** The core, the C API, JNI (in Java on Windows) and the command line give the same HTML. |
+| Rendering | **Met.** The core, the C API, JNI (in Java on Windows and on the phone) and the command line give the same HTML. |
 | Existing content types | **Met:** 15 dictionaries of the four types and from MDX, 146 comparisons with the version before and with the library in the Windows app, none different |
-| Old reader, JSON file | **Met** for the command line, both Windows libraries and JNI. Not yet tried with the Android library on a device. |
-| A real source | **Open** |
-| Devices | **Open.** No phone was connected. |
+| Old reader, JSON file | **Met** for the command line, both Windows libraries, and on the phone the library in the Android app. They refuse the file and go on reading others. |
+| A real source | **Met,** see [below](#a-real-source) |
+| Devices | **Met** on one phone, see [below](#on-a-phone). Not tried on a device: the libraries for armeabi-v7a and x86. |
 
 Measured on this computer with 100,000 made-up entries, 3.6 KB of source each:
 
@@ -495,9 +557,45 @@ The apps' libraries, built the same way before and after:
 | Android, x86 | 5.73 MB | 6.66 MB |
 | Windows | 5.35 MB | 6.29 MB |
 
-The Android libraries were measured before numbers were compared exactly, which added 0.02 MB on Windows.
+The Android libraries were measured before numbers were compared exactly. With that, the one for arm64-v8a has 5.84 MB.
 
-**What the prototype changed in this design:** the rules of the views are named in `META`; one space goes between strings only where there is none; more things are refused in views; numbers are compared by us and not by the engine, which gave wrong answers for decimals and exponents; searching is not faster than with HTML. When several entries are wrong, the build always names the first, so that two runs say the same.
+#### A real source
+
+A dictionary of 67,457 entries and 4,786 redirects, 21 MB of JSON that another program made, with a Mustache template by its author. It stays outside the repository.
+
+- **67,453 entries were built, and not one character of them was changed.** `export` gives back the same bytes. They hold 9 tags of the source's own in 4,531 places, and 8 of them are whole pages of HTML.
+- The other 4 are HTML pages and no JSON, three of them with scripts. As one string of markup in an entry they come out byte for byte too.
+- **Every page is the same for a browser as with the author's template.** Edge read each entry twice, once from the author's template and once from ODIX, and compared the two trees: 2 million elements with their names, attributes, nesting and text, none different. The scripts, with values by `tojson`, were run and got the values of the source for every entry.
+- One difference is wanted, and was allowed for in this comparison: Mustache looks for a missing field one level above, so 112 entries repeated a number or word class of the sense above.
+- **Search is right:** 400 phrases with 10,696 hits, and 25 scans, compared with a plain search through the source. Nothing was missing or too much. Ids and names of fields aren't found.
+- `export` then `build` gives the same entries, keys, views and index.
+- The file has 12.5 MB, with the entries as HTML 14.1 MB. It is built in 3 to 7 s.
+
+What it showed:
+
+- **A list of allowed tags was wrong.** The first version of `inline` had one and refused the source's own tags, so they had been turned into `span` for the first trial. That would have broken the author's styles and scripts.
+- **Authors put values into scripts.** This one did in all but 7 entries. `tojson` came from that.
+- **Real sources have many errors of one kind.** A build that names one at a time takes many runs.
+
+#### On a phone
+
+A Pixel 6a with Android 17, through JNI, in ms. On the right only the phone's four slow cores were used, to be nearer to an older phone. HTML is the same dictionary with the library before the change. Each file had been read before, so this isn't the first reading from storage.
+
+| | JSON | HTML | JSON, slow cores | HTML, slow cores | Limit |
+|---|---|---|---|---|---|
+| Opening | 0.03 | 0.03 | 0.12 | 0.11 | as HTML |
+| First entry, with compiling the views | 0.21 | 0.08 | 0.99 | 0.36 | 50 |
+| Another entry | 0.04 | 0.02 | 0.21 | 0.10 | 16 |
+| The largest real entry | 0.25 | 0.06 | 1.2 | 0.26 | 16 |
+| A made-up entry of 2.5 MB of HTML | 86 | | 575 | | no crash |
+| A phrase | 0.13 | 0.14 | 0.44 | 0.65 | |
+| `odix_scan` through all entries | 398 | 231 | 2,216 | 1,287 | |
+
+- All 67,453 pages and hashes are the same as on Windows. (The measurements on the phone were made with the first version of `inline`.)
+- **Nothing crashed,** also on a thread that asked for a stack of 16 KB: 20, 40 and 60 senses in one another, and a view that includes itself for ever. What is too deep shows in the plain view.
+- **How deep senses may be:** with the views of the tests, a build accepts 16 levels, and a reader shows at least 20. Each level takes several steps of the engine's limit of 500, which can't be raised without another library. The real source has 2 levels.
+
+**What the prototype changed in this design:** the rules of the views are named in `META`; one space goes between strings only where there is none; more things are refused in views; `inline` has no list of tags and changes nothing; `tojson` is new; numbers are compared by us and not by the engine, which gave wrong answers for decimals and exponents; searching is not faster than with HTML. When entries are wrong, the build names the first 20.
 
 ## Decided
 
@@ -508,12 +606,14 @@ The Android libraries were measured before numbers were compared exactly, which 
 | 3 | One string in both `markup` and `words` is an error in the build. | A silent rule would hide a mistake in the pointers. |
 | 4 | HTML, compact HTML, Markdown, plain text and MDX keep the way their edits are found today. | Anything else would put existing edits at risk. |
 | 5 | Numbers are compared by their exact value, or the comparison is an error. They are never compared as texts. | A warning would miss some wrong comparisons, and a wrong answer shows nowhere. |
+| 6 | Markup comes out as the author wrote it. ODIX never renames or drops a tag, and there is no list of allowed ones. | Styles, scripts and custom elements depend on the names, attributes and nesting. |
+| 7 | Views may put values into scripts. `tojson` is offered for it, and escaping for HTML is never said to be enough. | Authors keep control of their scripts, and are responsible for them. |
+| 8 | A build names the first 20 wrong entries. | Real sources have many errors of one kind. |
 
 ## To decide
 
 | | Question | Needed |
 |---|---|---|
-| 1 | Which real source is used in phase 0? Best is one that a program made and that has markup in its texts. | Before phase 0 can be finished |
-| 2 | Which phone is the slowest to be supported? | Before the measurements on devices, since the limits depend on it |
+| 1 | Is `inline` still the right name? It now takes any markup, also blocks and whole pages. | Before phase 1, since views use it. Recommendation: `markup`, as the list in META is called. |
 
-Left for later, because phase 0 or a later phase answers them: the tags for `inline` (after phase 0), and the library that checks schemas (phase 4).
+Left for later: the library that checks schemas (phase 4).
