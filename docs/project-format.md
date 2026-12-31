@@ -635,7 +635,7 @@ The next build deletes a leftover `.new` and `.old-…`, which is safe because i
 
 An editor can check a project, build it and put the finished files in a folder outside it (`publish` in `odix-project`):
 
-1. **Check and build from one snapshot.** What `project check` looks for is looked for in exactly what is built, and the built file is always compared with the project, whatever the profile says. The result is an ordinary generation in `build/`.
+1. **Check and build from one snapshot.** What `project check` looks for, except anchors that aren't in their entry, is looked for in exactly what is built, and the built file is always compared with the project, whatever the profile says. The result is an ordinary generation in `build/`.
 2. **The author decides** when there are problems. Editing can go on meanwhile. Some facts are only mentioned: no author, licence or language, entries marked draft or needs review, links to words that nothing has, no full-text index, media that were left out, and stylesheets with which minifying may show.
 3. **That generation is copied,** not a new one built. If another build has removed it, publishing stops and says so. The build lock is held during the copy.
 
@@ -668,7 +668,7 @@ odix-cli solution build <x.odixsln> [--profile release]
 - libraries that can't be used, and items of `only` that match nothing
 - blank headwords and keys, and ones with control characters
 
-Three things are only mentioned: links to words that no entry and no redirect has, because many dictionaries have them, redirects whose anchor isn't in their entry, because a script may make the element, and stale keys, because they don't change what is built. Links in HTML and Markdown count, also those in templates and compact styles, unless a placeholder is in them.
+Three things are only mentioned: links to words that no entry and no redirect has, because many dictionaries have them, redirects whose anchor isn't in their entry, because a script may make the element, and stale keys, because they don't change what is built. An editor looks for the anchors only when it is asked to, since that takes a second look at each of these entries. Links in HTML and Markdown count, also those in templates and compact styles, unless a placeholder is in them.
 
 `solution build` is "Build All" of a [Solution](#solutions). `--profile` replaces the profile the Solution names, for this run. It names each project, prints what `project build` prints for it, and fails when a project was not built, or when none is marked.
 

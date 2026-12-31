@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 
 use odix_project::build::{build, current, BuildOptions, Built, Generation};
-use odix_project::check::check;
+use odix_project::check::{check_with, CheckOptions};
 use odix_project::import::{import, ImportOptions};
 use odix_project::library::LibraryFile;
 use odix_project::manifest::ResourceKind;
@@ -376,7 +376,7 @@ fn list(what: &str, things: &[String]) {
 }
 
 fn run_check(project: PathBuf) -> Result<()> {
-    let c = check(&project, &NoJob)?;
+    let c = check_with(&project, &CheckOptions { anchors: true }, &NoJob)?;
     println!("{}: {} entries, {} redirects", project.display(), c.entries, c.redirects);
     list("redirects lead nowhere", &c.nowhere);
     list("redirects only lead to each other", &c.circles);

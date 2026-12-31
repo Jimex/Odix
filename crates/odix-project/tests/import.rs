@@ -153,7 +153,9 @@ fn anchors_are_kept_or_left_out() {
     let (p, rep) = import(&[dir.join("x.txt")], &dir.join("p"), &ImportOptions::default(), &NoJob).unwrap();
     assert_eq!((rep.anchors, rep.anchors_ignored), (2, 0));
     assert_eq!(of(&p), [to("test", Some("one")), to("c#", None), to("test", Some("three"))]);
-    let c = odix_project::check::check(p.manifest_path(), &NoJob).unwrap();
+    // Anchors are looked for only when that is asked.
+    assert_eq!(odix_project::check::check(p.manifest_path(), &NoJob).unwrap().missing_anchors.len(), 0);
+    let c = odix_project::check::check_with(p.manifest_path(), &odix_project::check::CheckOptions { anchors: true }, &NoJob).unwrap();
     assert_eq!((c.missing_anchors, c.nowhere.len()), (vec!["lost → test#three".to_owned()], 0));
 
     let (mut q, rep) = import(&[dir.join("x.txt")], &dir.join("q"), &ImportOptions { link_anchors: false, ..Default::default() }, &NoJob).unwrap();

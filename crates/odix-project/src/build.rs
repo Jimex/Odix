@@ -12,7 +12,7 @@ use odix_tools::job::{self, Job};
 use odix_tools::resources::{self, ResReport};
 use odix_tools::{templates, user_data};
 
-use crate::check::{self, Check, MediaNames, Remarks};
+use crate::check::{self, Check, CheckOptions, MediaNames, Remarks};
 use crate::db::Database;
 use crate::error::{At, Error, Result};
 use crate::layout;
@@ -311,7 +311,7 @@ impl Snapshot {
         let unset = [("author", blank(&d.author)), ("licence", blank(&d.licence)), ("languages", d.languages.is_empty())];
         let (draft, needs_review) = self.source.unfinished()?;
         let remarks = Remarks { unset: unset.into_iter().filter(|u| u.1).map(|u| u.0).collect(), draft, needs_review, no_full_text: !self.profile.fts, keeps_space: std::mem::take(&mut self.keeps_space), no_media: self.has_media && self.media.is_none() };
-        let found = check::run(&self.manifest, &self.source, &self.templates, media, stale, job)?;
+        let found = check::run(&self.manifest, &self.source, &self.templates, media, stale, &CheckOptions::default(), job)?;
         Ok((self, Some((found, remarks))))
     }
 

@@ -80,7 +80,7 @@ pub struct Check {
     pub dead_links: Vec<DeadLink>,
     /// Redirects whose anchor is in none of the entries they lead to, as `key → target#anchor`; they
     /// open the entry at its start. A script may still make the element, so they aren't counted as
-    /// problems.
+    /// problems, and only [`CheckOptions::anchors`] has them looked for.
     pub missing_anchors: Vec<String>,
     /// The keys or hashes were made by other rules than the manifest's. This doesn't change what
     /// is built, and opening the project for writing puts it right, so it isn't a problem.
@@ -93,8 +93,21 @@ impl Check {
     }
 }
 
-/// Checks the project with this manifest as it is saved. It may be open elsewhere.
+/// What a check looks for besides what it always does.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CheckOptions {
+    /// Whether the anchors of redirects are in their entries. This takes a second look at every entry
+    /// that a redirect with an anchor leads to.
+    pub anchors: bool,
+}
+
+/// [`check_with`] without anything that has to be asked for.
 pub fn check(manifest: &Path, job: &dyn Job) -> Result<Check> {
+    check_with(manifest, &CheckOptions::default(), job)
+}
+
+/// Checks the project with this manifest as it is saved. It may be open elsewhere.
+pub fn check_with(manifest: &Path, opts: &CheckOptions, job: &dyn Job) -> Result<Check> {
     use crate::error::At;
     let path = std::path::absolute(manifest).at(manifest)?;
     let folder = path.parent().unwrap_or(&path);
@@ -106,7 +119,7 @@ pub fn check(manifest: &Path, job: &dyn Job) -> Result<Check> {
     let stale = db.is_stale()?;
     let media = MediaNames::read(folder, m)?;
     let templates = templates_of(folder, &db)?;
-    run(m, &ProjectSource::new(db, m, false)?, &templates, media, stale, job)
+    run(m, &ProjectSource::new(db, m, false)?, &templates, media, stale, opts, job)
 }
 
 /// The names of a project's media, and what is wrong with where they come from.
@@ -147,7 +160,7 @@ impl MediaNames {
 }
 
 /// Checks what was read from a project.
-pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, media: MediaNames, stale: bool, job: &dyn Job) -> Result<Check> {
+pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, media: MediaNames, stale: bool, opts: &CheckOptions, job: &dyn Job) -> Result<Check> {
     let (d, rules) = (&m.dictionary, m.dictionary.key_rules());
     let mut out = Check { stale, missing_sources: media.missing_sources, library_problems: media.library_problems, ..Default::default() };
     let names = media.names;
@@ -203,7 +216,7 @@ pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, media: 
         }
         // The places that redirects lead to, by entry: redirect and anchor.
         let mut places: HashMap<usize, Vec<(usize, &str)>> = HashMap::new();
-        found.anchors.iter().filter(|a| src.key(a.0) != src.key(a.1)).for_each(|&(r, e, via)| places.entry(e).or_default().push((r, &src.anchors[&via])));
+        found.anchors.iter().filter(|a| opts.anchors && src.key(a.0) != src.key(a.1)).for_each(|&(r, e, via)| places.entry(e).or_default().push((r, &src.anchors[&via])));
         let mut lost: BTreeSet<usize> = places.values().flatten().map(|p| p.0).collect();
         let styles = styles_from_meta(&d.compact_styles);
         let mut meter = Meter::new(job, Phase::Read, Some(out.entries as u64))?;
