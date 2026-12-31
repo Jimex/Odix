@@ -1,6 +1,6 @@
 # JSON as a content type
 
-**Status: phases 1 and 2 are built:** JSON entries can be stored, read, searched, built, exported, verified and merged, and the library has the calls that the apps need. The rules are in the [format specification](spec.md#json), which counts where the two differ; this document says why they are as they are, and what is still to come. The [phases](#phases) after them aren't started. [Phase 0](#phase-0) was a prototype on the branch `json-phase-0`, which is local: it is not published in this repository and not merged.
+**Status: phases 1 to 3 are built:** JSON entries can be stored, read, searched, built, exported, verified and merged, and both apps show and search them, without editing them. The rules are in the [format specification](spec.md#json), which counts where the two differ; this document says why they are as they are, and what is still to come. The [phases](#phases) after them aren't started. [Phase 0](#phase-0) was a prototype on the branch `json-phase-0`, which is local: it is not published in this repository and not merged.
 
 A dictionary's entries can be JSON, stored in the `.odix` file and made into HTML when they are shown. The author chooses the fields and writes the templates, here called **views**. ODIX has no schema of its own.
 
@@ -422,9 +422,9 @@ In `odix.h`, and the same in JNI and in the sample app's copy of `OdixNative`. T
 ### DictTango, Android and Windows
 
 - **Showing** needs nothing but the new library, because both apps ask for `entries_html`.
-- **Editing must be blocked for JSON until there is an editor for it.** Today's editors would open the HTML and save it as a replacement.
+- **Editing is blocked for JSON until there is an editor for it.** Today's editors would open the HTML and save it as a replacement. Edits that an earlier edition of the dictionary with HTML entries left are kept, but not shown or merged.
 - Then: a JSON editor with errors and a preview, no visual editor, and new columns in both apps' tables: the kind of content, the original JSON and the occurrence. Existing rows are HTML.
-- Android's search with its own regular expressions, and its list of the characters used, read the HTML of every entry. They should use the text.
+- Android's search with Java's regular expressions looks at the text of the entries, as the library's own search does. Its list of the characters used goes on reading the HTML: fonts are made from it, and they have to show what the views add.
 - An edit that no longer fits its entry isn't shown and nobody is told. Both apps should list such edits.
 
 ## Changing the views later
@@ -456,7 +456,7 @@ These are from a trial on a desktop computer with made-up entries. On a phone no
 | **0** | The whole way from source to page as a prototype, see [below](#phase-0) | Every point there is met, or this design is changed |
 | **1**, built | `odix-view`; content type, `VIEW`, hash, text and lock in the reader; writer; `build`, `export`, `info`, `verify` | `export` then `build` gives the same file. HTML, compact HTML, Markdown and text give the same bytes as before. |
 | **2**, built | `merge` and patches; library calls | A merge keeps every entry it doesn't change, byte for byte. A failed or cancelled one changes nothing. |
-| **3** | Both apps **show and search** JSON, and don't edit it. Release. | Both show the entries of phase 0 as `odix-cli` renders them |
+| **3**, built | Both apps **show and search** JSON, and don't edit it. Release. | Both show the entries of phase 0 as `odix-cli` renders them |
 | **4** | Projects and Studio | A project's build equals what `build` makes of the same source |
 | **5** | Editing in both apps, with the original kept | Changing a view keeps the edits; two words with equal JSON keep theirs apart |
 | **6** | Later, if wanted: joining edits field by field, schemas in the apps, exchanging views alone | |
