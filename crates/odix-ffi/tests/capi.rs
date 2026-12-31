@@ -170,6 +170,37 @@ fn resource_paths() {
 }
 
 #[test]
+fn lists_redirects_matching_a_pattern() {
+    use odix_tools::convert::{convert_source, Options, ResourcePlan};
+    let dir = std::env::temp_dir().join(format!("odix-ffi-variants-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let txt = dir.join("x.txt");
+    std::fs::write(&txt, "run\n<p>1</p>\n</>\nwalk\n<p>2</p>\n</>\nRan\n@@@LINK=run\n</>\noutran\n@@@LINK=run\n</>\nwalked\n@@@LINK=walk\n</>\n\
+        zb c\n@@@LINK=walk\n</>\nZB\n@@@LINK=run\n</>\nZb\n@@@LINK=walk\n</>\nzb\n@@@LINK=run\n</>\nZB C\n@@@LINK=run\n</>\n").unwrap();
+    let src = odix_tools::source_text::TextSource::open(&[txt], Default::default()).unwrap();
+    let r = convert_source(&src, "x", &ResourcePlan::Keep(vec![]), &dir, &Options::default()).unwrap();
+    let d = odix_open(c(r.odix_path.to_str().unwrap()).as_ptr());
+    assert!(!d.is_null(), "{}", last_error());
+    let find = |pattern: &str, ignore_case, limit| take(odix_match_variants(d, c(pattern).as_ptr(), ignore_case, limit)).replace('\u{1f}', "=").replace('\u{1e}', " ");
+    // Spelled as in the source, in key order, without the headwords.
+    assert_eq!(find("^[^zZ]", 0, 100), "outran=0 Ran=0 walked=1 ");
+    // Keys with several spellings and entries, one of them the start of the other.
+    assert_eq!(find("^z", 1, 100), "ZB=0 zb=0 Zb=1 ZB C=0 zb c=1 ");
+    assert_eq!(find("^z", 1, 4), "ZB=0 zb=0 Zb=1 ZB C=0 ");
+    assert_eq!(find("ran$", 1, 100), "outran=0 Ran=0 ");
+    assert_eq!(find("ran$", 0, 100), "outran=0 ");
+    assert_eq!(find("^r.n$", 1, 100), "Ran=0 ");
+    assert_eq!(find("^walk$", 0, 100), "");
+    assert_eq!(find("", 0, 2), "outran=0 Ran=0 ");
+    assert_eq!(find("", 0, 0), "");
+    assert_eq!(find("", 0, -1), "");
+    assert!(odix_match_variants(d, c("(").as_ptr(), 0, 100).is_null());
+    assert!(last_error().contains("regex"), "{}", last_error());
+    odix_close(d);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn gives_the_place_a_redirect_leads_to() {
     use odix_tools::convert::{convert_source, Options, ResourcePlan};
     let dir = std::env::temp_dir().join(format!("odix-ffi-anchor-{}", std::process::id()));

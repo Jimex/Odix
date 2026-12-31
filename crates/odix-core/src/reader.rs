@@ -86,6 +86,63 @@ fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
+/// Adds one VARS record to `out`: its spelling with each entry it leads to.
+fn push_spelling(spelling: &[u8], val: u64, lists: &[u8], out: &mut Vec<(String, u32)>) {
+    let sp = String::from_utf8_lossy(spelling).into_owned();
+    if val >> 63 == 0 {
+        out.push((sp, val as u32));
+        return;
+    }
+    let mut pos = (val & 0xFFFF_FFFF) as usize;
+    let Ok(n) = varint::read_usize(lists, &mut pos) else { return };
+    for _ in 0..n {
+        let Ok(id) = varint::read(lists, &mut pos) else { return };
+        out.push((sp.clone(), id as u32));
+    }
+}
+
+/// [`Odix::variant_spellings`] for keys asked in key order, in one pass over VARS: its records are
+/// a key, a NUL and a spelling, so they come in the order of KEYS.
+struct SpellingWalk<'a> {
+    stream: fst::map::Stream<'a>,
+    lists: &'a [u8],
+    /// The next record, when there is one.
+    record: Vec<u8>,
+    val: u64,
+    more: bool,
+}
+
+impl<'a> SpellingWalk<'a> {
+    fn new(vars: &'a Map<Bytes>, lists: &'a [u8]) -> Self {
+        let mut w = SpellingWalk { stream: vars.stream(), lists, record: Vec::new(), val: 0, more: true };
+        w.advance();
+        w
+    }
+
+    fn advance(&mut self) {
+        self.more = false;
+        if let Some((k, val)) = self.stream.next() {
+            self.record.clear();
+            self.record.extend_from_slice(k);
+            self.val = val;
+            self.more = true;
+        }
+    }
+
+    /// Adds the spellings of `key`, which must come after the key of the last call.
+    fn spellings_of(&mut self, key: &[u8], out: &mut Vec<(String, u32)>) {
+        while self.more {
+            let end = self.record.iter().position(|&b| b == 0).unwrap_or(self.record.len());
+            match self.record[..end].cmp(key) {
+                std::cmp::Ordering::Less => {}
+                std::cmp::Ordering::Equal => push_spelling(self.record.get(end + 1..).unwrap_or_default(), self.val, self.lists, out),
+                std::cmp::Ordering::Greater => return,
+            }
+            self.advance();
+        }
+    }
+}
+
 impl Odix {
     pub fn open(path: impl AsRef<Path>) -> Result<Odix> {
         let f = File::open(path)?;
@@ -281,17 +338,7 @@ impl Odix {
         let mut s = v.range().ge(&lo).lt(&hi).into_stream();
         let l = self.slice(*lists);
         while let Some((k, val)) = s.next() {
-            let sp = String::from_utf8_lossy(&k[lo.len()..]).into_owned();
-            if val >> 63 == 0 {
-                out.push((sp, val as u32));
-            } else {
-                let mut pos = (val & 0xFFFF_FFFF) as usize;
-                let Ok(n) = varint::read_usize(l, &mut pos) else { break };
-                for _ in 0..n {
-                    let Ok(id) = varint::read(l, &mut pos) else { break };
-                    out.push((sp.clone(), id as u32));
-                }
-            }
+            push_spelling(&k[lo.len()..], val, l, &mut out);
         }
         out
     }
@@ -304,24 +351,39 @@ impl Odix {
     /// (VARS) or else as the key, and the entry it leads to. Headwords are not
     /// included; see [`Odix::headword`].
     pub fn for_each_variant(&self, mut f: impl FnMut(&str, u32)) -> Result<()> {
+        self.for_variants_while(|s, id| {
+            f(s, id);
+            true
+        })
+    }
+
+    /// [`Odix::for_each_variant`] that stops when `f` returns false.
+    pub fn for_variants_while(&self, mut f: impl FnMut(&str, u32) -> bool) -> Result<()> {
         let mut stream = self.keys.stream();
         let mut hits = Vec::new();
+        let mut vars = self.vars.as_ref().map(|(v, lists)| SpellingWalk::new(v, self.slice(*lists)));
+        let mut spellings = Vec::new();
         while let Some((k, v)) = stream.next() {
             hits.clear();
             self.hits_for_value(v, &mut hits)?;
             if !hits.iter().any(|h| h.variant) {
                 continue;
             }
-            let key = String::from_utf8_lossy(k).into_owned();
-            let spellings = self.variant_spellings(&key);
+            spellings.clear();
+            if let Some(w) = &mut vars {
+                w.spellings_of(k, &mut spellings);
+            }
+            let key = String::from_utf8_lossy(k);
             for h in hits.iter().filter(|h| h.variant) {
                 let mut any = false;
                 for (s, _) in spellings.iter().filter(|(_, id)| *id == h.entry_id) {
-                    f(s, h.entry_id);
+                    if !f(s, h.entry_id) {
+                        return Ok(());
+                    }
                     any = true;
                 }
-                if !any {
-                    f(&key, h.entry_id);
+                if !any && !f(&key, h.entry_id) {
+                    return Ok(());
                 }
             }
         }

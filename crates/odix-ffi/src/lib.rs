@@ -170,6 +170,27 @@ impl Dict {
         Ok(ids)
     }
 
+    /// Rows of (variant or redirect key as spelled, entry id) for the keys that match `re`, in key
+    /// order, `limit` rows at most.
+    pub fn match_variants(&self, re: &regex::Regex, limit: usize) -> anyhow::Result<String> {
+        let mut out = String::new();
+        let mut rows = 0;
+        if limit == 0 {
+            return Ok(out);
+        }
+        self.odix.for_variants_while(|s, id| {
+            if re.is_match(s) {
+                out.push_str(s);
+                out.push(FIELD);
+                out.push_str(&id.to_string());
+                out.push(ROW);
+                rows += 1;
+            }
+            rows < limit
+        })?;
+        Ok(out)
+    }
+
     /// Headwords of entries `from..from + count`, separated by ROW.
     pub fn headwords(&self, from: u32, count: u32) -> anyhow::Result<String> {
         let end = from.saturating_add(count).min(self.odix.entry_count());
@@ -311,7 +332,7 @@ pub fn merge_for_app(odix: &Path, patches: &[PathBuf], resources_add: &[PathBuf]
     Ok(v.to_string())
 }
 
-/// A pattern for [`Dict::scan`] and [`Dict::scan_variants`]: Rust regex syntax, dot matching newlines.
+/// A pattern for [`Dict::scan`], [`Dict::scan_variants`] and [`Dict::match_variants`]: Rust regex syntax, dot matching newlines.
 pub fn scan_pattern(pattern: &str, ignore_case: bool) -> anyhow::Result<regex::Regex> {
     Ok(regex::RegexBuilder::new(pattern).case_insensitive(ignore_case).dot_matches_new_line(true).size_limit(32 << 20).build()?)
 }

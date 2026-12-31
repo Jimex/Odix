@@ -100,6 +100,9 @@ int32_t odix_scan(const OdixDict *d, uint32_t from, uint32_t count, const char *
                   int32_t in_word, int32_t in_content, int32_t strip_html, uint32_t **ids, size_t *len);
 /* Sorted entry ids reached through a variant or redirect key matching pattern. */
 int32_t odix_scan_variants(const OdixDict *d, const char *pattern, int32_t ignore_case, uint32_t **ids, size_t *len);
+/* Rows of (redirect as spelled in the source, entry id) for the variant and redirect keys matching
+   pattern, in key order; headwords are not among them. limit counts rows. */
+char *odix_match_variants(const OdixDict *d, const char *pattern, int32_t ignore_case, int32_t limit);
 /* NULL if pattern is a valid Rust regex, else the error message (free it). */
 char *odix_check_pattern(const char *pattern);
 

@@ -359,6 +359,16 @@ pub extern "C" fn odix_scan_variants(d: *const Dict, pattern: *const c_char, ign
     })
 }
 
+/// Rows of (redirect as spelled in the source, entry id) for the variant and redirect keys matching
+/// `pattern` (as in [`odix_scan`]), in key order. `limit` counts rows. Headwords are not among them.
+#[no_mangle]
+pub extern "C" fn odix_match_variants(d: *const Dict, pattern: *const c_char, ignore_case: i32, limit: i32) -> *mut c_char {
+    guard(std::ptr::null_mut(), || {
+        let re = crate::scan_pattern(arg(pattern, "pattern")?, ignore_case != 0)?;
+        Ok(out(dict(d)?.match_variants(&re, limit.max(0) as usize)?))
+    })
+}
+
 /// NULL if `pattern` is a valid Rust regex, else the compiler's message (free it).
 #[no_mangle]
 pub extern "C" fn odix_check_pattern(pattern: *const c_char) -> *mut c_char {
