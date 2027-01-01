@@ -19,6 +19,7 @@ example-english/
 ├── example-english.odixproj    the manifest
 ├── data/project.db             entries, redirects, origins, history
 ├── templates/                  page_head.html … (as `odix-cli build --templates` reads them)
+├── views/                      entry.html … of a dictionary in JSON (as `odix-cli build --views` reads them)
 ├── resources/                  loose media files
 ├── packages/                   imported resource ZIPs, never changed
 ├── user/                       USER section items (as `--user-data` reads them)
@@ -27,7 +28,7 @@ example-english/
 └── .work/                      locks and caches, and after a crash texts that weren't saved
 ```
 
-The names are fixed. Only the resource list is in the manifest, because its order matters. Only the manifest and `data/project.db` must exist; a missing or empty `templates/` means no templates. A missing media folder counts as empty, because Git doesn't keep empty folders, but a missing ZIP stops a build. For Git or a backup, leave out `build/`, `backups/` and `.work/`. `.work/` can be deleted while the project is closed; after a crash of an editor, only once the editor has offered the texts in it.
+The names are fixed. Only the resource list is in the manifest, because its order matters. Only the manifest and `data/project.db` must exist; a missing or empty `templates/` means no templates. A dictionary in JSON can be edited without `views/entry.html`, but not built. A missing media folder counts as empty, because Git doesn't keep empty folders, but a missing ZIP stops a build. For Git or a backup, leave out `build/`, `backups/` and `.work/`. `.work/` can be deleted while the project is closed; after a crash of an editor, only once the editor has offered the texts in it.
 
 A folder is a project once it has an `.odixproj`, so creating or importing a project writes that file last.
 
@@ -75,7 +76,7 @@ UTF-8 JSON. The field names are those of `META` and of the `.meta.json` files th
 | `requires` | Features a program must know to build the project correctly, like critical sections in `.odix`. An unknown one is refused with its name. Version 1 defines one, `library`: the project uses a [shared library](#shared-libraries). |
 | `project_id` | Identifies the project. The database holds the same value; when they differ, the project isn't built or changed, because the database may be another project's. |
 | `file_name` | Name of the built files, without an extension. |
-| `dictionary` | Goes into `META` and the header. `uuid` and `created` are set once and stay, so resource ZIPs still pair with every build. |
+| `dictionary` | Goes into `META` and the header. With `content` `json` it also has `json`, as in `.meta.json`: the lists `no_search`, `markup` and `words`, which [say what fields mean](spec.md#json). Programs from before JSON don't know that `content` and refuse the manifest. `uuid` and `created` are set once and stay, so resource ZIPs still pair with every build. |
 | `resources` | Media sources in search order; the first one that has a path wins. Loose files therefore override imported packages. `kind` is `folder`, `zip` or [`library`](#shared-libraries). |
 | `profiles` | Named build settings. The names are the author's own, but each is also the name of a folder in `build/`: no `/`, no leading `.`, and no two that differ only in case. |
 
@@ -249,7 +250,8 @@ The function has a name, `odix-body-1`:
 
 - **`html` and `html-compact`:** links in quoted `src` and `href` attributes are rewritten, by the rules `convert` uses: `sound://x` becomes `res://x`, `bword://x` becomes `entry://x`, and a relative path becomes `res://` and the path with forward slashes and no leading `/` or `./`. Other links stay.
 - **`markdown` and `text`:** nothing changes.
-- **Nothing else is done.** No trimming, and no change to line breaks, Unicode form, entities or markup. Applying the function to its own result changes nothing.
+- **`json`** has a function of its own, `odix-body-json-1`: the [normal form](spec.md#json) of the entry, which has no white space between its tokens and keeps every token as it was typed. A text that isn't JSON yet stays as it is, so that it can be saved half finished; the check lists it and a build refuses it.
+- **Nothing else is done** by `odix-body-1`. No trimming, and no change to line breaks, Unicode form, entities or markup. Applying the function to its own result changes nothing.
 
 There are three hashes, for three purposes:
 
@@ -269,8 +271,9 @@ There are three hashes, for three purposes:
 | `html` | The built text, so it equals `body_hash` |
 | `html-compact` | The built text with its markers expanded by the style table |
 | `markdown`, `text` | The HTML that `odix-core` makes of the built text |
+| `json` | The built text, so it equals `body_hash`. Changing a view changes no hash. |
 
-For anything but `html`, a program computes `base_hash` with `odix-core` when it has an edit to compare. It must not compare the edit with `body_hash`.
+For anything but `html` and `json`, a program computes `base_hash` with `odix-core` when it has an edit to compare. It must not compare the edit with `body_hash`.
 
 **Versions.** `info.body_rules` holds the function's name and whether the content is HTML, for example `{"name": "odix-body-1", "html": true}`. When this differs from what the program and the manifest say, `body_hash` is computed again for all entries that have text when the project is next opened for writing. A change to the function needs a new name. Hashes made under different rules are never compared; that is why each import records its own.
 
@@ -282,6 +285,8 @@ Two functions change white space in HTML and are used only when the author asks 
 - **`minify`**, for a build: comments go, and white space in a row becomes one character, a line break where there was one. That one stays, because a stylesheet decides whether it shows.
 
 Neither looks into styles, scripts, `<pre>`, `<svg>` and the like, or elements whose `style` sets `white-space`. Doing either twice changes nothing more. Both are only for content of type `html`: the style table of `html-compact` may hold a `<pre>`.
+
+Entries in JSON are always laid out by an import, each field and item on a line of its own. That isn't noted and needs no name, because only white space between tokens changes, which the built text doesn't have. `minify` doesn't apply to them.
 
 - **What can show:** with `white-space: pre`, `pre-wrap`, `pre-line` or `break-spaces` in a stylesheet both can. The import and the check before publishing name the stylesheets that have it. `format` can also show where a stylesheet makes blocks flow like text, such as `li { display: inline }`.
 - **`format` changes the stored text,** so the entries' hashes are of the laid out text. The import notes `"format": "odix-layout-1"` in its `options`, and a newer version of its source is laid out the same way before it is compared, after its shared markup is cut off and before [moved markup](#after-a-move) is. That import notes it again.
@@ -397,12 +402,12 @@ example-shared/
 
 ## Snapshots
 
-A snapshot is a folder in `backups/` with `project.db` (made with `VACUUM INTO`, so its history is in it too), the manifest as `manifest.json`, and `templates/`. Media aren't in it. The project may be open, also in another program, while one is made.
+A snapshot is a folder in `backups/` with `project.db` (made with `VACUUM INTO`, so its history is in it too), the manifest as `manifest.json`, `templates/` and `views/`. Media aren't in it. The project may be open, also in another program, while one is made.
 
 - **The name is the time** in UTC, `20261229T101500Z`, with `-kept` at the end when only the author may remove it. A folder with such a name is always whole: it is made and removed under other names (`.new`, `.old`).
-- **Nothing changed, no snapshot:** when the newest one has the same database revision, manifest and templates, no other is made.
+- **Nothing changed, no snapshot:** when the newest one has the same database revision, manifest, templates and views, no other is made.
 - **Which ones stay:** after each new one, those that aren't kept are removed, except the newest three and the last one of each of the five newest days.
-- **Going back** first makes a snapshot of the present state. Then the database is replaced in one step, then the templates and the manifest. The revision still goes up, so nothing that remembers a revision mistakes the old state for the present one.
+- **Going back** first makes a snapshot of the present state. Then the database is replaced in one step, then the templates, the views and the manifest. The revision still goes up, so nothing that remembers a revision mistakes the old state for the present one.
 - **A database or manifest that can't be read** is moved to `backups/damaged-<time>-<n>/`, and the copy from a snapshot takes its place. This needs the writer's lock.
 
 An editor keeps the texts it hasn't saved in `.work/session-<uuid>/`, one folder for each opening. The folder goes when the project is closed, so one that is still there means that the editor ended without closing it. Only the holder of the writer's lock may look into the folders of others. What the files in it look like is the editor's own business.
@@ -411,7 +416,7 @@ An editor keeps the texts it hasn't saved in `.work/session-<uuid>/`, one folder
 
 `import` makes a new project from an MDX file or MDict source text.
 
-The source is one MDX file, or one or more text files read in order. Beside the first text file, the files `odix-cli export` writes are used too: `<name>.meta.json` for the settings, and the folders `<name>.templates` and `<name>.user`.
+The source is one MDX file, or one or more text files read in order. Beside the first text file, the files `odix-cli export` writes are used too: `<name>.meta.json` for the settings, and the folders `<name>.templates`, `<name>.views` and `<name>.user`.
 
 1. Records are read and prepared by the same code as `convert`. The shared page markup it finds goes to `templates/`, and entries are stored without it.
 2. Entries, redirects and their origins go into a new database. Indexes are made at the end.
@@ -419,6 +424,8 @@ The source is one MDX file, or one or more text files read in order. Beside the 
 4. The manifest is written, with a new `project_id` and `uuid`. The case rule comes from the source, as in `convert`.
 
 Templates are found once, here, and are then the author's. A later build doesn't look for them again: one unusual new entry would change what all entries share, and with it every stored text and hash.
+
+Entries in JSON, which `content` in `.meta.json` or a folder `<name>.views` tells, get no templates from what they share. Their views become the project's `views/`. Without any, the import says that the project can't be built before it has `views/entry.html`.
 
 Compact HTML keeps its markers and style table unless the import is told to expand them.
 
@@ -491,7 +498,8 @@ A patch is JSON Lines, as `odix-cli merge` reads and DictTango exports it. Its c
 - A new text loses the project's header and footer when it has them.
 - `redirect` adds a redirect. With an `anchor`, one that leads to the same word already gets the new place; without, any place is the same. `unlink` is a conflict, because nothing says what the redirect was. Deleting a headword deletes its redirects too.
 - A change whose headword isn't in the project is listed and left out.
-- Patches hold HTML, so they don't fit a project in Markdown or text. `odix-cli merge` refuses HTML for a file in plain text too, but takes it for one in Markdown, where HTML is allowed: the reader sees the same. A project is what the author goes on writing in, and there the HTML that an app made of an entry would replace its Markdown. DictTango's other export of edits, `.json`, is refused.
+- A change to a project in JSON must hold JSON, as `content` `json` in the patch says, and only such a project takes one.
+- Other patches hold HTML, so they don't fit a project in Markdown or text. `odix-cli merge` refuses HTML for a file in plain text too, but takes it for one in Markdown, where HTML is allowed: the reader sees the same. A project is what the author goes on writing in, and there the HTML that an app made of an entry would replace its Markdown. DictTango's other export of edits, `.json`, is refused.
 
 ### The shared markup
 
@@ -520,7 +528,9 @@ This holds for imports into the project. `odix-cli merge` knows only the `.odix`
 
 Compact HTML keeps its markers when the source has the same styles as the project, or, for a newer version, as the import it follows; otherwise they are expanded with the source's styles. So an author can change a style, and the next version of the source shows only its own changes. The project's styles stay as they are, and a style that it lacks and the source has is mentioned.
 
-The import notes the source's styles as `compact_styles` in its `options`. Imports from before this have no note: the first time the manifest is saved with other styles, they get those the project had until then. HTML in a compact project is a conflict where it holds something that reads as a marker. HTML, Markdown and text can't be mixed.
+The import notes the source's styles as `compact_styles` in its `options`. Imports from before this have no note: the first time the manifest is saved with other styles, they get those the project had until then. HTML in a compact project is a conflict where it holds something that reads as a marker. HTML, Markdown, text and JSON can't be mixed.
+
+Entries in JSON are compared by their normal form, so another layout is no difference. Nothing is cut off them, and a new text is laid out. The project's views and its lists of what fields mean stay as they are; when the source has others, that is mentioned, because its new entries may need them.
 
 ### Media
 
@@ -552,13 +562,14 @@ If there is nothing to change, nothing is written, not even the import. Comparin
 
 An ordinary rename changes one entry's headword and nothing else. Links are text, so on request they are changed too, in every entry:
 
-- **What is a link:** `entry://` and `bword://` in a `src` or `href` attribute, and in Markdown `](entry://…)`, `<entry://…>` and `[name]: entry://…`. A link that a script makes can't be found.
+- **What is a link:** `entry://` and `bword://` in a `src` or `href` attribute, and in Markdown `](entry://…)`, `<entry://…>` and `[name]: entry://…`. In JSON, it is each string in a field that `words` names, which is a headword as it stands, and the links in the strings that `markup` names. A link that a script makes can't be found.
 - **Where it leads** is decided by the key rules, as in a lookup. The words are tried in this order, and the first that any entry or redirect had before the change counts: all that follows the scheme; without `#…`; without a `/` at the end; and the same with the `#` written as `%23`. So a link to `C#` isn't taken for one to `C`.
 - **What becomes of it:** the headword is replaced. The scheme, the fragment and the quotes stay. The new word is percent-encoded if the old one was; `%` and `#` in it always are.
 - **Redirects** to the old headword get the new one as their target. One whose own key is the new headword is deleted, since it would lead to itself. Redirects to one entry follow it in any case.
 - **When something else has the old headword too,** another entry or a redirect, nobody can tell what a link means. For one headword the author decides; when many are renamed at once, the links to such a headword stay.
 - **Only another spelling** of the same key changes no link: they still lead there.
-- **Templates** are files, which undo doesn't cover. They aren't changed; the result names those with links to an old headword.
+- **In JSON** only the strings that change are written again. The rest of the entry keeps every character.
+- **Templates and views** are files, which undo doesn't cover. They aren't changed; the result names those with links to an old headword.
 
 When several headwords change at once, links follow all of them in one pass, by what they meant before. Two entries can so exchange their headwords.
 
@@ -566,6 +577,7 @@ When several headwords change at once, links follow all of them in one pass, by 
 
 - **It works on the text as the author typed it,** not on the built text, or on headwords.
 - **Regular expressions** are those of Rust's `regex` crate. `^` and `$` fit at every line, and `\r\n` is one line break. In the replacement, `$1` and `${name}` stand for a group, `$0` for all that was found and `$$` for a dollar sign; `\n`, `\t` and `\\` work as well. `$10` is group 10, or group 1 and a `0` when there are fewer. A group that doesn't exist is an error, never an empty text.
+- **An entry in JSON that would no longer be JSON** is left out, and counted.
 - **An entry counts only if it changes.** What was found is kept as entry, hash and number of places. If one of the entries has another text by the time of replacing, nothing is written (`outdated`).
 - **A headword that would be empty** or get a control character is left out, and counted.
 
@@ -577,9 +589,9 @@ One build runs at a time in a project; it holds an operating system lock on `.wo
 
 A build must see the project as it was at one moment, even while it is being edited. SQLite gives this for the database but nothing does for files, so the build checks that the files stood still:
 
-1. Read the manifest. List every input file with its size and modification time: the manifest, `templates/`, `user/`, the manifest's resources, and the manifests and resources of its libraries.
+1. Read the manifest. List every input file with its size and modification time: the manifest, `templates/`, `views/`, `user/`, the manifest's resources, and the manifests and resources of its libraries.
 2. Open a read transaction on the database and read `info`. The read fixes the snapshot; `BEGIN` alone doesn't.
-3. Read the templates and USER items into memory, and pack the media into the new `.res.zip`.
+3. Read the templates, views and USER items into memory, and pack the media into the new `.res.zip`.
 4. List the files again. If the lists are the same, no file changed between steps 1 and 4, so what was read belongs to the moment of step 2. If not, throw the capture away and start again.
 
 After three failed tries the build stops and names the files that keep changing. Edits to entries never cause a new try. From step 4 on, only the captured data and the open transaction are read, also by the check at the end.
@@ -598,6 +610,7 @@ The pipeline gets a `Source` with the entries in list order, as built text, then
 | `modified` | `info.modified` |
 | `source` | The note of the import that made the project, or of the newest version of its source, as `convert` writes it. Without an import, only that the templates were given. |
 | Templates | `templates/`, always as given templates, also when there are none |
+| Views | `views/`, when `content` is `json`; without `entry.html` nothing is built |
 | Resources | The ZIP packed in the snapshot |
 | USER section | `user/` |
 | Level, full-text index, check | The profile |
@@ -667,8 +680,11 @@ odix-cli solution build <x.odixsln> [--profile release]
 - media sources of the manifest that are missing
 - libraries that can't be used, and items of `only` that match nothing
 - blank headwords and keys, and ones with control characters
+- in a dictionary in JSON: mistakes in the views, entries that aren't JSON or that the views can't show, and entries that don't fit `views/schema.json`, each with the first thing that is wrong
 
-Three things are only mentioned: links to words that no entry and no redirect has, because many dictionaries have them, redirects whose anchor isn't in their entry, because a script may make the element, and stale keys, because they don't change what is built. An editor looks for the anchors only when it is asked to, since that takes a second look at each of these entries. Links in HTML and Markdown count, also those in templates and compact styles, unless a placeholder is in them.
+`schema.json` is a [JSON Schema](https://json-schema.org). Nothing but the check and editors use it: an entry that doesn't fit can still be built. A schema can't refer to other files or to the network.
+
+Four things are only mentioned: a pointer in `json` that fits no field of any entry, links to words that no entry and no redirect has, because many dictionaries have them, redirects whose anchor isn't in their entry, because a script may make the element, and stale keys, because they don't change what is built. An editor looks for the anchors only when it is asked to, since that takes a second look at each of these entries. Links in HTML and Markdown count, also those in templates and compact styles, unless a placeholder is in them.
 
 `solution build` is "Build All" of a [Solution](#solutions). `--profile` replaces the profile the Solution names, for this run. It names each project, prints what `project build` prints for it, and fails when a project was not built, or when none is marked.
 
@@ -761,6 +777,7 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - A hash of 2^63 or more is stored and read back unchanged, and `lower(hex(body_hash))` equals what `odix_entry_hash` returns for the built HTML entry.
 - `base_hash` for each content type equals that of the built file, including compact markers and an entry whose text ends with a space.
 - `odix-body-1` has fixed examples of input, output and hash. They may never change.
+- The normal form of an entry in JSON has the hash that `odix-cli` gives the built entry, however it was laid out.
 - After a change of content type, or of the rules' name, `body_hash` is computed again.
 - `merge` on a project's file leaves the hash of every untouched entry as it was.
 - An import of several text files records each file's SHA-256.
@@ -817,4 +834,5 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - Moving markup from the templates back into the entries, other than by undo, and moving it with `odix-cli`.
 - Page entries: the format has them, but the pipeline doesn't write them yet.
 - A text form of the entries for Git, project packages.
-- Shared templates and numbered styles, libraries that use others, and commands that make or link a library.
+- Importing entries from JSON Lines.
+- Shared templates, views and numbered styles, libraries that use others, and commands that make or link a library.

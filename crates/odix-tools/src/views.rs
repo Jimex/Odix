@@ -9,7 +9,8 @@ use anyhow::{bail, Context, Result};
 use odix_core::view::engine::{ENTRY, SCHEMA};
 use odix_core::view::Views;
 
-fn is_view(name: &str) -> bool {
+/// Whether a file of this name belongs to the views.
+pub fn is_view(name: &str) -> bool {
     name == SCHEMA || name.strip_suffix(".html").is_some_and(|s| !s.is_empty() && !s.starts_with('.') && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
 }
 
@@ -23,13 +24,18 @@ pub fn read_dir(dir: &Path) -> Result<Views> {
         if !p.is_file() || !is_view(&name) {
             bail!("{} isn't a view: only {SCHEMA} and .html files with letters, digits, - and _ in their names can be there", p.display());
         }
-        let s = std::fs::read_to_string(&p).with_context(|| format!("reading {} (it must be UTF-8)", p.display()))?;
-        v.0.insert(name, s.strip_prefix('\u{feff}').unwrap_or(&s).trim_end_matches(['\r', '\n']).replace("\r\n", "\n"));
+        v.0.insert(name, read_file(&p)?);
     }
     if !v.0.contains_key(ENTRY) {
         bail!("{} has no {ENTRY}", dir.display());
     }
     Ok(v)
+}
+
+/// Reads one file of the views, as [`read_dir`] does.
+pub fn read_file(file: &Path) -> Result<String> {
+    let s = std::fs::read_to_string(file).with_context(|| format!("reading {} (it must be UTF-8)", file.display()))?;
+    Ok(s.strip_prefix('\u{feff}').unwrap_or(&s).trim_end_matches(['\r', '\n']).replace("\r\n", "\n"))
 }
 
 /// Writes the views to `dir` (created if needed). Views there that the dictionary doesn't have are

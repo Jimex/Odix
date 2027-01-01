@@ -89,7 +89,7 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 
 ### Entries in JSON
 
-[docs/spec.md](docs/spec.md#json) has the rules, [docs/json-content.md](docs/json-content.md) the design and the phases that are still to come (the apps, projects).
+[docs/spec.md](docs/spec.md#json) has the rules, [docs/json-content.md](docs/json-content.md) the design and the phases that are still to come (editing in the apps).
 
 - Entries are stored as JSON and made into HTML at reading time by `odix-view`. `base_hash` is of the stored JSON, never of the HTML.
 - Never pass an entry through `serde_json` or another general library: it loses the order of fields and the characters of numbers. `odix_view::json` is the only reader of entries.
@@ -118,8 +118,9 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 - [publish.rs](crates/odix-project/src/publish.rs) copies a finished build to a folder for readers. The check before it runs on the build's snapshot (`BuildOptions::check`), so what `check` reads has to be captured there too.
 - [packed.rs](crates/odix-project/src/packed.rs) reuses the ZIP of an earlier build when nothing it was made from has changed. Whatever decides what is in the ZIP has to be in `made_from`; a change to what `ZipPacker` writes needs a new name in `RULES`.
 - [layout.rs](crates/odix-project/src/layout.rs) lays entries out at import and minifies them in a build. Its output is hashed, so a change to it needs a new `LAYOUT` name, and comparing must go on knowing the old one. The two change white space and comments only, and only where it doesn't show.
-- `crates/odix-project/src/snapshot.rs` makes and restores snapshots. What a project holds besides the database (now the manifest and the templates) has to be in its `files`, or going back leaves it as it is.
+- `crates/odix-project/src/snapshot.rs` makes and restores snapshots. What a project holds besides the database (now the manifest, the templates and the views) has to be in its `files`, or going back leaves it as it is.
 - [update.rs](crates/odix-project/src/update.rs) compares a source with a project and imports the difference. By default it never changes or deletes what the author did, and importing the same source twice writes nothing; `tests/update.rs` proves both with random edits. A change to the database needs a new `USER_VERSION` and a step in `migrate`; reading and building an older database must keep working.
+- An entry in JSON may be saved while it is wrong. Only a build refuses it, and `check` lists it. Renaming changes single strings and laying out only white space between tokens; no other token is written again. `jsonschema` is for the check alone and stays out of the apps, like SQLite.
 - [bulk.rs](crates/odix-project/src/bulk.rs) replaces in many entries and renames headwords with the links to them. `link_words` there is the one place that says which words a link may mean; Studio's preview follows links by it too, so a link that is changed is one that was followed.
 - [shared.rs](crates/odix-project/src/shared.rs) moves markup that entries share into the templates. Between changing the entries and writing the files, the database holds the new templates, so read them with `Project::templates` or `templates_of`, not from the folder, and undo with `Project::undo`. Newer versions and patches are compared through the moves (`Cutter::moves` in `update.rs`), so a hash in `entry_origin` or a patch belongs to a text after a certain number of them.
 - A project never knows about Solutions, and `odix-workspace` has no function that deletes or changes a project's files.

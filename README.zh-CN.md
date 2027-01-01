@@ -85,7 +85,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli project update <x.odixproj> <x.mdx、x.odix 或 source.txt…> (--newer[=import] \| --other)` | 把项目来源的新版本或另一部词典导入项目，媒体文件也一并导入（除非使用 `--no-media`）。您修改或删除过的内容保持不变。`--dry-run` 只显示将有哪些变化，`--json` 输出全部内容。`--conflicts take`、`--conflicts beside` 和 `--gone delete` 改变处理方式，`--review` 会标记相关词条。 |
 | `odix-cli project update <x.odixproj> <edits.jsonl… 或 own.odix>` | 导入对项目自身词典的修改：[补丁](#odix-cli-merge-的补丁)，或已合并修改的构建文件。选项同上。 |
 | `odix-cli project build <x.odixproj> [--profile 名称] [-o folder]` | 把项目构建到新文件夹 `build/<配置>/<编号>`，或构建到 `-o` 指定的文件夹（该文件夹必须尚不存在）。自上次构建以来没有变化的媒体文件不会重新打包。`--no-media` 只生成 `.odix` 文件。`--minify` 会去掉不显示的空白和注释；它会改变词条的 `base_hash`，因此读者在未使用该选项的版本上所做的编辑将不再匹配。 |
-| `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件、无法使用的共享库，以及任何查询都查不到的词头。指向没有词条的词的链接，以及指向词条中不存在的位置的重定向，也会提及。 |
+| `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件、无法使用的共享库、任何查询都查不到的词头，以及 JSON 词典中有错误的词条和视图、不符合 `views/schema.json`（JSON Schema）的词条。指向没有词条的词的链接，以及指向词条中不存在的位置的重定向，也会提及。 |
 | `odix-cli project info <x.odixproj> [--json]` | 项目的设置、词条数量、来源，以及共享库和最新构建的路径。 |
 | `odix-cli solution build <x.odixsln> [--profile 名称]` | 依次构建解决方案中的项目，每个项目的构建方式与 `project build` 相同。只要有项目未能构建，命令就会失败。 |
 | `odix-cli info <x.odix> [--json]` | 文件头、META、模板、视图、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 还会列出作者数据条目。 |
@@ -188,7 +188,7 @@ ran
 }
 ```
 
-`build` 会渲染每个词条。如果有词条出错，它会列出前 20 个，并且不写出任何文件。`export` 会写出词条、设置和视图，`build` 可以用它们生成同一部词典。`merge` 也接受 JSON 形式的修改，见[下文](#odix-cli-merge-的补丁)。词典项目目前还不能包含 JSON 词条；早于此功能的 `odix-cli` 和应用会拒绝打开这样的文件。
+`build` 会渲染每个词条。如果有词条出错，它会列出前 20 个，并且不写出任何文件。`export` 会写出词条、设置和视图，`build` 可以用它们生成同一部词典。`merge` 也接受 JSON 形式的修改，见[下文](#odix-cli-merge-的补丁)。[词典项目](#词典项目)也可以包含 JSON 词条，视图放在项目的 `views` 文件夹中。早于此功能的 `odix-cli` 和应用会拒绝打开这样的文件。
 
 ### 词典项目
 

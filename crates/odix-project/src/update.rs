@@ -12,7 +12,7 @@ use std::sync::Arc;
 use odix_core::render::{has_marker, Templates};
 use odix_core::{ContentType, NormProfile, Odix};
 use odix_tools::anchors::Anchors;
-use odix_tools::convert::{self, head_tags, page_head_keys, prepare, resolve_links, source_content, HeadTags, Link, Options, Prepared, Report, Source};
+use odix_tools::convert::{self, head_tags, page_head_keys, prepare, resolve_links, HeadTags, Link, Options, Prepared, Report, Source};
 use odix_tools::job::{check, Job, Meter, Phase};
 use odix_tools::{links, TempFile};
 use rayon::prelude::*;
@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::build::rename_patiently;
 use crate::db::{line_of, newest_of, Compared, ComparedRedirect, Cut, EntryStatus, Import, ImportFile, ImportInfo, Importing, Move, Ready, Target};
 use crate::error::{At, Error, Result};
-use crate::import::{cut_of, first_of, open_source, stem, Kind, Opened, LINK_ANCHORS};
+use crate::import::{cut_of, first_of, laid_out, open_source, stem, Kind, Opened, LINK_ANCHORS};
 use crate::manifest::{as_file_name, Resource, ResourceKind};
 use crate::layout;
 use crate::media::free_name;
@@ -404,9 +404,10 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
     };
     let partial = follows.is_some_and(|f| imports.iter().any(|i| i.number == f && i.partial));
 
-    let Opened { src, kind, files: hashed, given, mut warnings, single, minified, .. } = open_source(files, job)?;
+    let opened = open_source(files, job)?;
+    let (content, styles) = opened.content();
+    let Opened { src, kind, files: hashed, given, mut warnings, single, minified, json, .. } = opened;
     let imported_before = db.import_of(&hashed)?;
-    let (content, styles) = source_content(src.header());
     // The author may have changed the project's styles since; the markers still mean the same.
     let as_imported = follows.map(|f| db.import_styles(f)).transpose()?.flatten();
     let known = same_styles(&styles, &d.compact_styles) || as_imported.is_some_and(|s| same_styles(&styles, &s));
@@ -436,10 +437,16 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
     if single > 0 && !own {
         warnings.push(format!("{single} redirects lead to only one of several entries with the same headword in the source; here they lead to all of them"));
     }
+    if let (Some((meta, views)), false) = (&json, own) {
+        // Nothing of them is taken over, but the new entries may need it.
+        if d.json_meta() != Some(meta) || (!views.0.is_empty() && *views != p.views()?) {
+            warnings.push("the source has other views, or other lists of what its fields mean, than the project; these stay as they are, so look whether the new entries still fit them".into());
+        }
+    }
     let was_given = given.is_some();
     // As in the import this follows.
     let ignored = follows.map(|f| db.import_ignored_anchors(f)).transpose()?.unwrap_or(false);
-    let o = Options { expand_compact, given_templates: given, link_anchors: !ignored, casefold: d.casefold, strip_marks: d.strip_marks, strip_chars: d.strip_chars.clone(), ..Default::default() };
+    let o = Options { expand_compact, given_templates: given, json, link_anchors: !ignored, casefold: d.casefold, strip_marks: d.strip_marks, strip_chars: d.strip_chars.clone(), ..Default::default() };
     let prepared = prepare(&*src, &o, &temporary_file(p.folder())?, &mut Report::default(), job)?;
     if let Some(i) = prepared.links.iter().position(|l| matches!(l, Some(Link::Record(_)))) {
         return Err(Error::Invalid(format!("{:?} is an alias, which can't be imported", src.key(i))));
@@ -466,13 +473,15 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
     let (header, footer) = (theirs.entry_header.clone(), theirs.entry_footer.clone());
     let cuts = moved_cuts(&c.moves);
     let mut candidates = match relation {
+        // Nothing is ever cut off of JSON, and nothing put around it.
+        _ if content == ContentType::Json => vec![Cutter { bare: true, tags: Some(Arc::default()), ..Default::default() }],
         Relation::Newer(_) => cutters(db.import_cut(follows.expect("it is newer"))?, &templates, theirs, was_given, &loaded),
         Relation::Other { cut_markup: true } => vec![Cutter { header, footer, bare: was_given, ..Default::default() }],
         Relation::Other { .. } => vec![Cutter { around: was_given.then_some((header, footer)), ..Default::default() }],
         // The file may have been built before some of the moves; it doesn't say when.
         Relation::Own => (0..=cuts.len()).rev().map(|from| Cutter { header: header.clone(), footer: footer.clone(), bare: true, tags: Some(Arc::default()), moves: cuts.clone(), from, ..Default::default() }).collect(),
     };
-    if follows.is_some() {
+    if follows.is_some() && content != ContentType::Json {
         // The markup is taken off as it was in the project: by the first import, then by each move.
         let from = line.last().map_or(Ok(0), |first| db.moves_before(*first, &c.moves))?;
         candidates.iter_mut().for_each(|c| (c.moves, c.from, c.format) = (cuts.clone(), from, format));
@@ -516,7 +525,9 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
         }
     } else {
         let mut seen = HashSet::new();
-        c.unloaded = page_head_keys(&c.source.prepared.templates.page_head).into_iter().chain(facts.tags).filter(|t| !known.contains(t) && seen.insert(t.clone())).collect();
+        // JSON gets its HTML from the project's views, which need nothing of the source's.
+        let theirs = if content == ContentType::Json { Vec::new() } else { page_head_keys(&c.source.prepared.templates.page_head) };
+        c.unloaded = theirs.into_iter().chain(facts.tags).filter(|t| !known.contains(t) && seen.insert(t.clone())).collect();
         c.about.noted.head_tags = c.unloaded.clone();
         c.about.noted.head_tags.extend(loaded.iter().filter(|t| !seen.contains(*t)).cloned());
     }
@@ -690,6 +701,9 @@ impl SourceTexts {
 
     fn text(&self, record: usize) -> Result<String> {
         let body = self.prepared.read_whole(record)?;
+        if self.prepared.content == ContentType::Json {
+            return Ok(laid_out(body));
+        }
         let tags = self.head_tags(&body);
         Ok(self.cut.cut(body, &tags).0)
     }

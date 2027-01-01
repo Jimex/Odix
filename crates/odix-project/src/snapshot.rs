@@ -1,13 +1,13 @@
-//! Snapshots: copies of a project's entries, templates and settings, to go back to. Each is a
+//! Snapshots: copies of a project's entries, templates, views and settings, to go back to. Each is a
 //! folder in `backups/` named after its time. Media are not in them.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use odix_tools::job::{Job, NoJob};
 use odix_tools::templates::PARTS;
 
-use crate::build::rename_patiently;
+use crate::build::{rename_patiently, view_names};
 use crate::db::Database;
 use crate::error::{At, Error, Result};
 use crate::file::{replace, Document};
@@ -88,6 +88,11 @@ fn files(folder: &Path, manifest: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
             r => out.push((name, r.at(path)?)),
         }
     }
+    for v in view_names(folder)? {
+        let name = Path::new("views").join(v);
+        let path = folder.join(&name);
+        out.push((name, std::fs::read(&path).at(path)?));
+    }
     Ok(out)
 }
 
@@ -124,7 +129,9 @@ fn make(folder: &Path, path: &Path, new: &Path, keep: bool, spare: Option<&str>)
                 return if keep { mark_kept(&dir, s.clone()).map(Some) } else { Ok(None) };
             }
         }
-        std::fs::create_dir_all(new.join("templates")).at(new)?;
+        for d in ["templates", "views"] {
+            std::fs::create_dir_all(new.join(d)).at(new)?;
+        }
         db.copy_to(&new.join("project.db"))?;
         for (name, data) in &before {
             replace(&new.join(name), data)?;
@@ -264,7 +271,7 @@ pub fn recover(manifest: &Path, name: &str) -> Result<PathBuf> {
 }
 
 impl Project {
-    /// Goes back to a snapshot: entries, templates and settings. The present state becomes a
+    /// Goes back to a snapshot: entries, templates, views and settings. The present state becomes a
     /// snapshot first, so this can be taken back the same way.
     pub fn restore(&mut self, name: &str, job: &dyn Job) -> Result<()> {
         if !self.is_writable() {
@@ -287,12 +294,13 @@ impl Project {
         self.db_mut().replace_with(&db, job)?;
         // From here on it isn't cancelled: half of a snapshot is of no use.
         let old = files(&from, &text)?;
-        for p in PARTS {
-            let part = Path::new("templates").join(format!("{p}.html"));
+        let views = view_names(&folder)?.into_iter().chain(view_names(&from)?).collect::<BTreeSet<_>>();
+        let parts = PARTS.into_iter().map(|p| Path::new("templates").join(format!("{p}.html"))).chain(views.into_iter().map(|v| Path::new("views").join(v)));
+        for part in parts {
             let to = folder.join(&part);
             match old.iter().find(|f| f.0 == part) {
                 Some((_, data)) => {
-                    std::fs::create_dir_all(folder.join("templates")).at(&to)?;
+                    std::fs::create_dir_all(to.parent().unwrap_or(&folder)).at(&to)?;
                     replace(&to, data)?;
                 }
                 None if to.exists() => std::fs::remove_file(&to).at(&to)?,

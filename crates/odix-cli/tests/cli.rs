@@ -1029,6 +1029,23 @@ fn json_entries() {
     assert!(fails(&["build", s(&bad), "--format", "json"]).contains("need views"));
     let e = fails(&["build", s(&bad), "--views", s(&data().join("../json/words.views"))]);
     assert!(e.contains("entry \"two\"") && e.contains("line 2, column 2: the field \"a\" is there twice"), "{e}");
+
+    // A project of the same source builds the same entries and views, and its check names what is wrong.
     let p = dir.path().join("project");
-    assert!(fails(&["project", "import", s(&t), s(&p)]).contains("a project can't hold entries in JSON yet"));
+    let out = ok(&["project", "import", s(&t), s(&p)]);
+    assert!(out.contains("views     entry.html, nodes.html, senses.html"), "{out}");
+    let m = std::fs::read_dir(&p).unwrap().flatten().map(|e| e.path()).find(|f| f.extension().is_some_and(|e| e == "odixproj")).unwrap();
+    assert!(ok(&["project", "info", s(&m)]).contains("views      entry.html, nodes.html, senses.html"));
+    ok(&["project", "build", s(&m)]);
+    let built = std::fs::read_dir(p.join("build")).unwrap().flatten().map(|e| e.path()).flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path())).flat_map(|f| if f.is_dir() { std::fs::read_dir(f).unwrap().flatten().map(|e| e.path()).collect() } else { vec![f] }).find(|f| f.extension().is_some_and(|e| e == "odix")).unwrap();
+    assert_eq!(blocks(&built), blocks(&o));
+    assert_eq!(html(&built, "operate"), html(&o, "operate"));
+    std::fs::write(p.join("views/schema.json"), "{\"required\": [\"nothing\"]}").unwrap();
+    // It fails when there are problems, and lists them on the standard output.
+    let check = || String::from_utf8(Command::new(env!("CARGO_BIN_EXE_odix-cli")).args(["project", "check", s(&m)]).output().unwrap().stdout).unwrap();
+    let out = check();
+    assert!(out.contains("12 entries don't fit views/schema.json"), "{out}");
+    std::fs::remove_file(p.join("views/senses.html")).unwrap();
+    let out = check();
+    assert!(out.contains("  views: ") && out.contains("senses.html"), "{out}");
 }

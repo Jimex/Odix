@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use odix_view::{json, Engine, Fields, Limits, Views};
 
 use crate::error::{corrupt, Result};
-use crate::format::{ContentType, Meta};
+use crate::format::{ContentType, JsonMeta, Meta};
 use crate::{text, varint, Error};
 
 pub type Styles = HashMap<u32, (String, String)>;
@@ -179,12 +179,17 @@ pub struct Renderer {
 impl Renderer {
     /// `views` are needed for JSON only.
     pub fn new(meta: &Meta, views: Option<&Views>, limits: Limits) -> Result<Renderer> {
-        let json = match (meta.content, &meta.json, views) {
+        Renderer::of(meta.content, &meta.compact_styles, meta.json.as_ref(), views, limits)
+    }
+
+    /// The same without a file, for an editor.
+    pub fn of(content: ContentType, styles: &BTreeMap<String, [String; 2]>, json: Option<&JsonMeta>, views: Option<&Views>, limits: Limits) -> Result<Renderer> {
+        let json = match (content, json, views) {
             (ContentType::Json, Some(j), Some(v)) => Some((Engine::new(v, limits)?, j.fields()?)),
             (ContentType::Json, ..) => return corrupt("entries in JSON need META json and views"),
             _ => None,
         };
-        Ok(Renderer { content: meta.content, styles: styles_from_meta(&meta.compact_styles), json })
+        Ok(Renderer { content, styles: styles_from_meta(styles), json })
     }
 
     /// The HTML of a stored body. Only JSON can fail.
@@ -212,14 +217,18 @@ impl Renderer {
     /// views make HTML of it. Marks in `used` the pointers that name something in it. Nothing to
     /// check in the other content types.
     pub fn check(&self, headword: &str, body: &str, used: &mut [bool]) -> Result<()> {
-        let Some((engine, fields)) = &self.json else { return Ok(()) };
+        self.checked_html(headword, body, used).map(drop)
+    }
+
+    /// [`Renderer::check`] that also gives the HTML it made, which is empty for the other types.
+    pub fn checked_html(&self, headword: &str, body: &str, used: &mut [bool]) -> Result<String> {
+        let Some((engine, fields)) = &self.json else { return Ok(String::new()) };
         let entry = json::parse(body)?;
         if !json::is_compact(body) {
             return Err(odix_view::Error::NotNormal.into());
         }
         fields.check(&entry, used)?;
-        engine.html_of(headword, entry)?;
-        Ok(())
+        Ok(engine.html_of(headword, entry)?)
     }
 
     /// The fields that mean something in JSON.

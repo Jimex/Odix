@@ -83,7 +83,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli project update <x.odixproj> <x.mdx, x.odix or source.txt…> (--newer[=import] \| --other)` | Imports a newer version of a project's source, or another dictionary, into the project, with its media unless `--no-media` is given. What you changed or deleted stays. `--dry-run` only shows what would change, `--json` prints all of it. `--conflicts take` or `beside` and `--gone delete` change what is done, and `--review` marks the entries. |
 | `odix-cli project update <x.odixproj> <edits.jsonl… or own.odix>` | Imports changes to the project's own dictionary: [patches](#patches-for-odix-cli-merge), or a built file into which edits were merged. The options are the same. |
 | `odix-cli project build <x.odixproj> [--profile name] [-o folder]` | Builds a project into a new folder `build/<profile>/<number>`, or into the folder given with `-o`, which must not exist yet. Media that haven't changed since an earlier build aren't packed again. `--no-media` makes only the `.odix` file. `--minify` leaves out white space and comments that don't show; it changes the entries' `base_hash`, so edits that readers made on a build without it no longer fit. |
-| `odix-cli project check <x.odixproj>` | Reports redirects that lead nowhere or in circles, media that are linked but missing, shared libraries that can't be used, and headwords no lookup can find. Links to words without an entry, and redirects to a place that isn't in their entry, are mentioned too. |
+| `odix-cli project check <x.odixproj>` | Reports redirects that lead nowhere or in circles, media that are linked but missing, shared libraries that can't be used, headwords no lookup can find, and in a dictionary in JSON the entries and views that are wrong and the entries that don't fit `views/schema.json`, a JSON Schema. Links to words without an entry, and redirects to a place that isn't in their entry, are mentioned too. |
 | `odix-cli project info <x.odixproj> [--json]` | A project's settings, its counts, where it came from, and the paths of its libraries and newest builds. |
 | `odix-cli solution build <x.odixsln> [--profile name]` | Builds the projects of a Solution one after another, each as `project build` does. Fails when one of them was not built. |
 | `odix-cli info <x.odix> [--json]` | Header, META, templates, views, sections and the resource ZIPs (present, UUID matching). Also the user data items. |
@@ -186,7 +186,7 @@ The views go in a folder `<source name>.views` beside it, or in one given with `
 }
 ```
 
-`build` renders every entry. If some are wrong, it names the first 20 and writes nothing. `export` writes the entries, the settings and the views back, and `build` makes the same dictionary of them. `merge` takes changes in JSON too, see [below](#patches-for-odix-cli-merge). Dictionary projects can't hold JSON yet, and versions of `odix-cli` and the apps from before it refuse such a file.
+`build` renders every entry. If some are wrong, it names the first 20 and writes nothing. `export` writes the entries, the settings and the views back, and `build` makes the same dictionary of them. `merge` takes changes in JSON too, see [below](#patches-for-odix-cli-merge). [Dictionary projects](#dictionary-projects) can hold JSON as well, with the views in their folder `views`. Versions of `odix-cli` and the apps from before JSON refuse such a file.
 
 ### Dictionary projects
 

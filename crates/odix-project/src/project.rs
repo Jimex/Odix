@@ -4,15 +4,17 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use odix_core::render::Templates;
+use odix_core::view::Views;
 use odix_core::ContentType;
 use odix_tools::job::{Job, NoJob};
 use odix_tools::templates::{self, PARTS};
+use odix_tools::views;
 
-use crate::build::templates_of;
+use crate::build::{read_views, templates_of};
 use crate::db::Database;
 use crate::error::{At, Error, Result};
 use crate::file::{replace, Document};
-use crate::manifest::{Manifest, ManifestFile, EXTENSION};
+use crate::manifest::{is_file_name, Manifest, ManifestFile, EXTENSION};
 use crate::snapshot;
 use crate::text::BodyRules;
 
@@ -198,6 +200,44 @@ impl Project {
         Ok(new.into())
     }
 
+    /// The views as the author wrote them, with `schema.json` when there is one.
+    pub fn views(&self) -> Result<Views> {
+        read_views(&self.folder)
+    }
+
+    /// Saves one file of the views, unless it no longer holds `old`, as [`Project::views`] gave it;
+    /// empty for one that doesn't exist yet. An empty text removes the file. Returns the text as it
+    /// is read from now on.
+    pub fn save_view(&self, name: &str, old: &str, new: &str) -> Result<String> {
+        if !self.is_writable() {
+            return Err(Error::ReadOnly);
+        }
+        if !views::is_view(name) || !is_file_name(name) {
+            return Err(Error::Invalid(format!("{name:?} can't be a view: its name must end in .html and have only letters, digits, - and _ before that")));
+        }
+        let now = self.views()?;
+        // Windows and macOS would write both into one file.
+        if let Some(other) = now.0.keys().find(|n| *n != name && n.eq_ignore_ascii_case(name)) {
+            return Err(Error::Invalid(format!("there already is a view {other:?}")));
+        }
+        let dir = self.folder.join("views");
+        let path = dir.join(name);
+        if now.0.get(name).map_or("", String::as_str) != old {
+            return Err(Error::ChangedOnDisk(path));
+        }
+        let new = new.replace("\r\n", "\n");
+        let new = new.trim_end_matches(['\r', '\n']);
+        if new.is_empty() {
+            if path.exists() {
+                std::fs::remove_file(&path).at(&path)?;
+            }
+        } else {
+            std::fs::create_dir_all(&dir).at(&dir)?;
+            replace(&path, format!("{new}\n").as_bytes())?;
+        }
+        Ok(new.into())
+    }
+
     pub fn is_writable(&self) -> bool {
         self.lock.is_some()
     }
@@ -239,7 +279,7 @@ pub(crate) fn in_new_folder<T>(folder: &Path, fill: impl FnOnce(&Path) -> Result
     std::fs::create_dir_all(&folder).at(&folder)?;
     fill(&folder).inspect_err(|_| {
         // The folder was empty, so all that is in these was made here.
-        for d in ["data", "templates", "resources", "packages", "user", ".work"] {
+        for d in ["data", "templates", "views", "resources", "packages", "user", ".work"] {
             let _ = std::fs::remove_dir_all(folder.join(d));
         }
         if !existed {

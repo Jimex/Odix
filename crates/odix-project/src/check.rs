@@ -5,17 +5,22 @@ use std::path::Path;
 
 use odix_core::render::{expand_compact, styles_from_meta};
 use odix_core::resource::resource_path;
-use odix_core::{ContentType, Templates};
+use odix_core::format::JsonMeta;
+use odix_core::view::engine::{entry_link, SCHEMA};
+use odix_core::view::{json, Fields, Views};
+use odix_core::{ContentType, Renderer, Templates};
 use odix_tools::convert::{resolve_links, Link, Source};
 use odix_tools::job::{Job, Meter, Phase};
 use odix_tools::{anchors, links, templates};
+use jsonschema::Validator;
+use rayon::prelude::*;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::build::templates_of;
+use crate::build::{read_views, templates_of};
 use crate::bulk::{entry_links, link_words};
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::manifest::{Manifest, ManifestFile, ResourceKind};
+use crate::manifest::{Dictionary, Manifest, ManifestFile, ResourceKind};
 use crate::media;
 use crate::source::ProjectSource;
 use crate::text::BodyRules;
@@ -56,6 +61,13 @@ pub struct Remarks {
     pub no_media: bool,
 }
 
+/// An entry in JSON that a build refuses, or that doesn't fit the project's schema.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrongEntry {
+    pub headword: String,
+    pub problem: String,
+}
+
 #[derive(Debug, Default)]
 pub struct Check {
     pub entries: usize,
@@ -68,7 +80,16 @@ pub struct Check {
     pub without_key: (usize, usize),
     /// Headwords and redirect keys with a line break or another control character.
     pub control_characters: Vec<String>,
-    /// By path. Only HTML is searched for links.
+    /// What is wrong with the views, for entries in JSON, and with `views/schema.json`.
+    pub view_problems: Vec<String>,
+    /// Entries that aren't JSON as the format wants it, or that the views can't show. A build
+    /// refuses them.
+    pub wrong_entries: Vec<WrongEntry>,
+    /// Entries that don't fit `views/schema.json`, with the first thing that doesn't. They can be built.
+    pub against_schema: Vec<WrongEntry>,
+    /// Pointers of the manifest's `json` that name nothing in any entry, each with its list. Not a problem.
+    pub unused_fields: Vec<String>,
+    /// By path. Only HTML is searched for links; for JSON it is the HTML that the views make.
     pub missing_media: Vec<MissingMedia>,
     /// Media sources of the manifest that don't exist. `resources` may be missing, because Git
     /// doesn't keep an empty folder.
@@ -89,7 +110,7 @@ pub struct Check {
 
 impl Check {
     pub fn problems(&self) -> usize {
-        self.nowhere.len() + self.circles.len() + self.without_key.0 + self.without_key.1 + self.control_characters.len() + self.missing_media.len() + self.missing_sources.len() + self.library_problems.len()
+        self.nowhere.len() + self.circles.len() + self.without_key.0 + self.without_key.1 + self.control_characters.len() + self.view_problems.len() + self.wrong_entries.len() + self.against_schema.len() + self.missing_media.len() + self.missing_sources.len() + self.library_problems.len()
     }
 }
 
@@ -119,7 +140,7 @@ pub fn check_with(manifest: &Path, opts: &CheckOptions, job: &dyn Job) -> Result
     let stale = db.is_stale()?;
     let media = MediaNames::read(folder, m)?;
     let templates = templates_of(folder, &db)?;
-    run(m, &ProjectSource::new(db, m, false)?, &templates, media, stale, opts, job)
+    run(m, &ProjectSource::new(db, m, false)?, &templates, &read_views(folder)?, media, stale, opts, job)
 }
 
 /// The names of a project's media, and what is wrong with where they come from.
@@ -160,7 +181,8 @@ impl MediaNames {
 }
 
 /// Checks what was read from a project.
-pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, media: MediaNames, stale: bool, opts: &CheckOptions, job: &dyn Job) -> Result<Check> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, views: &Views, media: MediaNames, stale: bool, opts: &CheckOptions, job: &dyn Job) -> Result<Check> {
     let (d, rules) = (&m.dictionary, m.dictionary.key_rules());
     let mut out = Check { stale, missing_sources: media.missing_sources, library_problems: media.library_problems, ..Default::default() };
     let names = media.names;
@@ -183,7 +205,7 @@ pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, media: 
 
     let mut missing: BTreeMap<String, MissingMedia> = BTreeMap::new();
     let mut dead: BTreeMap<String, DeadLink> = BTreeMap::new();
-    let html = matches!(d.content, ContentType::Html | ContentType::HtmlCompact);
+    let html = matches!(d.content, ContentType::Html | ContentType::HtmlCompact | ContentType::Json);
     if html || d.content == ContentType::Markdown {
         let lost: HashSet<usize> = found.nowhere.iter().chain(&found.loops).copied().collect();
         let known: HashSet<String> = (0..src.len()).filter(|i| !lost.contains(i)).map(|i| rules.normalize(src.key(i))).collect();
@@ -220,8 +242,7 @@ pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, media: 
         let mut lost: BTreeSet<usize> = places.values().flatten().map(|p| p.0).collect();
         let styles = styles_from_meta(&d.compact_styles);
         let mut meter = Meter::new(job, Phase::Read, Some(out.entries as u64))?;
-        src.for_each_text(&mut |i, text| {
-            meter.add(1)?;
+        let mut look = |i: usize, text: &str| {
             if let Some(p) = places.get(&i) {
                 let whole = format!("{}{text}{}", shared.entry_header, shared.entry_footer);
                 let whole = if styles.is_empty() { whole } else { expand_compact(&whole, &styles) };
@@ -230,13 +251,144 @@ pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, media: 
                     lost.remove(redirect);
                 }
             }
-            search(&text, &|| src.key(i).to_owned());
-            Ok(())
-        })?;
+            search(text, &|| src.key(i).to_owned());
+        };
+        match d.json_meta() {
+            None => src.for_each_text(&mut |i, text| {
+                meter.add(1)?;
+                look(i, &text);
+                Ok(())
+            })?,
+            Some(j) => {
+                let mut c = JsonCheck::new(d, j, views)?;
+                let mut batch = Vec::with_capacity(BATCH);
+                src.for_each_text(&mut |i, text| {
+                    meter.add(1)?;
+                    batch.push((i, text));
+                    if batch.len() == BATCH {
+                        c.look(src, std::mem::take(&mut batch), &mut look);
+                    }
+                    Ok(())
+                })?;
+                c.look(src, batch, &mut look);
+                c.finish(&mut out);
+            }
+        }
         meter.finish();
         out.missing_anchors = lost.iter().map(name).collect();
     }
     out.dead_links = dead.into_values().collect();
     out.missing_media = missing.into_values().collect();
     Ok(out)
+}
+
+/// Entries in JSON looked at together, on all processors.
+const BATCH: usize = 2048;
+
+/// What a check does with entries in JSON: everything a build refuses, and the author's schema.
+struct JsonCheck {
+    fields: Fields,
+    /// `None` when the views are wrong; then the entries are only read.
+    renderer: Option<Renderer>,
+    schema: Option<Validator>,
+    view_problems: Vec<String>,
+    used: Vec<bool>,
+    wrong: Vec<WrongEntry>,
+    against_schema: Vec<WrongEntry>,
+}
+
+/// What was found out about an entry.
+struct Looked {
+    html: std::result::Result<String, String>,
+    against_schema: Option<String>,
+    used: Vec<bool>,
+    /// Links to the words it names, where its HTML doesn't have them.
+    words: Vec<String>,
+}
+
+impl JsonCheck {
+    fn new(d: &Dictionary, json: &JsonMeta, views: &Views) -> Result<JsonCheck> {
+        let mut view_problems = Vec::new();
+        let renderer = match d.renderer(views) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                view_problems.push(e.to_string());
+                None
+            }
+        };
+        let schema = match views.0.get(SCHEMA).map(|s| schema(s)) {
+            Some(Err(e)) => {
+                view_problems.push(format!("{SCHEMA}: {e}"));
+                None
+            }
+            s => s.and_then(|s| s.ok()),
+        };
+        let fields = json.fields().map_err(anyhow::Error::from)?;
+        Ok(JsonCheck { used: vec![false; fields.len()], fields, renderer, schema, view_problems, wrong: Vec::new(), against_schema: Vec::new() })
+    }
+
+    fn look(&mut self, src: &ProjectSource, batch: Vec<(usize, String)>, f: &mut dyn FnMut(usize, &str)) {
+        let done: Vec<(usize, Looked)> = batch.into_par_iter().map(|(i, text)| (i, self.entry(src.key(i), &text))).collect();
+        for (i, l) in done {
+            let wrong = |problem| WrongEntry { headword: src.key(i).to_owned(), problem };
+            self.against_schema.extend(l.against_schema.map(wrong));
+            self.used.iter_mut().zip(l.used).for_each(|(a, b)| *a |= b);
+            let mut html = match l.html {
+                Ok(h) => h,
+                Err(e) => {
+                    self.wrong.push(wrong(e));
+                    continue;
+                }
+            };
+            // Words that the views make no link of are looked for like the links they stand for.
+            l.words.iter().for_each(|w| html.push_str(&format!("<a href=\"{}\"></a>", w.replace('&', "&amp;"))));
+            f(i, &html);
+        }
+    }
+
+    fn entry(&self, headword: &str, text: &str) -> Looked {
+        let mut used = vec![false; self.fields.len()];
+        let html = match &self.renderer {
+            Some(r) => r.checked_html(headword, text, &mut used).map_err(|e| e.to_string()),
+            None => json::parse(text).and_then(|e| self.fields.check(&e, &mut used)).map(|_| String::new()).map_err(|e| e.to_string()),
+        };
+        let mut words = Vec::new();
+        let mut against_schema = None;
+        if let (Ok(_), Ok(entry)) = (&html, json::parse(text)) {
+            self.fields.strings(&entry, &mut |s, u, _| words.extend(u.word.then(|| s.to_owned())));
+            against_schema = self.schema.as_ref().and_then(|s| misfit(s, text));
+        }
+        if !words.is_empty() {
+            let linked: HashSet<String> = entry_links(html.as_deref().unwrap_or("")).into_iter().collect();
+            words.retain_mut(|w| {
+                *w = entry_link(w);
+                !linked.contains(&w["entry://".len()..])
+            });
+        }
+        Looked { html, against_schema, used, words }
+    }
+
+    fn finish(self, out: &mut Check) {
+        out.unused_fields = self.used.iter().enumerate().filter(|u| !u.1).map(|(i, _)| self.fields.name(i)).map(|(list, p)| format!("{list}: {p}")).collect();
+        (out.view_problems, out.wrong_entries, out.against_schema) = (self.view_problems, self.wrong, self.against_schema);
+    }
+}
+
+/// Reads a JSON Schema. It can't refer to other files or addresses: a project from a stranger must
+/// not make this computer read or fetch them.
+fn schema(text: &str) -> std::result::Result<Validator, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    jsonschema::validator_for(&v).map_err(|e| e.to_string())
+}
+
+/// The first thing in an entry that doesn't fit, and where it is.
+fn misfit(s: &Validator, text: &str) -> Option<String> {
+    // Only to look at it: the numbers of this copy may have lost digits.
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let e = s.iter_errors(&v).next()?;
+    let (at, mut what) = (e.instance_path().to_string(), e.to_string());
+    if what.chars().count() > 300 {
+        what = what.chars().take(300).chain(['…']).collect();
+    }
+    Some(if at.is_empty() { what } else { format!("{at}: {what}") })
 }

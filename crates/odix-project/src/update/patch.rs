@@ -1,4 +1,4 @@
-//! JSON Lines patches, which DictTango exports: the changes are made to a list of the project's
+//! JSON Lines patches, which DictTango exports, for entries in HTML or JSON: the changes are made to a list of the project's
 //! entries, as `odix-cli merge` makes them to a built file, and the result is compared.
 
 use std::cell::OnceCell;
@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use odix_core::render::{expand_compact, has_marker, styles_from_meta, Styles, Templates};
+use odix_core::view::{json, Views};
 use odix_core::{ContentType, NormProfile};
 use odix_tools::convert::{head_tags, page_head_keys, prepare, Options, Record, Report, Source};
 use odix_tools::job::{check, Job};
@@ -162,11 +163,15 @@ impl<'a> Model<'a> {
     /// Whether this `base_hash` is of the entry's text in a file that was built without white space and
     /// comments that don't show. The text of a deleted entry is gone.
     fn is_minified(&self, e: u32, base: &str) -> Result<bool> {
-        if self.styles.is_some() || self.entries[e as usize].deleted {
+        if self.styles.is_some() || self.is_json() || self.entries[e as usize].deleted {
             return Ok(false);
         }
         let rules = self.p.db().rules();
         Ok(parse_hash(base) == Some(rules.hash(&layout::minify(&rules.built_text(&self.mine(e)?)))))
+    }
+
+    fn is_json(&self) -> bool {
+        self.p.db().rules().is_json()
     }
 
     fn is_live(&self, at: At) -> bool {
@@ -303,6 +308,9 @@ impl<'a> Model<'a> {
     /// The texts it may be meant as, the most likely one first, if it was made after at least so many
     /// moves.
     fn all_fits(&self, html: &str, moves: usize) -> Vec<String> {
+        if self.is_json() {
+            return vec![html.to_owned()];
+        }
         let body = links::rewrite(html.trim_end()).into_owned();
         let tags = head_tags(&body);
         self.cuts.iter().filter(|c| c.from >= moves).map(|c| c.cut(body.clone(), &tags)).filter(|c| !c.1).map(|c| c.0).collect()
@@ -311,7 +319,7 @@ impl<'a> Model<'a> {
     /// The same for the text a change gives an entry, whose hash says what it was made on; and whether
     /// it lacks markup that is around every entry now.
     fn text_for(&self, at: At, html: &str, base: Option<&str>) -> Result<(String, bool)> {
-        if let (At::Entry(e), Some(h), None) = (at, base.and_then(parse_hash), &self.styles) {
+        if let (At::Entry(e), Some(h), None, false) = (at, base.and_then(parse_hash), &self.styles, self.is_json()) {
             match self.entries[e as usize].stages_of(h, self.moves) {
                 Some((least, most)) if most == self.moves.len() => return Ok((self.all_fits(html, least).swap_remove(0), false)),
                 Some((least, most)) => {
@@ -349,10 +357,17 @@ impl<'a> Model<'a> {
 
     fn apply(&mut self, c: &Change) -> Result<()> {
         match c {
-            Change::Replace { headword, text: Text::Json(_), .. } | Change::Add { headword, text: Text::Json(_) } => {
+            Change::Replace { headword, text: Text::Json(_), .. } | Change::Add { headword, text: Text::Json(_) } if !self.is_json() => {
                 return Err(Error::Invalid(format!("the patch has JSON for {headword:?}, but the project's entries are HTML")));
             }
-            Change::Replace { headword, text: Text::Html(html), index, base_hash } => {
+            Change::Replace { headword, text: Text::Html(_), .. } | Change::Add { headword, text: Text::Html(_) } | Change::NoteBefore { headword, .. } | Change::NoteAfter { headword, .. } if self.is_json() => {
+                return Err(Error::Invalid(format!("the patch has HTML for {headword:?}, but the project's entries are JSON")));
+            }
+            Change::Replace { headword, text: Text::Json(j), .. } | Change::Add { headword, text: Text::Json(j) } if json::parse(j).is_err() => {
+                let why = json::parse(j).map_or_else(|e| e.to_string(), |_| String::new());
+                return Err(Error::Invalid(format!("the patch has an entry {headword:?} that isn't right: {why}")));
+            }
+            Change::Replace { headword, text: Text::Html(html) | Text::Json(html), index, base_hash } => {
                 let (base, marker) = (base_hash.as_deref(), self.marks(html));
                 match self.targets("replace", headword, *index, base, Want::Text(html))? {
                     Some(Found::At(v)) => for Hit { at, doubt, .. } in v {
@@ -367,7 +382,7 @@ impl<'a> Model<'a> {
                     None => {}
                 }
             }
-            Change::Add { headword, text: Text::Html(html) } => {
+            Change::Add { headword, text: Text::Html(html) | Text::Json(html) } => {
                 let text = self.text(html);
                 self.add(headword, text);
             }
@@ -533,8 +548,8 @@ fn cuts(p: &Project, moves: &[Move]) -> Result<Vec<Cutter>> {
 
 pub(super) fn compare(p: &Project, files: &[PathBuf], job: &dyn Job) -> Result<Comparison> {
     let (db, d) = (p.db(), &p.manifest().dictionary);
-    if !matches!(d.content, ContentType::Html | ContentType::HtmlCompact) {
-        return Err(Error::Invalid(format!("a patch holds HTML, but the project's entries are {}", content_name(d.content))));
+    if !matches!(d.content, ContentType::Html | ContentType::HtmlCompact | ContentType::Json) {
+        return Err(Error::Invalid(format!("a patch holds HTML or JSON, but the project's entries are {}", content_name(d.content))));
     }
     let hashed = files.iter().map(|f| hash_file(f, job)).collect::<Result<Vec<_>>>()?;
     let imported_before = db.import_of(&hashed)?;
@@ -576,7 +591,7 @@ pub(super) fn compare(p: &Project, files: &[PathBuf], job: &dyn Job) -> Result<C
     let words: HashMap<String, (Vec<u32>, Vec<u32>)> = texts.of.iter().map(|(k, _)| (k.clone(), (m.live.get(k.as_str()).cloned().unwrap_or_default(), m.deleted.get(k.as_str()).cloned().unwrap_or_default()))).collect();
     drop(m);
 
-    let o = Options { given_templates: Some(Templates::default()), ..Default::default() };
+    let o = Options { given_templates: Some(Templates::default()), json: d.json_meta().map(|j| (j.clone(), Views::default())), ..Default::default() };
     let prepared = prepare(&texts, &o, &temporary_file(p.folder())?, &mut Report::default(), job)?;
     let note = serde_json::json!({ "files": hashed.iter().map(|f| &f.name).collect::<Vec<_>>() });
     let source = SourceTexts { earlier: Vec::new(), hashes: texts.of.iter().map(|(_, t)| db.rules().hash(t)).collect(), cut: Cutter { bare: true, tags: Some(Default::default()), ..Default::default() }, prepared, keys: texts.of.iter().map(|(k, _)| k.as_str().into()).collect() };

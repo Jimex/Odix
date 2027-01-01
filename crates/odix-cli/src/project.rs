@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Result};
 
+use odix_core::ContentType;
 use odix_project::build::{build, current, BuildOptions, Built, Generation};
-use odix_project::check::{check_with, CheckOptions};
+use odix_project::check::{check_with, CheckOptions, WrongEntry};
 use odix_project::import::{import, ImportOptions};
 use odix_project::library::LibraryFile;
 use odix_project::manifest::ResourceKind;
@@ -54,8 +55,8 @@ enum Command {
 
 #[derive(clap::Args)]
 struct ImportArgs {
-    /// One .mdx file, or source text files, read in order. The settings, templates and user data
-    /// `odix-cli export` writes beside the first text are used too.
+    /// One .mdx file, or source text files, read in order. The settings, templates, views and user
+    /// data `odix-cli export` writes beside the first text are used too.
     #[arg(required = true, num_args = 1..)]
     sources: Vec<PathBuf>,
     /// The project's folder: a new or an empty one.
@@ -67,7 +68,8 @@ struct ImportArgs {
     #[arg(long)]
     no_templates: bool,
     /// Lay the entries' HTML out in indented lines. Newer versions of the source are laid out the
-    /// same way when they are compared.
+    /// same way when they are compared. Entries in JSON always are, since that changes nothing in
+    /// the built file.
     #[arg(long)]
     format: bool,
     /// What to do with the anchor of a redirect like @@@LINK=word#anchor, which leads to a place in
@@ -168,6 +170,9 @@ fn run_import(a: ImportArgs) -> Result<()> {
         println!("  used      {}", f.display());
     }
     println!("  templates {}", if r.templates.is_empty() { "(none)".into() } else { r.templates.join(", ") });
+    if !r.views.is_empty() {
+        println!("  views     {}", r.views.join(", "));
+    }
     match &r.media {
         Some(m) => println!("  media     {} files, {}", m.members, mb(m.zip_bytes)),
         None => println!("  media     (none)"),
@@ -380,6 +385,12 @@ fn run_check(project: PathBuf) -> Result<()> {
     println!("{}: {} entries, {} redirects", project.display(), c.entries, c.redirects);
     list("redirects lead nowhere", &c.nowhere);
     list("redirects only lead to each other", &c.circles);
+    for p in &c.view_problems {
+        println!("  views: {p}");
+    }
+    let entries = |v: &[WrongEntry]| v.iter().map(|w| format!("{}: {}", w.headword, w.problem)).collect::<Vec<_>>();
+    list("entries are wrong, and no build takes them", &entries(&c.wrong_entries));
+    list("entries don't fit views/schema.json", &entries(&c.against_schema));
     if !c.missing_media.is_empty() {
         println!("  {} linked media files are missing:", c.missing_media.len());
         for m in c.missing_media.iter().take(20) {
@@ -397,6 +408,9 @@ fn run_check(project: PathBuf) -> Result<()> {
     }
     for k in c.control_characters.iter().take(20) {
         println!("  {k:?} contains a line break or another control character");
+    }
+    for f in &c.unused_fields {
+        println!("  note: nothing in any entry is what the settings have in {f}");
     }
     if !c.dead_links.is_empty() {
         println!("  note: {} linked words have no entry:", c.dead_links.len());
@@ -447,6 +461,10 @@ fn run_info(project: PathBuf, json: bool) -> Result<()> {
     println!("  entries    {entries}, {redirects} redirects");
     println!("  modified   {}", if modified.is_empty() { "(not since it was made)" } else { &modified });
     println!("  content    {:?}; keys ignore {}, case folding {:?}", d.content, odix_core::normalize::describe_chars(&d.strip_chars), d.casefold);
+    if d.content == ContentType::Json {
+        let v = p.views()?.0.into_keys().collect::<Vec<_>>();
+        println!("  views      {}", if v.is_empty() { "(none)".into() } else { v.join(", ") });
+    }
     println!("  project    {}", m.project_id);
     println!("  dictionary {}", d.uuid);
     for i in &imports {

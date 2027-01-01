@@ -54,8 +54,10 @@ fn same_as_convert(dir: &Path, sources: &[PathBuf], src: &dyn Source, expand_com
     assert_eq!(ours.report.dangling_redirects, theirs.dangling_redirects, "{what}");
     let (x, y) = (Odix::open(&ours.generation.odix).unwrap(), Odix::open(&theirs.odix_path).unwrap());
     let mut meta = serde_json::to_value(&x.meta).unwrap();
+    let mut wanted = serde_json::to_value(&y.meta).unwrap();
     assert_eq!(meta["source"].as_object_mut().unwrap().remove("templates").unwrap(), "given", "{what}");
-    assert_eq!(meta, serde_json::to_value(&y.meta).unwrap(), "{what}");
+    assert_eq!(wanted["source"].as_object_mut().unwrap().remove("templates").is_some(), o.given_templates.is_some(), "{what}");
+    assert_eq!(meta, wanted, "{what}");
     assert_eq!((x.uuid(), x.sections.len(), x.header.entry_count, x.header.key_count, x.header.flags), (y.uuid(), y.sections.len(), y.header.entry_count, y.header.key_count, y.header.flags));
     let (a, b) = (std::fs::read(&ours.generation.odix).unwrap(), std::fs::read(&theirs.odix_path).unwrap());
     for (s, t) in x.sections.iter().zip(&y.sections) {
@@ -77,6 +79,33 @@ fn an_imported_mdx_builds_as_convert_makes_it() {
         let src = MdxSource::open(p).unwrap();
         let o = Options { casefold: source_casefold(src.header()), ..Default::default() };
         same_as_convert(&dir.join(n.to_string()), std::slice::from_ref(p), &src, false, o);
+    }
+}
+
+#[test]
+fn imported_json_builds_as_convert_makes_it() {
+    let dir = Dir::new();
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../odix-tools/tests/json");
+    for templates in [true, false] {
+        let d = dir.join(templates.to_string());
+        let text = std::fs::read_to_string(data.join("words.txt")).unwrap();
+        // The order of fields, the characters of numbers and escapes have to stay.
+        write(&d, &[("s/w.txt", &format!("{text}\nodd\n{{ \"z\": 1.10, \"a\" : [1e400, -0, \"\\u00e9 \\/\"],\n\n \"note\":\"<x-y a=1 b='2'>n</x-y>\" }}\n</>\n"))]);
+        std::fs::copy(data.join("words.meta.json"), d.join("s/w.meta.json")).unwrap();
+        for folder in if templates { &["views", "templates"][..] } else { &["views"] } {
+            std::fs::create_dir(d.join(format!("s/w.{folder}"))).unwrap();
+            for f in std::fs::read_dir(data.join(format!("words.{folder}"))).unwrap() {
+                let f = f.unwrap();
+                std::fs::copy(f.path(), d.join(format!("s/w.{folder}")).join(f.file_name())).unwrap();
+            }
+        }
+        let s = SourceMeta::read(&d.join("s/w.meta.json")).unwrap();
+        let sources = [d.join("s/w.txt")];
+        let src = TextSource::open(&sources, s.to_header()).unwrap();
+        let views = odix_tools::views::read_dir(&d.join("s/w.views")).unwrap();
+        let given_templates = if templates { Some(odix_tools::templates::read_dir(&d.join("s/w.templates")).unwrap()) } else { None };
+        let o = Options { casefold: s.casefold, strip_chars: s.strip_chars, custom: s.custom, json: Some((s.json.unwrap(), views)), given_templates, ..Default::default() };
+        same_as_convert(&d, &sources, &src, false, o);
     }
 }
 

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use odix_core::view::{json, Fields, Views};
 use odix_core::NormProfile;
 use odix_tools::job::Job;
 use odix_tools::{links, templates};
@@ -15,6 +16,7 @@ use uuid::Uuid;
 use crate::db::{Changes, Edit, Target};
 use crate::error::{Error, Result};
 use crate::project::Project;
+use crate::text::BodyRules;
 
 /// What to look for, and what to put in its place.
 pub struct Replacer {
@@ -136,17 +138,29 @@ pub struct FoundHeadword {
     pub new: String,
 }
 
-/// The entries whose text replacing would change, in list order. `only` limits the search to some.
-pub fn find_texts(p: &Project, r: &Replacer, only: Option<&HashSet<Uuid>>, job: &dyn Job) -> Result<Vec<Found>> {
-    let rules = p.db().key_rules();
+/// Whether an entry may become this text: one in JSON has to stay JSON. One that isn't right as it is
+/// may become anything, so that replacing can also repair.
+fn fits(rules: &BodyRules, old: &str, new: &str) -> bool {
+    !rules.is_json() || json::parse(new).is_ok() || json::parse(old).is_err()
+}
+
+/// The entries whose text replacing would change, in list order, and how many more there are in
+/// JSON that wouldn't be JSON any more. `only` limits the search to some.
+pub fn find_texts(p: &Project, r: &Replacer, only: Option<&HashSet<Uuid>>, job: &dyn Job) -> Result<(Vec<Found>, usize)> {
+    let (rules, body) = (p.db().key_rules(), p.db().rules());
     let of = |u| only.is_none_or(|o| o.contains(&u));
+    let unfit = AtomicUsize::new(0);
     let mut found = p.db().scan_texts(&of, &|row, text| {
-        let (_, times) = r.apply(text)?;
+        let (new, times) = r.apply(text)?;
+        if !fits(body, text, &new) {
+            unfit.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         let order = (rules.normalize(row.headword()), row.headword().to_owned(), row.seq());
         Some((order, Found { uid: row.uid, headword: row.headword().into(), times, hash: row.hash() }))
     }, job)?;
     found.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(found.into_iter().map(|f| f.1).collect())
+    Ok((found.into_iter().map(|f| f.1).collect(), unfit.into_inner()))
 }
 
 /// The entries whose headword replacing would change, in list order, and how many more there are
@@ -190,7 +204,7 @@ pub struct Renamed {
     pub redirects_dropped: usize,
     /// Old headwords whose links stayed, because something else has them too.
     pub shared: usize,
-    /// Templates with links to an old headword. They are files and weren't changed.
+    /// Templates and views with links to an old headword. They are files and weren't changed.
     pub templates: Vec<String>,
 }
 
@@ -221,7 +235,7 @@ pub fn links_to(p: &Project, word: &str, job: &dyn Job) -> Result<LinksTo> {
     if key.is_empty() {
         return Ok(out);
     }
-    let leads = Leads::new([(word.to_owned(), word.to_owned())], db.key_rules(), db.all_keys()?);
+    let leads = Leads::new([(word.to_owned(), word.to_owned())], db.key_rules(), db.all_keys()?, fields(p)?);
     let mut found = db.scan_texts(&|_| true, &|row, text| Some((leads.count(text)?, leads.rules.normalize(row.headword()), row.headword().to_owned())), job)?;
     found.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
     (out.linking, out.links) = (found.len(), found.iter().map(|f| f.0).sum());
@@ -240,13 +254,14 @@ impl Project {
     /// entries were changed, and how often.
     pub fn replace(&mut self, label: &str, r: &Replacer, found: &[Found], job: &dyn Job) -> Result<(usize, usize)> {
         let these: Vec<_> = found.iter().map(|f| (f.uid, f.hash)).collect();
-        Ok(self.db_mut().bulk(label, |c| c.change_these_texts(&these, &|t| r.apply(t), job))?.0)
+        let rules = self.db().rules().clone();
+        Ok(self.db_mut().bulk(label, |c| c.change_these_texts(&these, &|t| r.apply(t).filter(|n| fits(&rules, t, &n.0)), job))?.0)
     }
 
     /// Gives entries other headwords, each going last under its new one, and changes what leads to
     /// the old ones. All of it is one step.
     pub fn rename(&mut self, label: &str, renames: &[(Uuid, String)], links: Links, job: &dyn Job) -> Result<Renamed> {
-        let rules = self.db().key_rules().clone();
+        let (rules, fields) = (self.db().key_rules().clone(), fields(self)?);
         let ((mut out, leads), _) = self.db_mut().bulk(label, |c| {
             let mut out = Renamed::default();
             // What links meant before anything was renamed.
@@ -277,7 +292,7 @@ impl Project {
                 out.shared = shared.values().filter(|s| **s).count();
                 moved.retain(|(old, _)| !shared[&rules.normalize(old)]);
             }
-            let leads = Leads::new(moved, &rules, known);
+            let leads = Leads::new(moved, &rules, known, fields);
             leads.follow(c, &mut out, job)?;
             Ok((out, leads))
         })?;
@@ -287,20 +302,25 @@ impl Project {
 
     /// Leads the links and redirects to `from` to `to`, for an entry that was renamed before.
     pub fn relink(&mut self, label: &str, from: &str, to: &str, job: &dyn Job) -> Result<Renamed> {
-        let rules = self.db().key_rules().clone();
+        let (rules, fields) = (self.db().key_rules().clone(), fields(self)?);
         if rules.normalize(from).is_empty() || rules.normalize(to).is_empty() {
             return Err(Error::Invalid("nothing can lead to an empty headword".into()));
         }
         let ((mut out, leads), _) = self.db_mut().bulk(label, |c| {
             let mut out = Renamed::default();
             let moved = if rules.normalize(from) == rules.normalize(to) { None } else { Some((from.to_owned(), to.to_owned())) };
-            let leads = Leads::new(moved, &rules, c.all_keys()?);
+            let leads = Leads::new(moved, &rules, c.all_keys()?, fields);
             leads.follow(c, &mut out, job)?;
             Ok((out, leads))
         })?;
         out.templates = leads.templates(self)?;
         Ok(out)
     }
+}
+
+/// What the strings of a project's entries are, when these are JSON.
+fn fields(p: &Project) -> Result<Option<Fields>> {
+    Ok(p.manifest().dictionary.json_meta().map(|j| j.fields()).transpose().map_err(anyhow::Error::from)?)
 }
 
 /// Where links lead from now on.
@@ -310,15 +330,17 @@ struct Leads {
     moved: HashMap<String, Vec<(String, String)>>,
     /// Every key there was.
     known: HashSet<String>,
+    /// For entries in JSON.
+    fields: Option<Fields>,
 }
 
 impl Leads {
-    fn new(moved: impl IntoIterator<Item = (String, String)>, rules: &NormProfile, known: HashSet<String>) -> Leads {
+    fn new(moved: impl IntoIterator<Item = (String, String)>, rules: &NormProfile, known: HashSet<String>, fields: Option<Fields>) -> Leads {
         let mut by_key: HashMap<String, Vec<(String, String)>> = HashMap::new();
         for (old, new) in moved {
             by_key.entry(rules.normalize(&old)).or_default().push((old, new));
         }
-        Leads { rules: rules.clone(), moved: by_key, known }
+        Leads { rules: rules.clone(), moved: by_key, known, fields }
     }
 
     /// The new headword for `word`. When entries with one key went to different ones, the one that
@@ -352,8 +374,36 @@ impl Leads {
         Ok(())
     }
 
-    /// The text with all links that have to lead elsewhere, and how many there were.
+    /// An entry with all links that have to lead elsewhere, and how many there were. In JSON these are
+    /// the strings that name an entry, and the links in those that are HTML.
     fn change(&self, text: &str) -> Option<(String, usize)> {
+        let Some(fields) = &self.fields else { return self.change_html(text) };
+        let mut n = 0;
+        let new = fields.map_strings(text, &mut |s, u| {
+            let (new, times) = if u.word {
+                (self.word(s)?, 1)
+            } else if u.markup {
+                self.change_html(s)?
+            } else {
+                return None;
+            };
+            n += times;
+            Some(new)
+        });
+        // What isn't JSON has nothing to follow.
+        Some((new.ok()??, n))
+    }
+
+    /// What takes the place of a string that names an entry, perhaps with `#anchor`, if that was
+    /// renamed. Nothing in it is encoded.
+    fn word(&self, s: &str) -> Option<String> {
+        let ends = std::iter::once(s.len()).chain(s.rmatch_indices('#').map(|(at, _)| at));
+        let end = ends.into_iter().find(|&e| self.known.contains(&self.rules.normalize(&s[..e])) || self.to(&s[..e]).is_some())?;
+        Some(format!("{}{}", self.to(&s[..end])?, &s[end..]))
+    }
+
+    /// The same for HTML, Markdown, and the templates.
+    fn change_html(&self, text: &str) -> Option<(String, usize)> {
         if !has_links(text) {
             return None;
         }
@@ -375,8 +425,9 @@ impl Leads {
         if self.moved.is_empty() {
             return Ok(Vec::new());
         }
-        let shared = p.templates()?;
-        Ok(templates::PARTS.into_iter().filter(|t| self.count(templates::part(&shared, t)).is_some()).map(str::to_owned).collect())
+        let (shared, views) = (p.templates()?, if self.fields.is_some() { p.views()? } else { Views::default() });
+        let parts = templates::PARTS.into_iter().map(|t| (t, templates::part(&shared, t).as_str())).chain(views.0.iter().map(|(n, t)| (n.as_str(), t.as_str())));
+        Ok(parts.filter(|(_, text)| self.change_html(text).is_some()).map(|(name, _)| name.to_owned()).collect())
     }
 
     /// The link that takes the place of `url`, if it is one to a headword that was renamed. It

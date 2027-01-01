@@ -1,6 +1,6 @@
 # JSON as a content type
 
-**Status: phases 1 to 3 are built:** JSON entries can be stored, read, searched, built, exported, verified and merged, and both apps show and search them, without editing them. The rules are in the [format specification](spec.md#json), which counts where the two differ; this document says why they are as they are, and what is still to come. The [phases](#phases) after them aren't started. [Phase 0](#phase-0) was a prototype on the branch `json-phase-0`, which is local: it is not published in this repository and not merged.
+**Status: phases 1 to 4 are built:** JSON entries can be stored, read, searched, built, exported, verified and merged, both apps show and search them, without editing them, and dictionary projects and ODIX Studio can hold them. The rules are in the [format specification](spec.md#json) and, for projects, in the [project format](project-format.md), which count where they differ from this; this document says why they are as they are, and what is still to come. The [phases](#phases) after them aren't started. [Phase 0](#phase-0) was a prototype on the branch `json-phase-0`, which is local: it is not published in this repository and not merged.
 
 A dictionary's entries can be JSON, stored in the `.odix` file and made into HTML when they are shown. The author chooses the fields and writes the templates, here called **views**. ODIX has no schema of its own.
 
@@ -411,11 +411,13 @@ In `odix.h`, and the same in JNI and in the sample app's copy of `OdixNative`. T
 
 ### Projects and Studio
 
-- `views/` is a folder beside `templates/`. Snapshots, undo and the build's list of files must know it.
-- The database keeps the text as it was typed, with its line breaks. `BodyRules::built_text` takes the white space out, so `body_hash` is the `base_hash`, as with HTML. This needs a new name of the rules.
-- Studio names the content types itself (`state` in its `project.rs`), so it needs a line for JSON before it compiles with phase 1.
-- Studio gets JSON in Monaco, which has it, with formatting, errors at their place and the preview of unsaved text. If the project has a schema, Studio and the check use it.
-- Replacing in many entries must leave valid JSON. Renaming follows `words` instead of `href`.
+- `views/` is a folder beside `templates/`. Snapshots and the build's list of files know it. Undo covers it as little as the templates.
+- The database keeps the text as it was typed, with its line breaks. `BodyRules::built_text` takes the white space out, so `body_hash` is the `base_hash`, as with HTML. These rules are called `odix-body-json-1`.
+- An import lays every entry out in lines. Otherwise one would be a single line in the editor.
+- Text that isn't JSON yet can be saved. Only a build refuses it, as it refuses a mistake in a view.
+- Studio edits JSON in Monaco, with formatting, errors at their place and the preview of unsaved text. Views are on the tab of the templates. Errors and the HTML come from `odix-view`, never from Monaco.
+- If the project has a schema, Studio's editor and the check use it. The check has the crate `jsonschema`, without its parts that read files or the network, and only `odix-project` links it, so the apps don't get it.
+- Replacing in many entries leaves out those that would stop being JSON. Renaming follows `words`, and links in the strings of `markup`.
 - Moving shared markup, minifying and patches of HTML don't apply.
 - `layout` already means the white space of HTML entries in `odix-project`. This is why the templates are called views.
 
@@ -457,7 +459,7 @@ These are from a trial on a desktop computer with made-up entries. On a phone no
 | **1**, built | `odix-view`; content type, `VIEW`, hash, text and lock in the reader; writer; `build`, `export`, `info`, `verify` | `export` then `build` gives the same file. HTML, compact HTML, Markdown and text give the same bytes as before. |
 | **2**, built | `merge` and patches; library calls | A merge keeps every entry it doesn't change, byte for byte. A failed or cancelled one changes nothing. |
 | **3**, built | Both apps **show and search** JSON, and don't edit it. Release. | Both show the entries of phase 0 as `odix-cli` renders them |
-| **4** | Projects and Studio | A project's build equals what `build` makes of the same source |
+| **4**, built | Projects and Studio | A project's build equals what `build` makes of the same source |
 | **5** | Editing in both apps, with the original kept | Changing a view keeps the edits; two words with equal JSON keep theirs apart |
 | **6** | Later, if wanted: joining edits field by field, schemas in the apps, exchanging views alone | |
 
@@ -617,4 +619,4 @@ A Pixel 6a with Android 17, through JNI, in ms. On the right only the phone's fo
 
 Nothing at the moment.
 
-Left for later: the library that checks schemas (phase 4), and importing JSON Lines.
+Left for later: importing JSON Lines.

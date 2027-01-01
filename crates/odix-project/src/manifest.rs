@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+use odix_core::format::JsonMeta;
 use odix_core::normalize::char_list;
-use odix_core::{CaseFold, ContentType, NormProfile};
+use odix_core::view::{Limits, Views};
+use odix_core::{CaseFold, ContentType, NormProfile, Renderer};
 use odix_tools::convert::parse_stylesheet;
 use odix_tools::export::stylesheet_text;
 use odix_tools::resources::safe_member_name;
@@ -70,6 +72,9 @@ pub struct Dictionary {
     pub content: ContentType,
     #[serde(default)]
     pub compact_styles: BTreeMap<String, [String; 2]>,
+    /// For entries in JSON, which need it: the names of the rules and what the fields mean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<JsonSettings>,
     pub casefold: CaseFold,
     #[serde(default)]
     pub strip_marks: bool,
@@ -79,6 +84,21 @@ pub struct Dictionary {
     pub custom: Map<String, Value>,
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
+}
+
+/// META `json`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct JsonSettings {
+    #[serde(flatten)]
+    pub meta: JsonMeta,
+    #[serde(flatten)]
+    pub unknown: Map<String, Value>,
+}
+
+impl From<JsonMeta> for JsonSettings {
+    fn from(meta: JsonMeta) -> JsonSettings {
+        JsonSettings { meta, unknown: Map::new() }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -127,6 +147,17 @@ impl Dictionary {
     pub fn key_rules(&self) -> NormProfile {
         NormProfile::new(self.casefold, self.strip_marks, &self.strip_chars)
     }
+
+    /// META `json`, for entries in JSON.
+    pub fn json_meta(&self) -> Option<&JsonMeta> {
+        self.json.as_ref().map(|j| &j.meta).filter(|_| self.content == ContentType::Json)
+    }
+
+    /// Makes HTML of the entries as a reader does, within the limits of a build. `views` are only
+    /// used for JSON, where they may be wrong.
+    pub fn renderer(&self, views: &Views) -> Result<Renderer> {
+        Ok(Renderer::of(self.content, &self.compact_styles, self.json_meta(), Some(views), Limits::BUILD).map_err(anyhow::Error::from)?)
+    }
 }
 
 impl Manifest {
@@ -149,6 +180,7 @@ impl Manifest {
                 licence: None,
                 content: ContentType::Html,
                 compact_styles: BTreeMap::new(),
+                json: None,
                 casefold: CaseFold::Full,
                 strip_marks: false,
                 strip_chars: String::new(),
@@ -250,7 +282,13 @@ impl Document for Manifest {
             return invalid("compact_styles must have numbers as names, and texts without line breaks".into());
         }
         if self.dictionary.content == ContentType::Json {
-            return invalid("a project can't hold entries in JSON yet".into());
+            let Some(JsonSettings { meta: j, .. }) = &self.dictionary.json else { return invalid("json content needs the settings json".into()) };
+            if !j.is_supported() {
+                return invalid(format!("the rules {} and {} for JSON aren't known here", j.rules, j.views));
+            }
+            if let Err(e) = j.fields() {
+                return invalid(format!("json: {e}"));
+            }
         }
         if self.dictionary.content == ContentType::HtmlCompact && styles.is_empty() {
             return invalid("html-compact content needs compact_styles".into());

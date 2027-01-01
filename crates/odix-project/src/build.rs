@@ -6,11 +6,13 @@ use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use odix_core::Templates;
+use odix_core::view::engine::ENTRY;
+use odix_core::view::Views;
+use odix_core::{ContentType, Templates};
 use odix_tools::convert::{convert_source_with, Options, Report, ResourcePlan};
 use odix_tools::job::{self, Job};
 use odix_tools::resources::{self, ResReport};
-use odix_tools::{templates, user_data};
+use odix_tools::{templates, user_data, views};
 
 use crate::check::{self, Check, CheckOptions, MediaNames, Remarks};
 use crate::db::Database;
@@ -230,6 +232,7 @@ struct Snapshot {
     modified: String,
     source_note: serde_json::Value,
     templates: Templates,
+    views: Views,
     user_data: Option<Vec<u8>>,
     media: Option<ResReport>,
     /// Stylesheets with which it may show that the entries were minified.
@@ -292,6 +295,7 @@ impl Snapshot {
             parts.extend(media::parts(folder, r)?);
         }
         let templates = templates_of(folder, &db)?;
+        let views = read_views(folder)?;
         let (media, packed) = if opts.no_media {
             (None, None)
         } else {
@@ -299,7 +303,7 @@ impl Snapshot {
         };
         let keeps_space = if minify && opts.check { layout::styles_that_keep_space(&parts, &templates)? } else { Vec::new() };
         let has_media = if opts.no_media { media::any(&parts)? } else { media.is_some() };
-        Ok(Snapshot { profile: m.profile(profile)?.clone(), source: ProjectSource::new(db, m, minify)?, keeps_space, modified, source_note, templates, user_data, media, has_media, packed, to_check, manifest: m.clone() })
+        Ok(Snapshot { profile: m.profile(profile)?.clone(), source: ProjectSource::new(db, m, minify)?, keeps_space, modified, source_note, templates, views, user_data, media, has_media, packed, to_check, manifest: m.clone() })
     }
 
     /// Looks for what has to be repaired, if that was asked for.
@@ -311,19 +315,23 @@ impl Snapshot {
         let unset = [("author", blank(&d.author)), ("licence", blank(&d.licence)), ("languages", d.languages.is_empty())];
         let (draft, needs_review) = self.source.unfinished()?;
         let remarks = Remarks { unset: unset.into_iter().filter(|u| u.1).map(|u| u.0).collect(), draft, needs_review, no_full_text: !self.profile.fts, keeps_space: std::mem::take(&mut self.keeps_space), no_media: self.has_media && self.media.is_none() };
-        let found = check::run(&self.manifest, &self.source, &self.templates, media, stale, &CheckOptions::default(), job)?;
+        let found = check::run(&self.manifest, &self.source, &self.templates, &self.views, media, stale, &CheckOptions::default(), job)?;
         Ok((self, Some((found, remarks))))
     }
 
     /// Makes the `.odix` file in `new`, beside the ZIP. Returns the files' name and the report.
     fn build(self, new: &Path, job: &dyn Job) -> Result<(String, Report)> {
         let (m, d) = (&self.manifest, &self.manifest.dictionary);
+        if d.content == ContentType::Json && !self.views.0.contains_key(ENTRY) {
+            return Err(Error::Invalid(format!("entries in JSON need views, and the project has no views/{ENTRY}")));
+        }
         let mut o = Options {
             casefold: d.casefold,
             casefold_from_source: false,
             strip_marks: d.strip_marks,
             strip_chars: d.strip_chars.clone(),
             given_templates: Some(self.templates),
+            json: d.json_meta().map(|j| (j.clone(), self.views)),
             verify: self.profile.verify,
             languages: d.languages.clone(),
             author: d.author.clone(),
@@ -374,12 +382,42 @@ pub fn read_templates(folder: &Path) -> Result<Templates> {
     }
 }
 
+/// The project's `views/`, which make HTML of entries in JSON. A missing or empty folder has none;
+/// files that can't be views are left alone.
+pub fn read_views(folder: &Path) -> Result<Views> {
+    let mut v = Views::default();
+    for name in view_names(folder)? {
+        let text = views::read_file(&folder.join("views").join(&name))?;
+        v.0.insert(name, text);
+    }
+    Ok(v)
+}
+
+/// The files of `views/`, by name.
+pub(crate) fn view_names(folder: &Path) -> Result<Vec<String>> {
+    let dir = folder.join("views");
+    let entries = match std::fs::read_dir(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        r => r.at(&dir)?,
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        let e = e.at(&dir)?;
+        if e.path().is_file() {
+            out.extend(e.file_name().into_string().ok().filter(|n| views::is_view(n)));
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
 /// Every file a build reads besides the manifest and the database, and the folders they are in.
 fn list(folder: &Path, m: &Manifest) -> Result<Listing> {
     let mut out = Listing::new();
     for p in templates::PARTS {
         add(&folder.join("templates").join(format!("{p}.html")), &mut out)?;
     }
+    add(&folder.join("views"), &mut out)?;
     add(&folder.join("user"), &mut out)?;
     for r in &m.resources {
         if r.kind == ResourceKind::Library {

@@ -3,16 +3,19 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use odix_core::format::JsonMeta;
+use odix_core::view::engine::ENTRY;
+use odix_core::view::{json, Views};
 use odix_core::{CaseFold, ContentType};
 use odix_core::render::Templates;
-use odix_tools::convert::{page_head_keys, prepare, source_casefold, source_note, Link, MdxSource, Options, Report, Source};
+use odix_tools::convert::{page_head_keys, prepare, source_casefold, source_content, source_note, Link, MdxSource, Options, Report, Source};
 use odix_tools::export::{sidecar, SourceMeta};
 use odix_tools::job::{self, Job, Meter, Phase};
 use odix_tools::merge::is_json_patch;
 use odix_tools::odix_source::OdixSource;
 use odix_tools::resources::{self, ResReport};
 use odix_tools::source_text::TextSource;
-use odix_tools::{templates, user_data};
+use odix_tools::{templates, user_data, views};
 use sha2::{Digest, Sha256};
 
 use crate::build::read_templates;
@@ -60,6 +63,8 @@ pub struct ImportReport {
     pub anchors_ignored: usize,
     /// The template files written.
     pub templates: Vec<String>,
+    /// The files of the views written, for entries in JSON.
+    pub views: Vec<String>,
     /// What was packed into `packages/`; `None` when the source has no media.
     pub media: Option<ResReport>,
     pub user_items: usize,
@@ -74,18 +79,19 @@ pub struct ImportReport {
 /// failed or cancelled import leaves no project behind.
 ///
 /// Media are taken from beside the first file as `convert` does. So is a `<name>.user` folder and,
-/// for source text, what `export` writes: `<name>.meta.json` and `<name>.templates`.
+/// for source text, what `export` writes: `<name>.meta.json`, `<name>.templates` and `<name>.views`.
 pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn Job) -> Result<(Project, ImportReport)> {
     if let Some(f) = files.iter().find(|f| matches!(kind_of(f), Kind::Odix | Kind::Patch)) {
         return Err(Error::Invalid(format!("a new project can't be made from {}; `odix-cli export` writes an .odix file as source text, which can be imported", f.display())));
     }
-    let Opened { src, kind, files: origins, settings, given, mut found, warnings, .. } = open_source(files, job)?;
+    let Opened { src, kind, files: origins, settings, given, mut found, warnings, json, .. } = open_source(files, job)?;
     let first = &files[0];
     let stem = stem(first);
     let mut rep = ImportReport { warnings, ..Default::default() };
     let was_given = given.is_some();
     let given = given.or_else(|| (!opts.find_shared).then(Templates::default));
     let mut o = Options { expand_compact: opts.expand_compact, given_templates: given, link_anchors: opts.link_anchors, casefold_from_source: true, ..Default::default() };
+    o.json = json.clone();
     if let Some(s) = &settings {
         (o.casefold_from_source, o.casefold, o.strip_marks, o.strip_chars) = (false, s.casefold, s.strip_marks, s.strip_chars.clone());
     }
@@ -106,6 +112,7 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
         d.description = src.header().get("Description").cloned().unwrap_or_default();
         d.content = prepared.content;
         d.compact_styles = std::mem::take(&mut prepared.styles);
+        d.json = json.as_ref().map(|j| j.0.clone().into());
         d.casefold = source_casefold(src.header());
         if let Some(s) = settings {
             (d.languages, d.author, d.licence, d.custom) = (s.languages, s.author, s.licence, s.custom);
@@ -116,7 +123,8 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
         }
         let body = BodyRules::new(m.dictionary.content);
         let format = opts.format && layout::applies_to(m.dictionary.content);
-        if opts.format && !format {
+        let is_json = m.dictionary.content == ContentType::Json;
+        if opts.format && !format && !is_json {
             rep.warnings.push("the entries aren't laid out, because they aren't plain HTML; compact HTML can be when its styles are written out in every entry".into());
         }
         let packed = resources::mdx_resources(first);
@@ -158,7 +166,13 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
                         if body.built_text(&text) != text {
                             rep.warnings.push(format!("{:?}: the shared page markup ends inside a link, which will be written differently than `convert` does", src.key(i)));
                         }
-                        let text = if format { layout::format(&text) } else { text };
+                        let text = if format {
+                            layout::format(&text)
+                        } else if is_json {
+                            laid_out(text)
+                        } else {
+                            text
+                        };
                         let seq = last.entry(src.key(i)).and_modify(|n| *n += 1).or_insert(0);
                         bytes += text.len();
                         batch.push(NewEntry { headword: src.key(i), seq: *seq, record: i, text });
@@ -180,6 +194,13 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
             rep.templates = templates::write_dir(&folder.join("templates"), &prepared.templates)?;
         }
         drop(prepared);
+        if let Some((_, v)) = json {
+            if v.0.is_empty() {
+                rep.warnings.push(format!("the source comes without views, which make HTML of entries in JSON; the project can't be built before it has views/{ENTRY}"));
+            } else {
+                rep.views = views::write_dir(&folder.join("views"), &v)?;
+            }
+        }
         if let Some(u) = &user {
             for (name, data) in user_data::read_dir(u)? {
                 job::check(job)?;
@@ -231,6 +252,21 @@ pub(crate) struct Opened {
     pub single: usize,
     /// The rules by which an `.odix` file was minified.
     pub minified: Option<String>,
+    /// For entries in JSON: what their fields mean, and their views, if any came with them.
+    pub json: Option<(JsonMeta, Views)>,
+}
+
+impl Opened {
+    /// What the entries are, and the compact styles.
+    pub fn content(&self) -> (ContentType, BTreeMap<String, [String; 2]>) {
+        if self.json.is_some() { (ContentType::Json, BTreeMap::new()) } else { source_content(self.src.header()) }
+    }
+}
+
+/// An entry in JSON as the project keeps it: in lines that can be read and compared, which changes
+/// nothing in the built file. What isn't JSON stays as it is.
+pub(crate) fn laid_out(text: String) -> String {
+    json::format(&text, 2).unwrap_or(text)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -268,7 +304,7 @@ pub(crate) fn open_source(files: &[PathBuf], job: &dyn Job) -> Result<Opened> {
     let hashes = files.iter().map(|f| hash_file(f, job)).collect::<Result<Vec<_>>>()?;
     if kind == Kind::Odix {
         let src = OdixSource::open(first)?;
-        no_json(src.odix.meta.content)?;
+        let json = src.odix.meta.json.clone().zip(src.odix.views().map_err(anyhow::Error::from)?);
         let mut warnings = Vec::new();
         if src.pages > 0 {
             warnings.push(format!("{} pages were left out; a project can't hold them", src.pages));
@@ -276,29 +312,24 @@ pub(crate) fn open_source(files: &[PathBuf], job: &dyn Job) -> Result<Opened> {
         let single = src.single;
         let minified = src.odix.meta.source.as_ref().and_then(|s| Some(s.get(layout::MINIFIED)?.as_str()?.to_owned()));
         let given = Some(src.odix.templates().map_err(anyhow::Error::from)?.clone());
-        return Ok(Opened { src: Box::new(src), kind: "odix", files: hashes, settings: None, given, found: Vec::new(), warnings, single, minified });
+        return Ok(Opened { src: Box::new(src), kind: "odix", files: hashes, settings: None, given, found: Vec::new(), warnings, single, minified, json });
     }
     if kind == Kind::Mdx {
-        return Ok(Opened { src: Box::new(MdxSource::open(first)?), kind: "mdx", files: hashes, settings: None, given: None, found: Vec::new(), warnings: Vec::new(), single: 0, minified: None });
+        return Ok(Opened { src: Box::new(MdxSource::open(first)?), kind: "mdx", files: hashes, settings: None, given: None, found: Vec::new(), warnings: Vec::new(), single: 0, minified: None, json: None });
     }
     let mut found = Vec::new();
     let mut take = |ext, exists: fn(&Path) -> bool| Some(sidecar(first, ext)).filter(|p| exists(p)).inspect(|p| found.push(p.clone()));
-    let meta = match take("meta.json", Path::is_file) {
-        Some(p) => SourceMeta::read(&p)?,
-        None => SourceMeta { title: stem(first), ..plain_settings() },
-    };
-    no_json(meta.content)?;
+    let meta = take("meta.json", Path::is_file).map(|p| SourceMeta::read(&p)).transpose()?;
+    // As for `odix-cli build`: only JSON has views, so without settings they say what the entries are.
+    let views = if meta.as_ref().is_none_or(|m| m.content == ContentType::Json) { take("views", Path::is_dir) } else { None };
+    let usual = || SourceMeta { title: stem(first), content: if views.is_some() { ContentType::Json } else { ContentType::Html }, ..plain_settings() };
+    let meta = meta.unwrap_or_else(usual);
+    let views = views.map(|d| views::read_dir(&d)).transpose()?.unwrap_or_default();
+    let json = (meta.content == ContentType::Json).then(|| (meta.json.clone().unwrap_or_default(), views));
     let given = take("templates", Path::is_dir).map(|d| templates::read_dir(&d)).transpose()?;
     let src = TextSource::open(files, meta.to_header())?;
     let warnings = src.warnings.clone();
-    Ok(Opened { src: Box::new(src), kind: "text", files: hashes, settings: Some(meta), given, found, warnings, single: 0, minified: None })
-}
-
-fn no_json(c: ContentType) -> Result<()> {
-    if c == ContentType::Json {
-        return Err(Error::Invalid("a project can't hold entries in JSON yet".into()));
-    }
-    Ok(())
+    Ok(Opened { src: Box::new(src), kind: "text", files: hashes, settings: Some(meta), given, found, warnings, single: 0, minified: None, json })
 }
 
 pub(crate) fn stem(p: &Path) -> String {

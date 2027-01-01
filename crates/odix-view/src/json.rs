@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::ops::Range;
 
 use crate::{Error, Result};
 
@@ -122,6 +123,49 @@ pub fn format(s: &str, indent: usize) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+/// Where the strings of an entry that are values stand, with their quotes, in their order: the one in
+/// which [`crate::Fields::strings`] gives them. `s` must be JSON.
+pub(crate) fn string_values(s: &str) -> Vec<Range<usize>> {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        if b[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let from = i;
+        i += 1;
+        while b[i] != b'"' {
+            i += if b[i] == b'\\' { 2 } else { 1 };
+        }
+        i += 1;
+        let next = b[i..].iter().find(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'));
+        if next != Some(&b':') {
+            out.push(from..i);
+        }
+    }
+    out
+}
+
+/// A string as JSON, with no more escapes than it needs.
+pub(crate) fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 struct Parser<'a> {

@@ -98,7 +98,15 @@ fn put(out: &mut Output, _: &mut State, v: &Value) -> std::result::Result<(), mi
 
 /// A name or path as a link has it: what would end it or start a fragment is encoded.
 fn link(scheme: &str, v: &Value, keep_fragment: bool) -> std::result::Result<String, minijinja::Error> {
-    let t = text(v)?;
+    Ok(link_of(scheme, &text(v)?, keep_fragment))
+}
+
+/// The link that the filter `entry_link` makes of a word.
+pub fn entry_link(word: &str) -> String {
+    link_of("entry://", word, true)
+}
+
+fn link_of(scheme: &str, t: &str, keep_fragment: bool) -> String {
     let mut out = String::with_capacity(scheme.len() + t.len());
     out.push_str(scheme);
     for c in t.chars() {
@@ -108,7 +116,7 @@ fn link(scheme: &str, v: &Value, keep_fragment: bool) -> std::result::Result<Str
             c => out.push(c),
         }
     }
-    Ok(out)
+    out
 }
 
 fn join(v: &Value, between: Option<String>, max: usize) -> std::result::Result<String, minijinja::Error> {

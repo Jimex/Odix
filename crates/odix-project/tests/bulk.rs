@@ -76,11 +76,11 @@ fn texts_are_found_and_replaced() {
     let dir = Dir::new();
     let mut p = project(&dir, &[("cat", "red red"), ("ant", "<a href=\"x.png\">Red</a>"), ("bee", "blue"), ("dog", "red")]);
     let r = replacer("red", "green", false);
-    let found = find_texts(&p, &r, None, &NoJob).unwrap();
+    let (found, _) = find_texts(&p, &r, None, &NoJob).unwrap();
     let list = |f: &[Found]| f.iter().map(|f| (f.headword.clone(), f.times)).collect::<Vec<_>>();
     assert_eq!(list(&found), [("ant".into(), 1), ("cat".into(), 2), ("dog".into(), 1)]);
     let only: HashSet<Uuid> = [uid(&p, "dog"), uid(&p, "bee")].into();
-    assert_eq!(list(&find_texts(&p, &r, Some(&only), &NoJob).unwrap()), [("dog".into(), 1)]);
+    assert_eq!(list(&find_texts(&p, &r, Some(&only), &NoJob).unwrap().0), [("dog".into(), 1)]);
 
     let (before, revision) = (dump(&side(&dir), TABLES), p.db().revision().unwrap());
     assert_eq!(p.replace("Replace", &r, &found[..2], &NoJob).unwrap(), (2, 3));
@@ -97,10 +97,10 @@ fn texts_are_found_and_replaced() {
     let revision = p.db().revision().unwrap();
     p.replace("Replace", &r, &[], &NoJob).unwrap();
     assert_eq!((p.db().revision().unwrap(), p.db().undo_label().unwrap().as_deref()), (revision, Some("Replace")), "nothing, and no step");
-    assert_eq!(find_texts(&p, &r, None, &NoJob).unwrap().len(), 1);
+    assert_eq!(find_texts(&p, &r, None, &NoJob).unwrap().0.len(), 1);
 
     let p = Project::open(&dir.join("p/s.odixproj"), Mode::Read).unwrap();
-    assert_eq!(find_texts(&p, &r, None, &NoJob).unwrap().len(), 1, "without writing");
+    assert_eq!(find_texts(&p, &r, None, &NoJob).unwrap().0.len(), 1, "without writing");
 }
 
 #[test]
@@ -293,7 +293,7 @@ fn cancelled_or_refused_nothing_changes() {
     let dir = Dir::new();
     let mut p = project(&dir, &[("ant", "1 <a href=\"entry://ant\">a</a>"), ("bee", "2 <a href=\"entry://ant\">a</a> b"), ("cat", "@ant")]);
     let (before, r) = (dump(&side(&dir), TABLES), replacer("a", "b", false));
-    let (ids, found) = ([uid(&p, "ant"), uid(&p, "bee")], find_texts(&p, &r, None, &NoJob).unwrap());
+    let (ids, found) = ([uid(&p, "ant"), uid(&p, "bee")], find_texts(&p, &r, None, &NoJob).unwrap().0);
     let status: Vec<Edit> = ids.iter().map(|&uid| Edit::SetStatus { uid, status: EntryStatus::Done }).collect();
     type Try<'a> = Box<dyn FnMut(&mut Project, &CancelAt) -> bool + 'a>;
     let mut jobs: Vec<(&str, Try)> = vec![

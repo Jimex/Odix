@@ -1,7 +1,7 @@
 //! Which strings of an entry are text, HTML or the names of entries: the three lists of JSON
 //! Pointers in META `json`. `*` is any one field or item, `**` any number of levels, also none.
 
-use crate::json::Json;
+use crate::json::{self, Json};
 use crate::{Error, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +148,28 @@ impl Fields {
             Json::Object(o) => o.iter().for_each(|(k, x)| go(k, x)),
             _ => {}
         }
+    }
+
+    /// The text of an entry as its author typed it, with other strings where `f` gives one. Nothing
+    /// else changes, not even white space. `None` when `f` gives none.
+    pub fn map_strings(&self, text: &str, f: &mut dyn FnMut(&str, Use) -> Option<String>) -> Result<Option<String>> {
+        let entry = json::parse(text)?;
+        let places = json::string_values(text);
+        let (mut out, mut from, mut n) = (String::new(), 0, 0);
+        self.strings(&entry, &mut |s, u, _| {
+            let at = &places[n];
+            n += 1;
+            if let Some(new) = f(s, u) {
+                out.push_str(&text[from..at.start]);
+                out.push_str(&json::quote(&new));
+                from = at.end;
+            }
+        });
+        if from == 0 {
+            return Ok(None);
+        }
+        out.push_str(&text[from..]);
+        Ok(Some(out))
     }
 
     /// The text of an entry for search. `strip` takes the text out of HTML.
@@ -297,6 +319,17 @@ mod tests {
         for p in ["a", "/a*", "/~", "/~3", "/**x", &"/a".repeat(64)] {
             assert!(Fields::new(&[], &[], &list(&[p])).is_err(), "{p}");
         }
+    }
+
+    #[test]
+    fn strings_take_the_place_of_others() {
+        let text = "{ \"see\" : [\"a\", \"b\\\"\\\\\" ,{\"a\":\"a\"}],\n\t\"n\": 1.10, \"t\":\"\\u00e9\" }\r\n";
+        let f = Fields::new(&[], &[], &list(&["/see/*"])).unwrap();
+        let new = f.map_strings(text, &mut |s, u| u.word.then(|| format!("{s}é\"\\/\n\u{1}"))).unwrap().unwrap();
+        assert_eq!(new, "{ \"see\" : [\"aé\\\"\\\\/\\n\\u0001\", \"b\\\"\\\\é\\\"\\\\/\\n\\u0001\" ,{\"a\":\"a\"}],\n\t\"n\": 1.10, \"t\":\"\\u00e9\" }\r\n");
+        assert!(parse(&new).is_ok());
+        assert_eq!(f.map_strings(text, &mut |_, _| None), Ok(None));
+        assert!(f.map_strings("{\"see\": [\"a\"]", &mut |_, _| None).is_err());
     }
 
     #[test]
