@@ -1,0 +1,9 @@
+tomato
+<p>A plant with soft red or yellow fruit. Tie it to a stick.</p>
+</>
+mint
+@@@DELETE
+</>
+pumpkin
+<p>A plant with very large orange fruit.</p>
+</>

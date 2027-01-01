@@ -1,0 +1,12 @@
+{"title": "Through the year", "children": [
+  {"title": "Spring", "children": [
+    {"title": "Sow beans", "entry": "bean", "anchor": "sow"},
+    {"title": "Sow pumpkins", "entry": "pumpkin"}
+  ]},
+  {"title": "Summer", "children": [
+    {"title": "Pick beans", "entry": "bean", "anchor": "pick"}
+  ]},
+  {"title": "Autumn", "children": [
+    {"entry": "compost"}
+  ]}
+]}

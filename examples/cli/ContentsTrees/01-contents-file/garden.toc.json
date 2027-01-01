@@ -1,0 +1,31 @@
+{"trees": [
+  {"title": "Contents", "children": [
+    {"title": "How to use this book", "entry": "using this book"},
+    {"title": "Plants", "slug": "plants", "expanded": true, "children": [
+      {"entry": "bean", "children": [
+        {"title": "Sowing beans", "entry": "bean", "anchor": "sow"},
+        {"title": "Picking beans", "entry": "bean harvest"}
+      ]},
+      {"entry": "tomato"},
+      {"title": "Herbs", "slug": "herbs", "children": [
+        {"entry": "basil"},
+        {"entry": "mint"}
+      ]}
+    ]},
+    {"title": "The garden", "children": [
+      {"entry": "bed"},
+      {"title": "The bed of a pond", "entry": "bed", "index": 1},
+      {"entry": "compost"}
+    ]}
+  ]},
+  {"title": "Through the year", "children": [
+    {"title": "Spring", "children": [
+      {"entry": "compost"},
+      {"title": "Sow beans", "entry": "bean", "anchor": "sow"}
+    ]},
+    {"title": "Summer", "children": [
+      {"title": "Pick beans", "entry": "bean", "anchor": "pick"},
+      {"title": "Water the tomatoes", "entry": "tomato"}
+    ]}
+  ]}
+]}

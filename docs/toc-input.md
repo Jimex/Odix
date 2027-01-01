@@ -1,6 +1,6 @@
 # Input format for contents trees
 
-**Status: all four [steps](#steps) are built:** everything `odix-cli` does with trees, the library calls, the trees in both apps, and the editor in ODIX Studio. The [specification](spec.md#table-of-contents) says how trees are stored in the `TOCS` section; this document says how an author gives them to the builder, in a JSON file, `<name>.toc.json`, and what each tool does with it.
+**Status: all four [steps](#steps) are built:** everything `odix-cli` does with trees, the library calls, the trees in both apps, and the editor in ODIX Studio. The [specification](spec.md#table-of-contents) says how trees are stored in the `TOCS` section; this document says how an author gives them to the builder, in a JSON file, `<name>.toc.json`, and what each tool does with it. [`examples/cli/ContentsTrees`](../examples/cli/ContentsTrees) has files to try it with.
 
 ## Contents files of the apps
 

@@ -14,6 +14,7 @@ use odix_project::{snapshot, ContentsNode, Edit, Error, Mode, NodeTarget, Projec
 use odix_tools::convert::{convert, convert_source, Options, Report, ResourcePlan};
 use odix_tools::export::SourceMeta;
 use odix_tools::job::NoJob;
+use odix_tools::merge::{merge, MergeOptions};
 use odix_tools::source_text::TextSource;
 use odix_tools::toc::{self, Toc};
 
@@ -558,4 +559,38 @@ fn damaged_trees_are_refused() {
         deep += &format!("INSERT INTO toc_node (uid, parent, ord) SELECT CAST(zeroblob(15) || x'{:02x}' AS BLOB), (SELECT uid FROM toc_node ORDER BY id DESC LIMIT 1), 0;", i + 1);
     }
     refused(&deep);
+}
+
+/// The files of `examples/cli/ContentsTrees`, as its README tells them.
+#[test]
+fn the_examples_work() {
+    let dir = Dir::new();
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/cli/ContentsTrees");
+    let file = |name: &str| Toc::read(&examples.join(name)).unwrap();
+    let garden = examples.join("01-contents-file/garden.txt");
+    let (mut p, r) = import(std::slice::from_ref(&garden), &dir.join("p"), &ImportOptions::default(), &NoJob).unwrap();
+    let r = r.toc.unwrap();
+    assert_eq!((r.trees, r.nodes, r.remarks().iter().filter(|(_, l)| !l.is_empty()).count()), (2, 19, 0));
+    let problems = |p: &Project| check(p.manifest_path(), &NoJob).unwrap().problems();
+    assert_eq!(problems(&p), 0);
+    let first = nodes(&p, &dir);
+    let of = |title: &str| first.iter().find(|n| n.0 == title).unwrap();
+    assert!(of("The bed of a pond").1.contains("pond") && of("Picking beans").2 == "pick" && of("Herbs").1.is_empty());
+
+    // The same trees again change nothing; those with mistakes are taken, and each is reported.
+    let (_, changed) = p.set_toc(&file("01-contents-file/garden.toc.json"), &NoJob).unwrap();
+    assert!(!changed);
+    let (r, _) = p.set_toc(&file("01-contents-file/mistakes.toc.json"), &NoJob).unwrap();
+    assert_eq!((r.nodes, r.not_found.len(), r.wrong_index.len(), r.unknown_fields.len()), (4, 1, 1, 1));
+    assert_eq!(check_with(p.manifest_path(), &CheckOptions { anchors: true }, &NoJob).unwrap().contents_anchors.len(), 1);
+    let (r, _) = p.set_toc(&file("01-contents-file/garden.ncx"), &NoJob).unwrap();
+    assert_eq!((r.trees, r.nodes, r.not_found.len()), (1, 3, 0));
+    p.set_toc(&file("03-project/seasons.toc.json"), &NoJob).unwrap();
+    assert_eq!(problems(&p), 3);
+
+    // A merge: one entry has another text, one is gone.
+    let o = Options { toc: Some(file("01-contents-file/garden.toc.json")), ..Options::default() };
+    let b = convert_source(&TextSource::open(&[garden], BTreeMap::new()).unwrap(), "garden", &ResourcePlan::Keep(vec![]), &dir.join("m"), &o).unwrap();
+    let m = merge(&b.odix_path, &[examples.join("02-merge/patch.txt")], &MergeOptions::default(), &mut |w| panic!("{w}")).unwrap();
+    assert_eq!((m.replaced, m.added, m.deleted, m.build.unwrap().toc.unwrap().not_found.len()), (1, 1, 1, 1));
 }

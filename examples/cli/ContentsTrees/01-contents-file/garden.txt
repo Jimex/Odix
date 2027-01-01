@@ -1,0 +1,31 @@
+using this book
+<p>Look a word up, or browse the contents: <a href="toc://plants">all plants</a>, or only <a href="toc://herbs">the herbs</a>.</p>
+</>
+bean
+<p>A climbing plant with long green pods.</p>
+<h4 id="sow">Sowing</h4>
+<p>Sow outdoors when the soil is warm, two seeds to a hole.</p>
+<h4 id="pick">Picking</h4>
+<p>Pick the pods while they are young, every few days.</p>
+</>
+tomato
+<p>A plant with soft red fruit. It likes sun and even watering.</p>
+</>
+basil
+<p>A tender herb with sweet leaves. More <a href="toc://herbs">herbs</a>.</p>
+</>
+mint
+<p>A herb that spreads quickly; keep it in a pot. More <a href="toc://herbs">herbs</a>.</p>
+</>
+bed
+<p>A piece of ground where plants are grown.</p>
+</>
+bed
+<p>The ground at the bottom of a pond.</p>
+</>
+compost
+<p>Rotted plants that feed the soil.</p>
+</>
+bean harvest
+@@@LINK=bean#pick
+</>

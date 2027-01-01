@@ -64,7 +64,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 
 **Android 示例。**[`examples/android`](examples/android) 是一个小应用，通过 `libodix_ffi.so` 在 ODIX 文件中查词：前缀搜索和全文搜索、在 WebView 中显示词条及其资源，并附带一部演示词典。它的 `build-ffi.sh` 可在 Linux、macOS 或 Windows 上构建该库；详见其 README。
 
-**命令行示例。**[`examples/cli`](examples/cli) 中的脚本（`build.sh` 和 `build.bat`）用 `odix-cli` 构建小型词典：基本用法见 [`Basic`](examples/cli/Basic)，页面和词条模板见 [`WithTemplates`](examples/cli/WithTemplates)，使用 JSON 词条的词典项目见 [`JsonProjects`](examples/cli/JsonProjects)。
+**命令行示例。**[`examples/cli`](examples/cli) 中的脚本（`build.sh` 和 `build.bat`）用 `odix-cli` 构建小型词典：基本用法见 [`Basic`](examples/cli/Basic)，页面和词条模板见 [`WithTemplates`](examples/cli/WithTemplates)，使用 JSON 词条的词典项目见 [`JsonProjects`](examples/cli/JsonProjects)，供浏览的目录树见 [`ContentsTrees`](examples/cli/ContentsTrees)。
 
 ## `odix-cli` 命令
 
@@ -205,7 +205,7 @@ ran
 ]}
 ```
 
-`entry` 按词典的[键规则](#键)查找，也可以是重定向；词头相同的词条用 `index` 区分，从 0 开始。没有 `entry` 的节点是标题节点，没有 `title` 的节点显示词头。报告会列出词条或位置不存在的节点。全部字段以及含多棵树的文件见 [docs/toc-input.md](docs/toc-input.md)。DictTango 应用在阅读模式中显示目录树；供其他应用使用的库函数见[同一文档](docs/toc-input.md#for-applications)。
+`entry` 按词典的[键规则](#键)查找，也可以是重定向；词头相同的词条用 `index` 区分，从 0 开始。没有 `entry` 的节点是标题节点，没有 `title` 的节点显示词头。报告会列出词条或位置不存在的节点。全部字段以及含多棵树的文件见 [docs/toc-input.md](docs/toc-input.md)。DictTango 应用在阅读模式中显示目录树；供其他应用使用的库函数见[同一文档](docs/toc-input.md#for-applications)。[`examples/cli/ContentsTrees`](examples/cli/ContentsTrees) 中有可供试用的脚本。
 
 `convert` 和 `project import` 还会查找 DictTango 应用为 MDX 显示的其他目录文件：MDX 旁边的 `<名称>.toc.ncx`，以及资源中的 `_table_of_content.json`、`<名称>.toc.json` 或扩展名为 `.ncx` 的同名文件。以找到的第一个为准。如果它无法读取，报告会说明原因，生成的词典则没有目录树。`.ncx` 是 EPUB 2 电子书的目录格式，`--toc` 也接受这种文件。
 

@@ -1,0 +1,6 @@
+{"title": "Contents", "children": [
+  {"entry": "pumpkin"},
+  {"title": "A third bed", "entry": "bed", "index": 2},
+  {"title": "Pruning beans", "entry": "bean", "anchor": "prune"},
+  {"entry": "basil", "color": "green"}
+]}

@@ -62,7 +62,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 
 **Android sample.** [`examples/android`](examples/android) is a small app that looks words up in ODIX files through `libodix_ffi.so`: prefix and full-text search, entries in a WebView with their resources, and a bundled demo dictionary. Its `build-ffi.sh` builds the library on Linux, macOS or Windows; see its README.
 
-**CLI examples.** [`examples/cli`](examples/cli) has scripts (`build.sh` and `build.bat`) that build small dictionaries with `odix-cli`: the basics in [`Basic`](examples/cli/Basic), page and entry templates in [`WithTemplates`](examples/cli/WithTemplates), and dictionary projects with entries in JSON in [`JsonProjects`](examples/cli/JsonProjects).
+**CLI examples.** [`examples/cli`](examples/cli) has scripts (`build.sh` and `build.bat`) that build small dictionaries with `odix-cli`: the basics in [`Basic`](examples/cli/Basic), page and entry templates in [`WithTemplates`](examples/cli/WithTemplates), dictionary projects with entries in JSON in [`JsonProjects`](examples/cli/JsonProjects), and trees for browsing in [`ContentsTrees`](examples/cli/ContentsTrees).
 
 ## The `odix-cli` command
 
@@ -203,7 +203,7 @@ A dictionary can have one or more trees for browsing, such as "Contents" or "Top
 ]}
 ```
 
-`entry` is looked up by the dictionary's [key rules](#keys), and may be a redirect; `index` chooses between entries with the same headword, from 0. A node without `entry` is a heading, and one without `title` shows the headword. The report lists the nodes whose entry or place isn't there. [docs/toc-input.md](docs/toc-input.md) describes all fields, and files with several trees. The DictTango apps show the trees in Reading Mode; [the same document](docs/toc-input.md#for-applications) has the library calls for other applications.
+`entry` is looked up by the dictionary's [key rules](#keys), and may be a redirect; `index` chooses between entries with the same headword, from 0. A node without `entry` is a heading, and one without `title` shows the headword. The report lists the nodes whose entry or place isn't there. [docs/toc-input.md](docs/toc-input.md) describes all fields, and files with several trees. The DictTango apps show the trees in Reading Mode; [the same document](docs/toc-input.md#for-applications) has the library calls for other applications. [`examples/cli/ContentsTrees`](examples/cli/ContentsTrees) has scripts to try them with.
 
 `convert` and `project import` also find the other contents files that the DictTango apps show for an MDX: `<name>.toc.ncx` beside it, and `_table_of_content.json`, `<name>.toc.json` or the same names with `.ncx` in its resources. The first one found counts. If it can't be read, the report says so, and the dictionary is made without trees. `.ncx` is the contents format of EPUB 2 books; `--toc` takes it too.
 
