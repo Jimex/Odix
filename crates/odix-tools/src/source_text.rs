@@ -31,10 +31,14 @@ pub struct TextSource {
 
 /// The text of a source file: UTF-8, or UTF-16 when it starts with a BOM.
 pub fn read_text(path: &Path) -> Result<String> {
-    let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    decode_text(std::fs::read(path).with_context(|| format!("reading {}", path.display()))?, path)
+}
+
+/// The text of a file as [`read_text`] takes it. `path` is for messages.
+pub fn decode_text(raw: Vec<u8>, path: &Path) -> Result<String> {
     let utf16 = |be: bool| -> Result<String> {
         let b = &raw[2..];
-        if b.len() % 2 != 0 {
+        if b.len() & 1 == 1 {
             bail!("{}: UTF-16 text with an odd number of bytes", path.display());
         }
         let units = b.chunks_exact(2).map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });

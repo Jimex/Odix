@@ -879,6 +879,57 @@ fn contents_trees() {
     assert_eq!(trees(&o)[0]["nodes"], 4);
 }
 
+/// `convert` takes the files the apps show, and `project toc` sets, writes and removes trees.
+#[test]
+fn contents_of_an_mdx_and_of_a_project() {
+    let dir = tempdir::Dir::new("cli-toc-mdx");
+    let d = dir.path();
+    let (mdx, report) = (d.join("w.mdx"), d.join("r.json"));
+    std::fs::copy(data().join("Test_Link.mdx"), &mdx).unwrap();
+    std::fs::write(d.join("w.toc.ncx"), "<ncx><docTitle><text>Book</text></docTitle><navMap><navPoint><navLabel><text>One</text></navLabel><content src=\"no such word\"/></navPoint></navMap></ncx>").unwrap();
+    let trees = |o: &Path| serde_json::from_str::<serde_json::Value>(&ok(&["info", s(o), "--json"])).unwrap()["toc"].clone();
+    let (out, odix) = (d.join("o"), d.join("o/w.odix"));
+    std::fs::create_dir(&out).unwrap();
+    let text = ok(&["convert", s(&mdx), "-o", s(&out), "--json", s(&report)]);
+    assert!(text.contains("1 contents tree, 1 node, from ") && text.contains("Book › One → \"no such word\""), "{text}");
+    assert_eq!(trees(&odix), serde_json::json!([{ "title": "Book", "nodes": 1 }]));
+
+    // A found file that is wrong is left out, and the report says so; a named one is an error.
+    std::fs::write(d.join("w.toc.json"), "{").unwrap();
+    let text = ok(&["convert", s(&mdx), "-o", s(&out), "--force", "--json", s(&report)]);
+    assert!(text.contains("contents            left out, because") && !text.contains("0 contents trees"), "{text}");
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert!(v["toc"]["unreadable"].is_string() && v["toc"]["found"].as_str().unwrap().ends_with("w.toc.json"));
+    assert_eq!(trees(&odix), serde_json::json!([]));
+    assert!(fails(&["convert", s(&mdx), "-o", s(&out), "--force", "--toc", s(&d.join("w.toc.json"))]).contains("w.toc.json"));
+    ok(&["convert", s(&mdx), "-o", s(&out), "--force", "--toc", s(&d.join("w.toc.ncx"))]);
+    assert_eq!(trees(&odix)[0]["title"], "Book");
+    let text = ok(&["convert", s(&mdx), "-o", s(&out), "--force", "--no-toc"]);
+    assert!(!text.contains("contents  ") && trees(&odix) == serde_json::json!([]), "{text}");
+
+    // A project.
+    let (txt, p, f) = (d.join("x.txt"), d.join("p/x.odixproj"), d.join("out.json"));
+    std::fs::write(&txt, "cat\n1\n</>\ndog\n<a href=\"toc://pets\">2</a>\n</>\n").unwrap();
+    std::fs::write(d.join("x.toc.json"), r#"{"title":"Animals","children":[{"title":"Pets","slug":"pets","children":[{"entry":"cat"},{"entry":"cow"}]}]}"#).unwrap();
+    let text = ok(&["project", "import", s(&txt), s(&d.join("p"))]);
+    assert!(text.contains("1 contents tree, 3 nodes, from ") && text.contains("Animals › Pets › cow"), "{text}");
+    assert!(ok(&["project", "toc", s(&p)]).contains("Animals: 3 nodes") && ok(&["project", "info", s(&p)]).contains("contents   1 contents tree, 3 nodes"));
+    assert!(fails(&["project", "check", s(&p)]).contains("1 problem(s)"));
+    let text = ok(&["project", "build", s(&p), "-o", s(&d.join("b"))]);
+    assert!(text.contains("1 contents tree, 3 nodes") && trees(&d.join("b/x.odix"))[0]["nodes"] == 3, "{text}");
+    assert!(ok(&["project", "toc", s(&p), "--set", s(&d.join("x.toc.json"))]).contains(", as before"));
+    ok(&["project", "toc", s(&p), "--get", s(&f)]);
+    let json = |p: &Path| serde_json::from_slice::<serde_json::Value>(&std::fs::read(p).unwrap()).unwrap();
+    assert_eq!(json(&f), json(&d.join("x.toc.json")));
+    assert!(fails(&["project", "toc", s(&p), "--get", s(&f)]).contains("--force"));
+    assert!(fails(&["project", "toc", s(&p), "--get", s(&f), "--remove"]).contains("cannot be used with"));
+    std::fs::write(&f, "{}").unwrap();
+    assert!(fails(&["project", "toc", s(&p), "--set", s(&f)]).contains("--remove"));
+    assert!(ok(&["project", "toc", s(&p), "--remove"]).contains("0 contents trees"));
+    assert!(fails(&["project", "toc", s(&p), "--get", s(&f), "--force"]).contains("no contents trees"));
+    assert!(fails(&["project", "check", s(&p)]).contains("toc://pets"), "the link leads nowhere now");
+}
+
 /// The files beside a source are found when it is named without its folder.
 #[test]
 fn media_beside_a_bare_file_name() {

@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use odix_core::toc::MAX_DEPTH;
 use odix_core::NormProfile;
 use odix_tools::job::{check, Job, Meter, NoJob, Phase};
 use odix_tools::merge::check_anchor;
+use odix_tools::toc::{self, Node};
 use rayon::prelude::*;
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior};
@@ -21,7 +23,13 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// The first words of what format 3 added at the end of the schema.
 const MOVES: &str = "-- Markup that was moved";
 const APPLICATION_ID: i64 = 0x4F445850;
-const USER_VERSION: u32 = 4;
+/// The same for format 5.
+const CONTENTS: &str = "-- Contents trees";
+const USER_VERSION: u32 = 5;
+
+/// Contents nodes with their uids, by the uid of the one above them.
+type Below = HashMap<Option<[u8; 16]>, Vec<([u8; 16], Node)>>;
+
 /// From format 1 to format 2.
 const TO_2: &str = "
 ALTER TABLE import ADD COLUMN follows INTEGER REFERENCES import (id);
@@ -227,10 +235,12 @@ impl Database {
             if version < 2 {
                 tx.execute_batch(TO_2)?;
             }
-            if version < 3 {
-                tx.execute_batch(&SCHEMA[SCHEMA.find(MOVES).expect("the schema has it")..])?;
+            // What formats 3 and 5 added is at the end of the schema.
+            let new = if version < 3 { MOVES } else { CONTENTS };
+            tx.execute_batch(&SCHEMA[SCHEMA.find(new).expect("the schema has it")..])?;
+            if version < 4 {
+                tx.execute_batch(TO_4)?;
             }
-            tx.execute_batch(TO_4)?;
             tx.pragma_update(None, "user_version", USER_VERSION)?;
             tx.commit()?;
         }
@@ -564,6 +574,76 @@ impl Database {
             let texts: Vec<(i64, String)> = batch.into_par_iter().map(|(id, t)| Ok((id, built(rules, t)?))).collect::<Result<_>>()?;
             texts.into_iter().try_for_each(|(id, t)| f(id, t))?;
         }
+    }
+
+    /// The contents trees. Their entries are given by their rows' ids, those of deleted ones too.
+    pub(crate) fn toc(&self) -> Result<Vec<Node>> {
+        if self.version()? < 5 {
+            return Ok(Vec::new());
+        }
+        let mut s = self.conn.prepare("SELECT n.uid, n.parent, n.title, n.target, n.target_index, e.id, n.anchor, n.slug, n.expanded FROM toc_node n LEFT JOIN entry e ON e.uid = n.target_uid ORDER BY n.parent, n.ord, n.id")?;
+        let mut rows = s.query([])?;
+        let (mut below, mut left) = (Below::new(), 0);
+        while let Some(r) = rows.next()? {
+            let word = r.get::<_, Option<String>>(3)?.map(|w| Ok::<_, rusqlite::Error>(toc::Target::Word(w, r.get(4)?))).transpose()?;
+            let target = word.or(r.get::<_, Option<i64>>(5)?.map(|id| toc::Target::Record(Some(id as usize))));
+            let n = Node { title: r.get(2)?, target, anchor: r.get(6)?, slug: r.get(7)?, expanded: r.get(8)?, children: Vec::new() };
+            below.entry(r.get(1)?).or_default().push((r.get(0)?, n));
+            left += 1;
+        }
+        fn nodes(of: Option<[u8; 16]>, depth: u16, below: &mut Below, left: &mut usize) -> Result<Vec<Node>> {
+            let all = below.remove(&of).unwrap_or_default();
+            if depth > MAX_DEPTH && !all.is_empty() {
+                return Err(Error::Corrupt(format!("a contents tree has more than {MAX_DEPTH} levels")));
+            }
+            *left -= all.len();
+            all.into_iter().map(|(uid, n)| Ok(Node { children: nodes(Some(uid), depth + 1, below, left)?, ..n })).collect()
+        }
+        let trees = nodes(None, 0, &mut below, &mut left)?;
+        // Nodes that are below each other belong to no tree.
+        if left > 0 { Err(Error::Corrupt(format!("{left} contents nodes are in no tree"))) } else { Ok(trees) }
+    }
+
+    /// How many contents trees there are, and how many nodes in them.
+    pub fn toc_counts(&self) -> Result<(usize, usize)> {
+        if self.version()? < 5 {
+            return Ok((0, 0));
+        }
+        Ok(self.conn.query_row("SELECT count(*) FILTER (WHERE parent IS NULL), count(parent) FROM toc_node", [], |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)))?)
+    }
+
+    /// Puts these contents trees in the place of those there are, as one step. Their entries are given
+    /// by their rows' ids. Returns whether that changed anything.
+    pub(crate) fn set_toc(&mut self, label: &str, trees: &[Node], job: &dyn Job) -> Result<bool> {
+        if self.toc()? == trees {
+            return Ok(false);
+        }
+        Ok(self.bulk(label, |c| {
+            let new = TocRow::all(c.tx, trees)?;
+            let old: Vec<Uuid> = c.tx.prepare("SELECT uid FROM toc_node ORDER BY id")?.query_map([], |r| uid_at(r, 0))?.collect::<rusqlite::Result<_>>()?;
+            let mut m = Meter::new(job, Phase::Write, Some((old.len() + new.len()) as u64))?;
+            for uid in old {
+                m.add(1)?;
+                let row = TocRow::load(c.tx, uid)?;
+                c.remember(Kind::Contents, uid, row.as_ref().map(json))?;
+            }
+            c.tx.execute("DELETE FROM toc_node", [])?;
+            for (uid, row) in new {
+                m.add(1)?;
+                c.remember(Kind::Contents, uid, None)?;
+                row.store(c.tx, uid)?;
+            }
+            m.finish();
+            c.built = true;
+            Ok(())
+        })?.1)
+    }
+
+    /// The headword of an entry, by its row's id, and which of the entries with this headword it is.
+    /// `None` for the number of one that is deleted.
+    pub(crate) fn place_of(&self, id: i64) -> Result<(String, Option<u32>)> {
+        let mut s = self.conn.prepare_cached("SELECT headword, CASE WHEN deleted_at IS NULL THEN (SELECT count(*) FROM entry b WHERE b.headword = a.headword AND b.seq < a.seq AND b.deleted_at IS NULL) END FROM entry a WHERE id = ?1")?;
+        Ok(s.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
 
     /// How many entries are drafts, and how many need review.
@@ -1128,9 +1208,10 @@ impl Bulk<'_> {
         about.insert(self.tx, None, self.body, self.now)
     }
 
-    /// Adds entries of an import.
-    pub fn entries(&self, import: i64, entries: &[NewEntry]) -> Result<()> {
+    /// Adds entries of an import and returns their rows' ids.
+    pub fn entries(&self, import: i64, entries: &[NewEntry]) -> Result<Vec<i64>> {
         let ready: Vec<(String, [u8; 8], Text)> = entries.par_iter().map(|e| (self.keys.normalize(e.headword), self.body.hash(&e.text), Text::encode(&e.text))).collect();
+        let mut ids = Vec::with_capacity(entries.len());
         for (e, (norm_key, hash, text)) in entries.iter().zip(ready) {
             self.tx
                 .prepare_cached("INSERT INTO entry (uid, headword, norm_key, seq, body_hash, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
@@ -1138,8 +1219,14 @@ impl Bulk<'_> {
             let id = self.tx.last_insert_rowid();
             text.store(self.tx, id)?;
             self.tx.prepare_cached("INSERT INTO entry_origin (entry_id, import_id, record, headword, body_hash) VALUES (?1, ?2, ?3, ?4, ?5)")?.execute(params![id, import, e.record as i64, e.headword, hash])?;
+            ids.push(id);
         }
-        Ok(())
+        Ok(ids)
+    }
+
+    /// Adds contents trees. Their entries are given by their rows' ids.
+    pub fn toc(&self, trees: &[Node]) -> Result<()> {
+        TocRow::all(self.tx, trees)?.into_iter().try_for_each(|(uid, row)| row.store(self.tx, uid))
     }
 
     pub fn redirect(&self, key: &str, target: &str, anchor: Option<&str>) -> Result<()> {
@@ -1327,10 +1414,69 @@ impl RedirectRow {
     }
 }
 
+/// A row of `toc_node`, likewise, but without `id`, which nothing refers to.
+#[derive(Serialize, Deserialize)]
+struct TocRow {
+    parent: Option<uuid::fmt::Simple>,
+    ord: i64,
+    title: Option<String>,
+    target: Option<String>,
+    target_index: Option<u32>,
+    target_uid: Option<uuid::fmt::Simple>,
+    anchor: Option<String>,
+    slug: Option<String>,
+    expanded: bool,
+}
+
+impl TocRow {
+    /// The rows of whole trees, whose entries are given by their rows' ids. Each has a new uid and
+    /// comes after the one above it.
+    fn all(c: &Connection, trees: &[Node]) -> Result<Vec<(Uuid, TocRow)>> {
+        fn add(c: &Connection, nodes: &[Node], parent: Option<Uuid>, depth: u16, out: &mut Vec<(Uuid, TocRow)>) -> Result<()> {
+            if depth > MAX_DEPTH && !nodes.is_empty() {
+                return Err(Error::Invalid(format!("a contents tree can't have more than {MAX_DEPTH} levels")));
+            }
+            for (i, n) in nodes.iter().enumerate() {
+                let (target, target_index, id) = match &n.target {
+                    Some(toc::Target::Word(w, index)) => (Some(w.clone()), *index, None),
+                    Some(toc::Target::Record(id)) => (None, None, *id),
+                    None => (None, None, None),
+                };
+                let target_uid = id.map(|id| c.prepare_cached("SELECT uid FROM entry WHERE id = ?1")?.query_row([id as i64], |r| uid_at(r, 0))).transpose()?;
+                let uid = Uuid::now_v7();
+                out.push((uid, TocRow { parent: parent.map(Uuid::simple), ord: i as i64, title: n.title.clone(), target, target_index, target_uid: target_uid.map(Uuid::simple), anchor: n.anchor.clone(), slug: n.slug.clone(), expanded: n.expanded }));
+                add(c, &n.children, Some(uid), depth + 1, out)?;
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        add(c, trees, None, 0, &mut out)?;
+        Ok(out)
+    }
+
+    fn load(c: &Connection, uid: Uuid) -> Result<Option<TocRow>> {
+        let simple = |r: &Row, i| Ok::<_, rusqlite::Error>(r.get::<_, Option<[u8; 16]>>(i)?.map(|u| Uuid::from_bytes(u).simple()));
+        let row = |r: &Row| Ok(TocRow { parent: simple(r, 0)?, ord: r.get(1)?, title: r.get(2)?, target: r.get(3)?, target_index: r.get(4)?, target_uid: simple(r, 5)?, anchor: r.get(6)?, slug: r.get(7)?, expanded: r.get(8)? });
+        Ok(c.prepare_cached("SELECT parent, ord, title, target, target_index, target_uid, anchor, slug, expanded FROM toc_node WHERE uid = ?1")?.query_row([uid.as_bytes()], row).optional()?)
+    }
+
+    fn store(&self, c: &Connection, uid: Uuid) -> Result<()> {
+        let bytes = |u: &Option<uuid::fmt::Simple>| u.map(|u| *u.as_uuid().as_bytes());
+        c.prepare_cached(
+            "INSERT INTO toc_node (uid, parent, ord, title, target, target_index, target_uid, anchor, slug, expanded) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (uid) DO UPDATE SET parent = ?2, ord = ?3, title = ?4, target = ?5, target_index = ?6, target_uid = ?7, anchor = ?8, slug = ?9, expanded = ?10",
+        )?
+        .execute(params![uid.as_bytes(), bytes(&self.parent), self.ord, self.title, self.target, self.target_index, bytes(&self.target_uid), self.anchor, self.slug, self.expanded])?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
     Entry = 0,
     Redirect = 1,
+    /// A node of a contents tree.
+    Contents = 2,
 }
 
 /// One change set being made.
@@ -1723,10 +1869,12 @@ fn holders(c: &Connection, key: &str) -> Result<(Vec<Uuid>, bool)> {
 /// Swaps every item of a change set with its row. Returns whether that reaches the built file.
 /// `moved`: a move of markup that is made again, for which the hashes are noted.
 fn swap_set(tx: &Transaction, set: i64, moved: Option<i64>, keys: &NormProfile, body: &BodyRules, job: &dyn Job) -> Result<bool> {
-    // An item may bring back an entry after the redirect that leads to it.
+    // An item may bring back an entry after the redirect that leads to it, or a contents node after
+    // those below it.
     tx.pragma_update(None, "defer_foreign_keys", true)?;
     let mut entries: Vec<(i64, Uuid, Option<EntryRow>, Option<EntryRow>)> = Vec::new();
     let mut redirects: Vec<(i64, Uuid, Option<RedirectRow>, Option<RedirectRow>)> = Vec::new();
+    let mut contents: Vec<(i64, Uuid, Option<TocRow>, Option<TocRow>)> = Vec::new();
     {
         let mut s = tx.prepare("SELECT ord, kind, uid, row FROM change_item WHERE set_id = ?1 ORDER BY ord")?;
         let mut rows = s.query([set])?;
@@ -1736,17 +1884,26 @@ fn swap_set(tx: &Transaction, set: i64, moved: Option<i64>, keys: &NormProfile, 
             match r.get::<_, i64>(1)? {
                 0 => entries.push((ord, uid, history(row)?, EntryRow::load(tx, uid)?)),
                 1 => redirects.push((ord, uid, history(row)?, RedirectRow::load(tx, uid)?)),
+                2 => contents.push((ord, uid, history(row)?, TocRow::load(tx, uid)?)),
                 k => return Err(Error::Corrupt(format!("unknown kind of change {k}"))),
             }
         }
     }
-    let mut m = Meter::new(job, Phase::Write, Some((entries.len() + redirects.len()) as u64))?;
-    let mut built = redirects.iter().flat_map(|r| [&r.2, &r.3]).flatten().any(|r| r.deleted_at.is_none());
+    let mut m = Meter::new(job, Phase::Write, Some((entries.len() + redirects.len() + contents.len()) as u64))?;
+    let mut built = !contents.is_empty() || redirects.iter().flat_map(|r| [&r.2, &r.3]).flatten().any(|r| r.deleted_at.is_none());
     for (ord, uid, other, now) in redirects {
         m.add(1)?;
         match &other {
             Some(o) => o.store(tx, uid, keys)?,
             None => drop(tx.execute("DELETE FROM redirect WHERE uid = ?1", [uid.as_bytes()])?),
+        }
+        tx.prepare_cached("UPDATE change_item SET row = ?3 WHERE set_id = ?1 AND ord = ?2")?.execute(params![set, ord, now.as_ref().map(json)])?;
+    }
+    for (ord, uid, other, now) in contents {
+        m.add(1)?;
+        match &other {
+            Some(o) => o.store(tx, uid)?,
+            None => drop(tx.prepare_cached("DELETE FROM toc_node WHERE uid = ?1")?.execute([uid.as_bytes()])?),
         }
         tx.prepare_cached("UPDATE change_item SET row = ?3 WHERE set_id = ?1 AND ord = ?2")?.execute(params![set, ord, now.as_ref().map(json)])?;
     }

@@ -447,7 +447,7 @@ fn a_database_of_format_2() {
     let bare = |sql: Option<String>| sql.map(|s| s.lines().flat_map(|l| l.split("--").next()).collect::<String>().split_whitespace().collect::<String>());
     let schema = |c: &rusqlite::Connection| -> BTreeMap<String, Option<String>> { c.prepare("SELECT name, sql FROM sqlite_schema").unwrap().query_map([], |r| Ok((r.get(0)?, bare(r.get(1)?)))).unwrap().map(Result::unwrap).collect() };
     let new = schema(&dir.sqlite());
-    dir.sqlite().execute_batch("DROP TABLE moved_entry; DROP TABLE markup_move; ALTER TABLE redirect DROP COLUMN anchor; PRAGMA user_version = 2;").unwrap();
+    dir.sqlite().execute_batch("DROP TABLE toc_node; DROP TABLE moved_entry; DROP TABLE markup_move; ALTER TABLE redirect DROP COLUMN anchor; PRAGMA user_version = 2;").unwrap();
     // It is read, searched and built as it is.
     let p = dir.open(Mode::Read).unwrap();
     assert_eq!(find(&p, &NoJob).unwrap().parts.len(), 1);

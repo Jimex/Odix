@@ -1,5 +1,5 @@
 PRAGMA application_id = 0x4F445850;  -- "ODXP"
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
 
 -- project_id, revision, modified, key_rules, body_rules
 CREATE TABLE info (
@@ -85,7 +85,7 @@ CREATE TABLE change_set (
 CREATE TABLE change_item (
   set_id INTEGER NOT NULL REFERENCES change_set (id) ON DELETE CASCADE,
   ord    INTEGER NOT NULL,
-  kind   INTEGER NOT NULL,               -- 0 entry, 1 redirect
+  kind   INTEGER NOT NULL,               -- 0 entry, 1 redirect, 2 contents node
   uid    BLOB NOT NULL CHECK (length(uid) = 16),
   row    TEXT,                           -- the other state as JSON, blobs in hex; NULL: the row didn't exist
   codec  INTEGER,                        -- the other text, when the text changed
@@ -109,3 +109,22 @@ CREATE TABLE moved_entry (               -- the hashes of a text before and afte
   after    BLOB NOT NULL CHECK (length(after) = 8),
   PRIMARY KEY (entry_id, move_id)
 ) STRICT, WITHOUT ROWID;
+
+-- Contents trees, see "Contents trees".
+CREATE TABLE toc_node (
+  id           INTEGER PRIMARY KEY,
+  uid          BLOB NOT NULL UNIQUE CHECK (length(uid) = 16),
+  parent       BLOB REFERENCES toc_node (uid), -- NULL: a tree
+  ord          INTEGER NOT NULL,         -- its place among its siblings
+  title        TEXT,                     -- NULL: the headword
+  target       TEXT,                     -- a word that nothing has yet
+  target_index INTEGER,                  -- which entry of that word, when not the first
+  target_uid   BLOB REFERENCES entry (uid), -- or the entry
+  anchor       TEXT,
+  slug         TEXT,
+  expanded     INTEGER NOT NULL DEFAULT 0,
+  CHECK (target IS NULL OR target_uid IS NULL),
+  CHECK (target_index IS NULL OR target IS NOT NULL)
+) STRICT;
+CREATE INDEX toc_children ON toc_node (parent, ord);
+CREATE INDEX toc_target ON toc_node (target_uid) WHERE target_uid IS NOT NULL;

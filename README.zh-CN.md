@@ -72,7 +72,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 
 | 命令 | 作用 |
 |---|---|
-| `odix-cli convert <x.mdx> [-o folder]` | MDX（及其 MDD 文件，或其 `x.res.zip` 文件）→ `x.odix` + `x.res.zip`，未给出 `-o` 时放在 MDX 旁边，然后对照 MDX 做完整检查。选项：块大小、zstd 训练字典大小和压缩级别、`--no-fts`、`--expand-compact`、`--casefold`（默认跟随 MDX 的 KeyCaseSensitive）、`--strip-chars`（键中要忽略的字符；默认不忽略任何字符，见[键](#键)）、`--link-anchors keep` 或 `ignore`（默认 keep，见[重定向](#键)）、`--no-redirect-hints`、`--no-templates`、`--no-resources`、`--no-verify`、`--json report.json`，以及覆盖 `.odix` 的 `--force`。 `--user-data <文件夹>`（或 MDX 旁边的 `x.user` 文件夹）会把该文件夹中的每个文件存入 [`USER` 段](docs/spec.zh-CN.md#作者数据user)，即作者自己的数据。 |
+| `odix-cli convert <x.mdx> [-o folder]` | MDX（及其 MDD 文件，或其 `x.res.zip` 文件）→ `x.odix` + `x.res.zip`，未给出 `-o` 时放在 MDX 旁边，然后对照 MDX 做完整检查。选项：块大小、zstd 训练字典大小和压缩级别、`--no-fts`、`--expand-compact`、`--casefold`（默认跟随 MDX 的 KeyCaseSensitive）、`--strip-chars`（键中要忽略的字符；默认不忽略任何字符，见[键](#键)）、`--link-anchors keep` 或 `ignore`（默认 keep，见[重定向](#键)）、`--no-redirect-hints`、`--no-templates`、`--no-resources`、`--no-verify`、`--json report.json`，以及覆盖 `.odix` 的 `--force`。 `--user-data <文件夹>`（或 MDX 旁边的 `x.user` 文件夹）会把该文件夹中的每个文件存入 [`USER` 段](docs/spec.zh-CN.md#作者数据user)，即作者自己的数据。`--toc <文件>` 给出词典的[目录树](#目录树)，`--no-toc` 则不写入目录树。 |
 | `odix-cli build <source.txt…> [-o x.odix]` | MDict 源文本（MdxBuilder 读取的格式）→ `.odix`，然后像 `convert` 一样对照源文本检查。设置依次来自 `--like x.odix`、`--meta x.meta.json`，或存在时的 `<source>.meta.json`（其中的 `custom` 对象可放任意 JSON，会原样写入 META，见 [META `custom`](docs/spec.zh-CN.md#构建器输出)），再由以下选项覆盖：`--title`、`--description` 或 `--description-file`、`--stylesheet`（MDict 紧凑 HTML 样式表）、`--format html, text, markdown or json`、`--languages`、`--author`、`--licence`、`convert` 的键选项和 `--link-anchors`、`--templates <文件夹>`（页面和词条模板，见[模板](#模板)），以及生成 `<名称>.res.zip` 的 `--resources <sources…>`（来源写法同 `odix-cli res pack`）。 作者数据依次来自 `--user-data <文件夹>`、`<source>.user` 文件夹或 `--like` 指定的文件；[目录树](#目录树)依次来自 `--toc x.toc.json`、`<source>.toc.json` 或 `--like` 指定的文件（`--no-toc` 表示不要）。 |
 | `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict 源文本：先是所有词条，然后把每个变体键或重定向键写成 `@@@LINK=` 词条（连同锚点），UTF-8 编码，CRLF 换行。`res://` 链接还原为 MDict 使用的相对链接和 `sound://` 链接，共用的样式表和脚本链接也放回每个词条开头（用 `--keep-links`、`--no-page-head` 可保持原样）。同时在旁边写出 `x.meta.json`（`build` 读取的设置），紧凑 HTML 词典还会写出 `x.stylesheet.txt`，并打印可重新生成该词典的 `build` 命令。用给出的模板构建的词典会写成不含模板的词条，外加 `x.templates` 文件夹。 作者数据写入 `x.user` 文件夹，每个条目一个文件；目录树写入 `x.toc.json`。 |
 | `odix-cli merge <x.odix> <patch…> [-o out.odix]` | 应用修改并原地重建文件，旧文件保留为 `x.odix.bak`（`--no-backup` 则不保留）。UUID、设置、给出的模板、`created` 日期、`source` 说明和资源 ZIP 保持不变；META 会加上 `modified` 日期，并在 `source.merges` 中记录这次合并。补丁按顺序应用（见下文）。`--dry-run` 只报告不写入，`--strict` 在有修改找不到目标或冲突时什么也不写，`--force` 会应用有冲突的修改（例如 `base_hash` 已不匹配的），`--resources-add <sources…>` 向资源 ZIP 添加文件。结果检查不通过时，不替换任何文件。 作者数据保持不变。目录树的节点跟随各自的词条；词条被删除的节点变成标题节点，并在报告中列出。 |
@@ -85,8 +85,9 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli project update <x.odixproj> <x.mdx、x.odix 或 source.txt…> (--newer[=import] \| --other)` | 把项目来源的新版本或另一部词典导入项目，媒体文件也一并导入（除非使用 `--no-media`）。您修改或删除过的内容保持不变。`--dry-run` 只显示将有哪些变化，`--json` 输出全部内容。`--conflicts take`、`--conflicts beside` 和 `--gone delete` 改变处理方式，`--review` 会标记相关词条。 |
 | `odix-cli project update <x.odixproj> <edits.jsonl… 或 own.odix>` | 导入对项目自身词典的修改：[补丁](#odix-cli-merge-的补丁)，或已合并修改的构建文件。选项同上。 |
 | `odix-cli project build <x.odixproj> [--profile 名称] [-o folder]` | 把项目构建到新文件夹 `build/<配置>/<编号>`，或构建到 `-o` 指定的文件夹（该文件夹必须尚不存在）。自上次构建以来没有变化的媒体文件不会重新打包。`--no-media` 只生成 `.odix` 文件。`--minify` 会去掉不显示的空白和注释；它会改变词条的 `base_hash`，因此读者在未使用该选项的版本上所做的编辑将不再匹配。 |
-| `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件、无法使用的共享库、任何查询都查不到的词头，以及 JSON 词典中有错误的词条和视图、不符合 `views/schema.json`（JSON Schema）的词条。指向没有词条的词的链接，以及指向词条中不存在的位置的重定向，也会提及。 |
-| `odix-cli project info <x.odixproj> [--json]` | 项目的设置、词条数量、来源，以及共享库和最新构建的路径。 |
+| `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件、没有目标的目录节点和 `toc://` 链接、无法使用的共享库、任何查询都查不到的词头，以及 JSON 词典中有错误的词条和视图、不符合 `views/schema.json`（JSON Schema）的词条。指向没有词条的词的链接，以及指向词条中不存在的位置的重定向，也会提及。 |
+| `odix-cli project info <x.odixproj> [--json]` | 项目的设置、词条数量、来源、目录树，以及共享库和最新构建的路径。 |
+| `odix-cli project toc <x.odixproj> [--set 文件 \| --get 文件 \| --remove]` | 显示项目的[目录树](#目录树)，用文件中的目录树替换它们，把它们写入文件，或删除它们。 |
 | `odix-cli solution build <x.odixsln> [--profile 名称]` | 依次构建解决方案中的项目，每个项目的构建方式与 `project build` 相同。只要有项目未能构建，命令就会失败。 |
 | `odix-cli info <x.odix> [--json]` | 文件头、META、模板、视图、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 还会列出作者数据条目和目录树。 |
 | `odix-cli user list <x.odix> [--json]` | 列出作者数据条目（`USER` 段中作者自己的数据）：大小、存储大小和名称。 |
@@ -192,7 +193,7 @@ ran
 
 ### 目录树
 
-词典可以有一棵或多棵供浏览的树，例如“目录”或“专题”，存放在 [`TOCS` 段](docs/spec.zh-CN.md#目录)中。`build` 从 JSON 文件读取它们：源文件旁的 `<源文件名>.toc.json`，或用 `--toc` 给出的文件：
+词典可以有一棵或多棵供浏览的树，例如“目录”或“专题”，存放在 [`TOCS` 段](docs/spec.zh-CN.md#目录)中。`build`、`convert` 和 `project import` 从 JSON 文件读取它们：源文件旁的 `<源文件名>.toc.json`；`build` 和 `convert` 也可以用 `--toc` 给出文件：
 
 ```json
 {"title": "目录", "children": [
@@ -204,7 +205,9 @@ ran
 ]}
 ```
 
-`entry` 按词典的[键规则](#键)查找，也可以是重定向；词头相同的词条用 `index` 区分，从 0 开始。没有 `entry` 的节点是标题节点，没有 `title` 的节点显示词头。报告会列出词条或位置不存在的节点。全部字段以及含多棵树的文件见 [docs/toc-input.md](docs/toc-input.md)。`convert` 和词典项目目前还不读取这种文件，应用也还不显示目录树。
+`entry` 按词典的[键规则](#键)查找，也可以是重定向；词头相同的词条用 `index` 区分，从 0 开始。没有 `entry` 的节点是标题节点，没有 `title` 的节点显示词头。报告会列出词条或位置不存在的节点。全部字段以及含多棵树的文件见 [docs/toc-input.md](docs/toc-input.md)。DictTango 应用在阅读模式中显示目录树；供其他应用使用的库函数见[同一文档](docs/toc-input.md#for-applications)。
+
+`convert` 和 `project import` 还会查找 DictTango 应用为 MDX 显示的其他目录文件：MDX 旁边的 `<名称>.toc.ncx`，以及资源中的 `_table_of_content.json`、`<名称>.toc.json` 或扩展名为 `.ncx` 的同名文件。以找到的第一个为准。如果它无法读取，报告会说明原因，生成的词典则没有目录树。`.ncx` 是 EPUB 2 电子书的目录格式，`--toc` 也接受这种文件。
 
 ### 词典项目
 

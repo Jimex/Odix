@@ -1,5 +1,6 @@
 //! Contents trees as an author writes them: `<name>.toc.json`, which `odix-cli build` reads and
-//! `odix-cli export` writes. `docs/toc-input.md` has the format.
+//! `odix-cli export` writes. `docs/toc-input.md` has the format. The contents of an EPUB 2 book
+//! (`.ncx`) are read too, because the apps show both kinds of file; [`find`] looks where they do.
 //!
 //! The file names entries by words. [`resolve`] finds them as a lookup in the finished dictionary
 //! would, before there is one, and [`Resolved::check`] compares the two afterwards.
@@ -20,12 +21,19 @@ use odix_core::{NormProfile, Odix};
 
 use crate::anchors::{self, Anchors};
 use crate::convert;
+use crate::export::sidecar;
+use crate::resources;
+use crate::source_text::{decode_text, read_text};
 
 /// The contents trees of a dictionary that is going to be built.
 #[derive(Clone, Debug, Default)]
 pub struct Toc {
     /// Each tree is a node that stands for the tree itself: it has no target.
     pub trees: Vec<Node>,
+    /// The file, when it was found and not named.
+    pub found: Option<String>,
+    /// Why that file can't be read. There are no trees then.
+    pub unreadable: Option<String>,
     /// What was noticed when the file was read.
     pub unknown_fields: Vec<String>,
     pub incomplete: Vec<String>,
@@ -48,7 +56,7 @@ pub enum Target {
     /// The first one a lookup of this word finds, or with a number that one of the entries with its
     /// headword. Without an anchor in the node, the word may end in `#anchor`.
     Word(String, Option<u32>),
-    /// The entry of this record of the source; None when a merge removed it.
+    /// The entry of this record of the source; None when it was removed, by a merge or from a project.
     Record(Option<usize>),
 }
 
@@ -58,6 +66,9 @@ pub struct TocReport {
     pub trees: usize,
     /// Without the trees themselves.
     pub nodes: usize,
+    /// As in [`Toc`].
+    pub found: Option<String>,
+    pub unreadable: Option<String>,
     /// Nodes whose entry isn't there: headings now.
     pub not_found: Vec<String>,
     /// Nodes with an `index` that no entry has: they open the first one.
@@ -140,8 +151,18 @@ impl<'de> Deserialize<'de> for Raw {
     }
 }
 
+/// Gives every record these nodes lead to the number that `f` makes of its own.
+pub fn renumber(nodes: &mut [Node], f: &dyn Fn(usize) -> usize) {
+    for n in nodes {
+        if let Some(Target::Record(Some(i))) = &mut n.target {
+            *i = f(*i);
+        }
+        renumber(&mut n.children, f);
+    }
+}
+
 /// A title as it is stored: on one line, without spaces around it or in a row.
-fn clean(s: &str) -> String {
+pub fn clean(s: &str) -> String {
     let space = |c: char| c == ' ' || c.is_control();
     s.split(space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
@@ -157,14 +178,81 @@ fn join(path: &str, name: &str) -> String {
     }
 }
 
+/// The contents of an EPUB 2 book as a tree: for each `navPoint` its label and the link, which the
+/// apps take for a word to look up.
+fn read_ncx(xml: &str) -> Result<Raw> {
+    use roxmltree::{Document, Node, ParsingOptions};
+    fn child<'a>(n: Node<'a, 'a>, name: &str) -> Option<Node<'a, 'a>> {
+        // Some files have no namespace, or another one.
+        n.children().find(|c| c.tag_name().name() == name)
+    }
+    fn label(n: Node, name: &str) -> Option<String> {
+        let t = child(child(n, name)?, "text")?;
+        Some(t.descendants().filter(|d| d.is_text()).filter_map(|d| d.text()).collect())
+    }
+    fn points(n: Node, depth: u16) -> Result<Vec<Raw>> {
+        if depth > MAX_DEPTH + 1 {
+            bail!("more than {MAX_DEPTH} levels");
+        }
+        n.children().filter(|c| c.tag_name().name() == "navPoint").map(|p| {
+            let entry = child(p, "content").and_then(|c| c.attribute("src")).map(str::to_owned);
+            Ok(Raw { title: label(p, "navLabel"), entry, children: Some(points(p, depth + 1)?), ..Default::default() })
+        }).collect()
+    }
+    // Most have the DOCTYPE of their format, which is not fetched.
+    let doc = Document::parse_with_options(xml, ParsingOptions { allow_dtd: true, ..Default::default() })?;
+    let map = child(doc.root_element(), "navMap").context("there is no navMap, so this isn't an NCX file")?;
+    Ok(Raw { title: label(doc.root_element(), "docTitle"), children: Some(points(map, 1)?), ..Default::default() })
+}
+
+/// The trees of the contents file that the apps would show for an MDX file: `<name>.toc.json` or
+/// `<name>.toc.ncx` beside it, else one in its MDD files or resource ZIPs. The first one counts, also
+/// when it can't be read.
+pub fn find(mdx: &Path) -> Option<Toc> {
+    let (json, ncx) = (sidecar(mdx, "toc.json"), sidecar(mdx, "toc.ncx"));
+    if let Some(p) = [&json, &ncx].into_iter().find(|p| p.is_file()) {
+        return Some(Toc::of_found(p.display().to_string(), Toc::read(p)));
+    }
+    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let names = ["_table_of_content.json".into(), name(&json), "_table_of_content.ncx".into(), name(&ncx)];
+    let packed = resources::mdx_resources(mdx);
+    match resources::first_member(&packed, &names) {
+        Ok(None) => None,
+        Ok(Some((at, name, data))) => {
+            let what = format!("{name} in {}", at.display());
+            let toc = decode_text(data, Path::new(&what)).and_then(|t| Toc::parse_as(&t, Path::new(&name)));
+            Some(Toc::of_found(what, toc))
+        }
+        // Whoever packs the media says so too, but perhaps nobody does.
+        Err(e) => Some(Toc::of_found("the resources".into(), Err(e))),
+    }
+}
+
 impl Toc {
-    /// Reads a file with one tree, or with a list of them in `trees`.
+    /// Reads a file with one tree, or with a list of them in `trees`; or the contents of an EPUB 2
+    /// book, whose name ends in `.ncx`.
     pub fn read(path: &Path) -> Result<Toc> {
-        Toc::parse(&crate::source_text::read_text(path)?).with_context(|| format!("{} is not a file of contents trees", path.display()))
+        Toc::parse_as(&read_text(path)?, path).with_context(|| format!("{} is not a file of contents trees", path.display()))
+    }
+
+    fn parse_as(text: &str, path: &Path) -> Result<Toc> {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ncx")) { Toc::parse_ncx(text) } else { Toc::parse(text) }
+    }
+
+    fn of_found(file: String, read: Result<Toc>) -> Toc {
+        let toc = read.unwrap_or_else(|e| Toc { unreadable: Some(format!("{e:#}")), ..Default::default() });
+        Toc { found: Some(file), ..toc }
     }
 
     pub fn parse(json: &str) -> Result<Toc> {
-        let mut all: Raw = serde_json::from_str(json)?;
+        Toc::from_raw(serde_json::from_str(json)?)
+    }
+
+    pub fn parse_ncx(xml: &str) -> Result<Toc> {
+        Toc::from_raw(read_ncx(xml)?)
+    }
+
+    fn from_raw(mut all: Raw) -> Result<Toc> {
         let mut out = Toc::default();
         let trees = match all.trees.take() {
             Some(t) if all.children.is_none() => {
@@ -432,6 +520,9 @@ impl<'a> Words<'a> {
 #[derive(Debug)]
 pub struct Resolved {
     pub trees: Vec<Built>,
+    /// The same trees as they were given, but for nodes whose entry was found: those have its record
+    /// and the place in it.
+    pub located: Vec<Node>,
     pub report: TocReport,
     found: Vec<Found>,
 }
@@ -473,10 +564,17 @@ pub fn resolve<'a>(toc: &Toc, r: &'a Records<'a>, job: &'a dyn Job) -> Result<Re
     toc.trees.iter().for_each(|t| keys(t, r.norm, &mut wanted));
     job::check(job)?;
     let words = Words::new(r, wanted);
-    let report = TocReport { trees: toc.trees.len(), incomplete: toc.incomplete.clone(), unknown_fields: toc.unknown_fields.clone(), ..Default::default() };
+    let report = TocReport {
+        trees: toc.trees.len(),
+        found: toc.found.clone(),
+        unreadable: toc.unreadable.clone(),
+        incomplete: toc.incomplete.clone(),
+        unknown_fields: toc.unknown_fields.clone(),
+        ..Default::default()
+    };
     let mut w = Walk { words, job, next: 0, report, found: Vec::new() };
-    let trees = toc.trees.iter().map(|t| w.node(t, None)).collect::<Result<_>>()?;
-    Ok(Resolved { trees, report: w.report, found: w.found })
+    let (trees, located) = w.nodes(&toc.trees, None)?;
+    Ok(Resolved { trees, located, report: w.report, found: w.found })
 }
 
 struct Walk<'a> {
@@ -489,12 +587,23 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
+    fn nodes(&mut self, all: &[Node], path: Option<&str>) -> Result<(Vec<Built>, Vec<Node>)> {
+        let (mut built, mut located) = (Vec::with_capacity(all.len()), Vec::with_capacity(all.len()));
+        for n in all {
+            let (b, l) = self.node(n, path)?;
+            built.push(b);
+            located.push(l);
+        }
+        Ok((built, located))
+    }
+
     /// `path` is that of the node above; None for a tree.
-    fn node(&mut self, n: &Node, path: Option<&str>) -> Result<Built> {
+    fn node(&mut self, n: &Node, path: Option<&str>) -> Result<(Built, Node)> {
         job::check(self.job)?;
         let number = self.next;
         self.next += 1;
         let mut out = Built { slug: n.slug.clone(), expanded: n.expanded, ..Default::default() };
+        let mut located = Node { title: n.title.clone(), target: n.target.clone(), anchor: n.anchor.clone(), slug: n.slug.clone(), expanded: n.expanded, children: Vec::new() };
         let word = match &n.target {
             Some(Target::Word(w, _)) => w.as_str(),
             _ => "",
@@ -513,6 +622,7 @@ impl Walk<'_> {
             }
             out.entry = Some(r.input_index[record]);
             out.anchor = anchor;
+            (located.target, located.anchor) = (Some(Target::Record(Some(record))), out.anchor.clone());
             self.found.push(Found { node: number, path: here.clone(), entry: r.input_index[record], word: by, anchor: out.anchor.clone() });
         } else if n.target.is_some() {
             self.report.not_found.push(if word.is_empty() { here.clone() } else { format!("{here} → {word:?}") });
@@ -521,8 +631,8 @@ impl Walk<'_> {
         if path.is_some() {
             self.report.nodes += 1;
         }
-        out.children = n.children.iter().map(|c| self.node(c, Some(&here))).collect::<Result<_>>()?;
-        Ok(out)
+        (out.children, located.children) = self.nodes(&n.children, Some(&here))?;
+        Ok((out, located))
     }
 
     /// The record a node opens, the word that led there, and the place in it.
@@ -555,6 +665,12 @@ impl Walk<'_> {
 }
 
 impl Resolved {
+    /// The nodes that open a place in an entry: the path of each, the index of the entry among those
+    /// that are built, and the anchor.
+    pub fn places(&self) -> impl Iterator<Item = (&str, usize, &str)> {
+        self.found.iter().filter_map(|f| Some((f.path.as_str(), f.entry, f.anchor.as_deref()?)))
+    }
+
     /// Compares the trees with the finished file, where each word must find the entry of its node,
     /// and looks for the anchors, which it reports. Returns what is wrong.
     pub fn check(&mut self, odix: &Odix, entry_id_of: &[u32], job: &dyn Job) -> Result<Vec<String>> {
@@ -635,6 +751,40 @@ mod tests {
         let two = Toc::parse(&format!(r#"{{"trees":[{one},{{"title":"U","children":[{{"entry":"a"}}]}}]}}"#)).unwrap();
         assert_eq!(Toc::parse(&two.to_json().unwrap()).unwrap().trees, two.trees);
         assert_eq!((two.trees.len(), &two.trees[0]), (2, &t.trees[0]));
+    }
+
+    #[test]
+    fn the_contents_of_a_book_are_read() {
+        let ncx = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" "http://www.daisy.org/z3986/2005/ncx-2005-1.dtd">
+            <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+              <head><meta name="dtb:depth" content="2"/></head>
+              <docTitle><text>A  book</text></docTitle>
+              <navMap>
+                <navLabel><text>not a node</text></navLabel>
+                <navPoint id="b" playOrder="2"><navLabel><text>Fruit &amp; <!-- x -->nuts</text></navLabel><content src="fruit"/>
+                  <navPoint id="c" playOrder="3"><navLabel><text><![CDATA[a<b]]></text></navLabel><content src="a#b"/></navPoint>
+                </navPoint>
+                <navPoint id="a" playOrder="1"><navLabel><text/></navLabel><content/></navPoint>
+              </navMap>
+              <pageList><navPoint/></pageList>
+            </ncx>"#;
+        let t = Toc::parse_ncx(ncx).unwrap();
+        let word = |w: &str| Some(Target::Word(w.into(), None));
+        let inner = Node { title: Some("a<b".into()), target: word("a#b"), ..Default::default() };
+        let fruit = Node { title: Some("Fruit & nuts".into()), target: word("fruit"), children: vec![inner], ..Default::default() };
+        // In the order of the file, whatever playOrder says.
+        assert_eq!(t.trees, [Node { title: Some("A book".into()), children: vec![fruit, Node::default()], ..Default::default() }]);
+        assert_eq!(t.incomplete, ["A book › (no title): neither a title nor an entry"]);
+        // Without a namespace.
+        let bare = |inside: &str| Toc::parse_ncx(&format!("<ncx><navMap>{inside}</navMap></ncx>"));
+        assert_eq!(bare(r#"<navPoint><content src="a"/></navPoint>"#).unwrap().trees[0].children[0].target, word("a"));
+        let deep = |n: usize| bare(&format!("{}{}", r#"<navPoint><content src="a"/>"#.repeat(n), "</navPoint>".repeat(n)));
+        assert!(deep(32).is_ok() && format!("{:#}", deep(33).unwrap_err()).contains("32 levels"));
+        assert!(deep(100_000).is_err());
+        for (bad, why) in [("<ncx><navMap>", "never closed"), ("<html><body/></html>", "no navMap"), ("{}", "1:1"), ("", "")] {
+            assert!(format!("{:#}", Toc::parse_ncx(bad).unwrap_err()).contains(why), "{bad}");
+        }
     }
 
     #[test]

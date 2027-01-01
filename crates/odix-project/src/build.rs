@@ -277,8 +277,7 @@ impl Snapshot {
     fn capture(folder: &Path, m: &Manifest, profile: &str, place: &Place, opts: &BuildOptions, files: &Listing, job: &dyn Job) -> Result<Snapshot> {
         job::check(job)?;
         let d = &m.dictionary;
-        let db = Database::open(&folder.join("data").join("project.db"), m.project_id, d.key_rules(), BodyRules::new(d.content), false)?;
-        db.freeze()?;
+        let db = database(folder, m)?;
         let modified = db.modified()?;
         let to_check = if opts.check { Some((MediaNames::read(folder, m)?, db.is_stale()?)) } else { None };
         // `{}` for a project that wasn't imported: nothing is known of where it came from.
@@ -342,6 +341,7 @@ impl Snapshot {
             source_note: Some(self.source_note),
             custom: d.custom.clone(),
             user_data: self.user_data,
+            toc: self.source.toc.clone(),
             ..Default::default()
         };
         o.settings.level = self.profile.level;
@@ -353,12 +353,20 @@ impl Snapshot {
         if let Some(v) = &report.verify {
             // No lookup can find a word without a key. `convert` keeps such entries too.
             let (entries, redirects) = self.source.without_key(&d.key_rules());
-            if v.lookup_failures > entries || v.redirect_failures > redirects || v.body_mismatches + v.headword_mismatches > 0 {
+            if v.lookup_failures > entries || v.redirect_failures > redirects || v.body_mismatches + v.headword_mismatches + v.toc_failures > 0 {
                 return Err(Error::BuildCheck(v.examples.join("; ")));
             }
         }
         Ok((m.file_name.clone(), report))
     }
+}
+
+/// A project's database for reading, as it is now.
+pub(crate) fn database(folder: &Path, m: &Manifest) -> Result<Database> {
+    let d = &m.dictionary;
+    let db = Database::open(&folder.join("data").join("project.db"), m.project_id, d.key_rules(), BodyRules::new(d.content), false)?;
+    db.freeze()?;
+    Ok(db)
 }
 
 /// The templates of a project whose database this is, as [`crate::Project::templates`] gives them.

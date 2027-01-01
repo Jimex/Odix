@@ -9,21 +9,21 @@ use odix_core::format::JsonMeta;
 use odix_core::view::engine::{entry_link, SCHEMA};
 use odix_core::view::{json, Fields, Views};
 use odix_core::{ContentType, Renderer, Templates};
-use odix_tools::convert::{resolve_links, Link, Source};
+use odix_tools::convert::{Link, Source};
 use odix_tools::job::{Job, Meter, Phase};
+use odix_tools::toc::Node;
 use odix_tools::{anchors, links, templates};
 use jsonschema::Validator;
 use rayon::prelude::*;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::build::{read_views, templates_of};
+use crate::build::{database, read_views, templates_of};
 use crate::bulk::{entry_links, link_words};
-use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::manifest::{Dictionary, Manifest, ManifestFile, ResourceKind};
 use crate::media;
 use crate::source::ProjectSource;
-use crate::text::BodyRules;
+use crate::toc;
 
 /// A media file that is linked but isn't in the project.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +103,13 @@ pub struct Check {
     /// open the entry at its start. A script may still make the element, so they aren't counted as
     /// problems, and only [`CheckOptions::anchors`] has them looked for.
     pub missing_anchors: Vec<String>,
+    /// Nodes of the contents trees whose word nothing has, or whose entry was deleted, by their path. A
+    /// build makes them headings.
+    pub contents_nowhere: Vec<String>,
+    /// Links to contents nodes, `toc://slug`, whose slug no node has, by slug.
+    pub contents_links: Vec<DeadLink>,
+    /// Contents nodes whose anchor isn't in their entry, like `missing_anchors`.
+    pub contents_anchors: Vec<String>,
     /// The keys or hashes were made by other rules than the manifest's. This doesn't change what
     /// is built, and opening the project for writing puts it right, so it isn't a problem.
     pub stale: bool,
@@ -110,15 +117,15 @@ pub struct Check {
 
 impl Check {
     pub fn problems(&self) -> usize {
-        self.nowhere.len() + self.circles.len() + self.without_key.0 + self.without_key.1 + self.control_characters.len() + self.view_problems.len() + self.wrong_entries.len() + self.against_schema.len() + self.missing_media.len() + self.missing_sources.len() + self.library_problems.len()
+        self.nowhere.len() + self.circles.len() + self.without_key.0 + self.without_key.1 + self.control_characters.len() + self.view_problems.len() + self.wrong_entries.len() + self.against_schema.len() + self.missing_media.len() + self.missing_sources.len() + self.library_problems.len() + self.contents_nowhere.len() + self.contents_links.len()
     }
 }
 
 /// What a check looks for besides what it always does.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CheckOptions {
-    /// Whether the anchors of redirects are in their entries. This takes a second look at every entry
-    /// that a redirect with an anchor leads to.
+    /// Whether the anchors of redirects and contents nodes are in their entries. This takes a second
+    /// look at every entry that one with an anchor leads to.
     pub anchors: bool,
 }
 
@@ -134,9 +141,7 @@ pub fn check_with(manifest: &Path, opts: &CheckOptions, job: &dyn Job) -> Result
     let folder = path.parent().unwrap_or(&path);
     let file = ManifestFile::open(&path)?;
     let m = file.get();
-    let d = &m.dictionary;
-    let db = Database::open(&folder.join("data").join("project.db"), m.project_id, d.key_rules(), BodyRules::new(d.content), false)?;
-    db.freeze()?;
+    let db = database(folder, m)?;
     let stale = db.is_stale()?;
     let media = MediaNames::read(folder, m)?;
     let templates = templates_of(folder, &db)?;
@@ -187,7 +192,8 @@ pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, views: 
     let mut out = Check { stale, missing_sources: media.missing_sources, library_problems: media.library_problems, ..Default::default() };
     let names = media.names;
     let links = src.all_links();
-    let found = resolve_links(&|i| src.key(i), &links, &src.anchors, &rules, job)?;
+    let found = src.resolve(&rules, job)?;
+    let mut contents = src.toc.as_ref().map(|t| toc::resolve(t, src, &found, &rules, job)).transpose()?;
     let name = |&i: &usize| {
         let place = src.anchors.get(&i).map_or(String::new(), |a| format!("#{a}"));
         match &links[i] {
@@ -197,6 +203,7 @@ pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, views: 
         }
     };
     out.nowhere = found.nowhere.iter().map(name).chain(src.to_deleted.iter().cloned()).collect();
+    out.contents_nowhere = contents.as_mut().map(|c| std::mem::take(&mut c.report.not_found)).unwrap_or_default();
     out.circles = found.loops.iter().map(name).collect();
     out.entries = src.entry_count();
     out.redirects = links.len() - out.entries + src.to_deleted.len();
@@ -205,6 +212,9 @@ pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, views: 
 
     let mut missing: BTreeMap<String, MissingMedia> = BTreeMap::new();
     let mut dead: BTreeMap<String, DeadLink> = BTreeMap::new();
+    let mut no_slug: BTreeMap<String, DeadLink> = BTreeMap::new();
+    let mut slugs = HashSet::new();
+    src.toc.iter().for_each(|t| add_slugs(&t.trees, &mut slugs));
     let html = matches!(d.content, ContentType::Html | ContentType::HtmlCompact | ContentType::Json);
     if html || d.content == ContentType::Markdown {
         let lost: HashSet<usize> = found.nowhere.iter().chain(&found.loops).copied().collect();
@@ -215,6 +225,12 @@ pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, views: 
                 let path = resource_path(u).unwrap_or_else(|| u.trim().to_owned());
                 if !names.contains(&path) {
                     missing.entry(path.clone()).or_insert_with(|| MissingMedia { path, links: 0, first: first() }).links += 1;
+                }
+            }
+            for u in links::urls(text).map(str::trim).filter(|u| html && u.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("toc://")) && !u.contains("{{")) {
+                let slug = u[6..].trim_end_matches('/');
+                if !slugs.contains(slug) {
+                    no_slug.entry(slug.to_owned()).or_insert_with(|| DeadLink { word: slug.to_owned(), links: 0, first: first() }).links += 1;
                 }
             }
             for link in entry_links(text) {
@@ -236,9 +252,12 @@ pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, views: 
                 search(&links::rewrite(s), &|| format!("compact style {n}"));
             }
         }
-        // The places that redirects lead to, by entry: redirect and anchor.
+        // The places that redirects and contents nodes lead to, by entry, with the anchor. The nodes
+        // are numbered after all records.
+        let nodes: Vec<(&str, usize, &str)> = contents.iter().filter(|_| opts.anchors).flat_map(|c| c.places()).collect();
         let mut places: HashMap<usize, Vec<(usize, &str)>> = HashMap::new();
         found.anchors.iter().filter(|a| opts.anchors && src.key(a.0) != src.key(a.1)).for_each(|&(r, e, via)| places.entry(e).or_default().push((r, &src.anchors[&via])));
+        nodes.iter().enumerate().for_each(|(n, &(_, e, a))| places.entry(e).or_default().push((src.len() + n, a)));
         let mut lost: BTreeSet<usize> = places.values().flatten().map(|p| p.0).collect();
         let styles = styles_from_meta(&d.compact_styles);
         let mut meter = Meter::new(job, Phase::Read, Some(out.entries as u64))?;
@@ -275,11 +294,21 @@ pub(crate) fn run(m: &Manifest, src: &ProjectSource, shared: &Templates, views: 
             }
         }
         meter.finish();
+        let of_nodes = lost.split_off(&src.len());
         out.missing_anchors = lost.iter().map(name).collect();
+        out.contents_anchors = of_nodes.iter().map(|i| nodes[i - src.len()]).map(|(path, e, a)| format!("{path} → {}#{a}", src.key(e))).collect();
     }
+    out.contents_links = no_slug.into_values().collect();
     out.dead_links = dead.into_values().collect();
     out.missing_media = missing.into_values().collect();
     Ok(out)
+}
+
+fn add_slugs<'a>(nodes: &'a [Node], out: &mut HashSet<&'a str>) {
+    for n in nodes {
+        out.extend(n.slug.as_deref());
+        add_slugs(&n.children, out);
+    }
 }
 
 /// Entries in JSON looked at together, on all processors.

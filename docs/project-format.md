@@ -17,7 +17,7 @@ A project is the editable form of one dictionary: a folder that an editor (ODIX 
 ```text
 example-english/
 ├── example-english.odixproj    the manifest
-├── data/project.db             entries, redirects, origins, history
+├── data/project.db             entries, redirects, contents trees, origins, history
 ├── templates/                  page_head.html … (as `odix-cli build --templates` reads them)
 ├── views/                      entry.html … of a dictionary in JSON (as `odix-cli build --views` reads them)
 ├── resources/                  loose media files
@@ -93,7 +93,7 @@ SQLite, one database for each project. `application_id` marks the file and `user
 
 ```sql
 PRAGMA application_id = 0x4F445850;  -- "ODXP"
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
 
 -- project_id, revision, modified, key_rules, body_rules
 CREATE TABLE info (
@@ -179,7 +179,7 @@ CREATE TABLE change_set (
 CREATE TABLE change_item (
   set_id INTEGER NOT NULL REFERENCES change_set (id) ON DELETE CASCADE,
   ord    INTEGER NOT NULL,
-  kind   INTEGER NOT NULL,               -- 0 entry, 1 redirect
+  kind   INTEGER NOT NULL,               -- 0 entry, 1 redirect, 2 contents node
   uid    BLOB NOT NULL CHECK (length(uid) = 16),
   row    TEXT,                           -- the other state as JSON, blobs in hex; NULL: the row didn't exist
   codec  INTEGER,                        -- the other text, when the text changed
@@ -203,9 +203,28 @@ CREATE TABLE moved_entry (               -- the hashes of a text before and afte
   after    BLOB NOT NULL CHECK (length(after) = 8),
   PRIMARY KEY (entry_id, move_id)
 ) STRICT, WITHOUT ROWID;
+
+-- Contents trees, see "Contents trees".
+CREATE TABLE toc_node (
+  id           INTEGER PRIMARY KEY,
+  uid          BLOB NOT NULL UNIQUE CHECK (length(uid) = 16),
+  parent       BLOB REFERENCES toc_node (uid), -- NULL: a tree
+  ord          INTEGER NOT NULL,         -- its place among its siblings
+  title        TEXT,                     -- NULL: the headword
+  target       TEXT,                     -- a word that nothing has yet
+  target_index INTEGER,                  -- which entry of that word, when not the first
+  target_uid   BLOB REFERENCES entry (uid), -- or the entry
+  anchor       TEXT,
+  slug         TEXT,
+  expanded     INTEGER NOT NULL DEFAULT 0,
+  CHECK (target IS NULL OR target_uid IS NULL),
+  CHECK (target_index IS NULL OR target IS NOT NULL)
+) STRICT;
+CREATE INDEX toc_children ON toc_node (parent, ord);
+CREATE INDEX toc_target ON toc_node (target_uid) WHERE target_uid IS NOT NULL;
 ```
 
-`info.revision` goes up by one with every transaction that changes the project. `info.modified` is the time of the last change that reaches the built file: an entry or redirect added, deleted, renamed, reordered or given another text. It is empty after an import, and a new `status` doesn't touch it. `updated_at` is the time a row itself was last changed; moving an entry among others doesn't count.
+`info.revision` goes up by one with every transaction that changes the project. `info.modified` is the time of the last change that reaches the built file: an entry or redirect added, deleted, renamed, reordered or given another text, or other contents trees. It is empty after an import, and a new `status` doesn't touch it. `updated_at` is the time a row itself was last changed; moving an entry among others doesn't count.
 
 ### Entries and redirects
 
@@ -223,6 +242,17 @@ CREATE TABLE moved_entry (               -- the hashes of a text before and afte
 - **An edit** changes the anchor on its own. A new key or target leaves it, and so does renaming the headword it leads to.
 - **An anchor** may not be empty, have spaces around it or contain control characters.
 - **Databases before format 4** have no such column. They are read and built as if no redirect had an anchor, and get the column when they are opened for writing. Their redirects to `word#anchor` lead nowhere, since that was taken for a word. Importing the same source again as a newer version offers the word and the anchor instead, as a change that is preselected.
+
+### Contents trees
+
+The trees of the [`TOCS` section](spec.md#table-of-contents) are rows of `toc_node`. [The format of their files](toc-input.md) says what a node has; here `title`, `anchor`, `slug` and `expanded` mean the same.
+
+- **A tree** is a row without `parent`. Its `title` is the tree's name, and it has no target.
+- **A node names its entry** by `target_uid`, so it stays with the entry when that is renamed, moved or gets another text. Without a `title` it shows the entry's present headword.
+- **A word that nothing has** stays in `target`, with its index, and is looked up again by every build, as in a file. So it finds its entry as soon as there is one.
+- **When its entry is deleted,** the row keeps `target_uid`. A build makes the node a heading, with its title or else the headword, even when another entry has the same headword. Undo brings the entry back, and the node with it.
+- **Setting trees** replaces all rows at once, as one step that can be undone. The same trees again change nothing. The words of a file become entries then, and a redirect becomes the entry and the place it leads to.
+- **Databases before format 5** have no such table. They are read and built as if there were no trees, and get it when they are opened for writing.
 
 ### Order
 
@@ -300,7 +330,7 @@ Entries in JSON are always laid out by an import, each field and item on a line 
 
 ### Undo
 
-Each save is one change set. An item holds the *other* state of a row: the state before the change or, once undone, the state after it. Undo and redo are the same step: swap the item with the row and turn `undone` over. `norm_key` isn't in the item, and a text that comes back is hashed again, because the rules may have changed since. Sets are undone from the newest back, and a new change after an undo removes the undone sets.
+Each save is one change set. An item holds the *other* state of a row: the state before the change or, once undone, the state after it. Undo and redo are the same step: swap the item with the row and turn `undone` over. Nodes of contents trees are items like entries and redirects. `norm_key` isn't in the item, and a text that comes back is hashed again, because the rules may have changed since. Sets are undone from the newest back, and a new change after an undo removes the undone sets.
 
 Templates, media and the manifest are plain files, so this history doesn't cover them. [Snapshots](#snapshots) hold the templates and the manifest, but not the media. The one step that covers templates too is [moving markup](#moving-markup). The import that makes a project isn't a change set. One [into a project that already has entries](#importing-into-a-project) is: a single step.
 
@@ -398,7 +428,7 @@ example-shared/
 - **Building doesn't need that lock,** so `odix-cli` can build a project that is open in Studio.
 - **WAL mode** with foreign keys on. A copy of the folder is only complete when the project is closed; an editor copies an open one with `VACUUM INTO`. Network folders aren't supported, because WAL doesn't work on them.
 - **A newer database format** is refused. An older one can be read, compared and built as it is. When it is opened for writing, a snapshot that is kept is made first, and then the database is changed in one transaction. Programs that know only the older format refuse the changed project, but going back to an older snapshot always works.
-- **Format 2** added `follows`, `set_id`, `header` and `footer` to `import`. **Format 3** added `markup_move` and `moved_entry`.
+- **Format 2** added `follows`, `set_id`, `header` and `footer` to `import`. **Format 3** added `markup_move` and `moved_entry`, **format 4** `redirect.anchor`, and **format 5** `toc_node`.
 
 ## Snapshots
 
@@ -416,10 +446,10 @@ An editor keeps the texts it hasn't saved in `.work/session-<uuid>/`, one folder
 
 `import` makes a new project from an MDX file or MDict source text.
 
-The source is one MDX file, or one or more text files read in order. Beside the first text file, the files `odix-cli export` writes are used too: `<name>.meta.json` for the settings, and the folders `<name>.templates`, `<name>.views` and `<name>.user`.
+The source is one MDX file, or one or more text files read in order. Beside the first text file, the files `odix-cli export` writes are used too: `<name>.meta.json` for the settings, `<name>.toc.json` for the contents trees, and the folders `<name>.templates`, `<name>.views` and `<name>.user`. For an MDX file the trees are [those that `convert` finds](toc-input.md#convert).
 
 1. Records are read and prepared by the same code as `convert`. The shared page markup it finds goes to `templates/`, and entries are stored without it.
-2. Entries, redirects and their origins go into a new database. Indexes are made at the end.
+2. Entries, redirects, contents trees and the entries' origins go into a new database. Indexes are made at the end.
 3. The MDD files and loose files beside the source go into one ZIP in `packages/`.
 4. The manifest is written, with a new `project_id` and `uuid`. The case rule comes from the source, as in `convert`.
 
@@ -445,6 +475,8 @@ A failed or cancelled import leaves no project behind.
 
 - **a newer version** of an earlier import, or **another dictionary**: an MDX file, source text or an `.odix` file. The author says which.
 - **changes to the project's own dictionary**: a [patch](#patches), or an `.odix` file with the project's own UUID, such as a build into which DictTango merged edits. These are recognised.
+
+**Contents trees aren't compared.** They stay as they are, whatever the source has. When it has some and the project has none, a warning says so; `project toc --set` can take them.
 
 First the source is compared, which changes nothing. Then the differences are taken as chosen, all in one step. **What the author did is never changed or deleted unless they choose it.** An import doesn't stop for open conflicts, which can be hundreds: they keep the author's text.
 
@@ -613,6 +645,7 @@ The pipeline gets a `Source` with the entries in list order, as built text, then
 | Views | `views/`, when `content` is `json`; without `entry.html` nothing is built |
 | Resources | The ZIP packed in the snapshot |
 | USER section | `user/` |
+| Contents trees | `toc_node`, with entries as records, and words as in a file |
 | Level, full-text index, check | The profile |
 
 A build can be told to [minify](#layout-and-minifying) the entries, and to leave the media out. These aren't in the manifest: a program that didn't know them would build something else without saying so.
@@ -666,6 +699,7 @@ odix-cli project update <x.odixproj> <x.mdx | x.odix | source.txt…> (--newer[=
     [--conflicts keep|take|beside] [--gone keep|delete] [--no-media] [--review]
 odix-cli project update <x.odixproj> <patch.jsonl… | own.odix> [the same options]
 odix-cli project build <x.odixproj> [--profile release] [-o folder] [--minify] [--no-media]
+odix-cli project toc <x.odixproj> [--set <x.toc.json | x.ncx> | --get <file> [--force] | --remove]
 odix-cli project check <x.odixproj>
 odix-cli project info <x.odixproj> [--json]
 odix-cli solution build <x.odixsln> [--profile release]
@@ -673,18 +707,22 @@ odix-cli solution build <x.odixsln> [--profile release]
 
 `update` takes what is preselected, except as the options say, and lists the conflicts. `--newer` follows what the project was made from, or the import with that number, and always its newest version.
 
+`toc` shows the contents trees, puts those of a file in their place, writes them to a file as `odix-cli export` does, or removes them. A file with a mistake changes nothing. `--get` writes a node whose entry was deleted as a heading and says so.
+
 `build` prints the paths of the new files, and `info` those of each profile's current generation and of the libraries. `check` changes nothing, and fails when it finds a problem:
 
 - redirects that lead nowhere or in circles
 - media that are linked but missing, in entries, templates and compact styles (HTML only; names are compared with case)
 - media sources of the manifest that are missing
 - libraries that can't be used, and items of `only` that match nothing
+- contents nodes whose word nothing has, or whose entry was deleted
+- links `toc://slug` to a contents node that doesn't exist (HTML only)
 - blank headwords and keys, and ones with control characters
 - in a dictionary in JSON: mistakes in the views, entries that aren't JSON or that the views can't show, and entries that don't fit `views/schema.json`, each with the first thing that is wrong
 
 `schema.json` is a [JSON Schema](https://json-schema.org). Nothing but the check and editors use it: an entry that doesn't fit can still be built. A schema can't refer to other files or to the network.
 
-Four things are only mentioned: a pointer in `json` that fits no field of any entry, links to words that no entry and no redirect has, because many dictionaries have them, redirects whose anchor isn't in their entry, because a script may make the element, and stale keys, because they don't change what is built. An editor looks for the anchors only when it is asked to, since that takes a second look at each of these entries. Links in HTML and Markdown count, also those in templates and compact styles, unless a placeholder is in them.
+Four things are only mentioned: a pointer in `json` that fits no field of any entry, links to words that no entry and no redirect has, because many dictionaries have them, redirects and contents nodes whose anchor isn't in their entry, because a script may make the element, and stale keys, because they don't change what is built. An editor looks for the anchors only when it is asked to, since that takes a second look at each of these entries. Links in HTML and Markdown count, also those in templates and compact styles, unless a placeholder is in them.
 
 `solution build` is "Build All" of a [Solution](#solutions). `--profile` replaces the profile the Solution names, for this run. It names each project, prints what `project build` prints for it, and fails when a project was not built, or when none is marked.
 
@@ -815,6 +853,12 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - Stopped at any point, a move, its undo or its redo leaves the state before or after, for builds and snapshots too.
 - A template that was changed since stops undo; going back all the same makes a snapshot first.
 
+**Contents trees**
+- Random dictionaries with random trees: a project made of the source builds the same `TOCS` section as `convert`, and so do the trees when they are written out and set again, which changes nothing.
+- Nodes stay with their entries when those are renamed, reordered, deleted and brought back.
+- Undo and redo of trees between edits of entries restore each state; cancelled at every check, they and setting trees leave the database as it was.
+- A project of format 4 is read, checked, built and changed.
+
 **Changing many entries**
 - With random links and renamed headwords, every link leads to the same entries afterwards; those that led elsewhere, or to entries that weren't all renamed, are the same bytes. One undo restores the exact rows.
 - Links in each form: scheme, quotes, fragment, encoded or not, special characters, Markdown.
@@ -829,9 +873,10 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 
 ## Left for later
 
-- Importing into a project: headwords that were renamed in the source (they show as one gone and one new), mixing two texts, and the source's settings, templates and author's data.
+- Importing into a project: headwords that were renamed in the source (they show as one gone and one new), mixing two texts, and the source's settings, templates, contents trees and author's data.
 - A new project from an `.odix` file. `odix-cli export` and `project import` do it in two steps.
 - Moving markup from the templates back into the entries, other than by undo, and moving it with `odix-cli`.
+- Changing single nodes of contents trees, for an editor.
 - Page entries: the format has them, but the pipeline doesn't write them yet.
 - A text form of the entries for Git, project packages.
 - Importing entries from JSON Lines.

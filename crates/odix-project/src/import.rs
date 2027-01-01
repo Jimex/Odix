@@ -15,6 +15,7 @@ use odix_tools::merge::is_json_patch;
 use odix_tools::odix_source::OdixSource;
 use odix_tools::resources::{self, ResReport};
 use odix_tools::source_text::TextSource;
+use odix_tools::toc::TocReport;
 use odix_tools::{templates, user_data, views};
 use sha2::{Digest, Sha256};
 
@@ -26,6 +27,7 @@ use crate::manifest::{as_file_name, Manifest, Resource, ResourceKind};
 use crate::media;
 use crate::project::{in_new_folder, lock, Project};
 use crate::text::BodyRules;
+use crate::toc;
 
 /// Texts read back and stored at a time.
 const BATCH_BYTES: usize = 8 << 20;
@@ -68,6 +70,8 @@ pub struct ImportReport {
     /// What was packed into `packages/`; `None` when the source has no media.
     pub media: Option<ResReport>,
     pub user_items: usize,
+    /// What became of the contents trees that came with the source.
+    pub toc: Option<TocReport>,
     /// Settings, templates and user data found beside a source text.
     pub found: Vec<PathBuf>,
     /// Things worth telling the author that didn't stop the import.
@@ -79,7 +83,8 @@ pub struct ImportReport {
 /// failed or cancelled import leaves no project behind.
 ///
 /// Media are taken from beside the first file as `convert` does. So is a `<name>.user` folder and,
-/// for source text, what `export` writes: `<name>.meta.json`, `<name>.templates` and `<name>.views`.
+/// for source text, what `export` writes: `<name>.meta.json`, `<name>.templates`, `<name>.views` and
+/// `<name>.toc.json`. An MDX file's contents trees are those `convert` takes.
 pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn Job) -> Result<(Project, ImportReport)> {
     if let Some(f) = files.iter().find(|f| matches!(kind_of(f), Kind::Odix | Kind::Patch)) {
         return Err(Error::Invalid(format!("a new project can't be made from {}; `odix-cli export` writes an .odix file as source text, which can be imported", f.display())));
@@ -88,6 +93,10 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
     let first = &files[0];
     let stem = stem(first);
     let mut rep = ImportReport { warnings, ..Default::default() };
+    let contents = toc::of_source(first, kind_of(first))?;
+    if let Some((t, why)) = contents.as_ref().and_then(|t| Some((t, t.unreadable.as_ref()?))) {
+        rep.warnings.push(format!("the contents trees were left out, because {} can't be read: {why}", t.found.as_deref().unwrap_or("their file")));
+    }
     let was_given = given.is_some();
     let given = given.or_else(|| (!opts.find_shared).then(Templates::default));
     let mut o = Options { expand_compact: opts.expand_compact, given_templates: given, link_anchors: opts.link_anchors, casefold_from_source: true, ..Default::default() };
@@ -153,6 +162,15 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
             let mut meter = Meter::new(job, Phase::Write, Some(src.len() as u64))?;
             let mut last: HashMap<&str, i64> = HashMap::new();
             let (mut batch, mut bytes) = (Vec::new(), 0);
+            // By record, when they are needed.
+            let mut rows = vec![0; if contents.is_some() { src.len() } else { 0 }];
+            let mut store = |batch: &[NewEntry]| -> Result<()> {
+                let ids = bulk.entries(id, batch)?;
+                if !rows.is_empty() {
+                    batch.iter().zip(ids).for_each(|(e, id)| rows[e.record] = id);
+                }
+                Ok(())
+            };
             for (i, link) in prepared.links.iter().enumerate() {
                 meter.add(1)?;
                 match link {
@@ -180,13 +198,18 @@ pub fn import(files: &[PathBuf], folder: &Path, opts: &ImportOptions, job: &dyn 
                     }
                 }
                 if bytes >= BATCH_BYTES || batch.len() >= 10_000 {
-                    bulk.entries(id, &batch)?;
+                    store(&batch)?;
                     batch.clear();
                     bytes = 0;
                 }
             }
-            bulk.entries(id, &batch)?;
+            store(&batch)?;
             meter.finish();
+            if let Some(t) = &contents {
+                let (trees, report) = toc::of_import(t, src, &prepared, &rows, &m.dictionary.key_rules(), job)?;
+                bulk.toc(&trees)?;
+                rep.toc = Some(report);
+            }
             Ok(())
         })?;
 

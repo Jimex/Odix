@@ -29,6 +29,7 @@ use crate::project::Project;
 use crate::shared::Cut as SharedCut;
 use crate::snapshot;
 use crate::text::BodyRules;
+use crate::toc;
 
 mod media;
 mod patch;
@@ -452,6 +453,11 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
         return Err(Error::Invalid(format!("{:?} is an alias, which can't be imported", src.key(i))));
     }
     let keys: Vec<Box<str>> = (0..src.len()).map(|i| src.key(i).into()).collect();
+    if let Some(t) = if follows.is_some() && db.toc_counts()?.0 == 0 { toc::of_source(&files[0], first_of(files)?.1).ok().flatten() } else { None } {
+        if !t.trees.is_empty() {
+            warnings.push("the source has contents trees and the project has none; an update leaves them out, but they can be imported on their own (`odix-cli project toc --set`)".into());
+        }
+    }
     let note = convert::source_note(&*src, prepared.links.iter().flatten().count());
     // Source text is in memory; from here on only the temporary file is needed.
     drop(src);

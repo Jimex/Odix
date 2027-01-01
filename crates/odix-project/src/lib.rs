@@ -24,6 +24,7 @@ pub mod snapshot;
 mod source;
 pub mod styles;
 pub mod text;
+mod toc;
 pub mod update;
 
 pub use db::{Database, Edit, Entry, EntryStatus, Import, Redirect, Target};

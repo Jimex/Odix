@@ -21,6 +21,7 @@ use jni::JNIEnv;
 
 use odix_core::format::sec;
 use odix_core::resource::{self, CaseMatch};
+use odix_core::toc::{Node, Toc};
 use odix_core::{render, CaseFold, EntryRef, Found, HostPage, Odix, PageEntry, Part};
 
 pub struct Dict {
@@ -186,6 +187,55 @@ impl Dict {
         Ok(self.odix.page_content(&[])?.part(p, &host_page(host)?))
     }
 
+    /// The contents trees as rows of root node and name; "" when the file has none. The name is ""
+    /// when the author gave none.
+    pub fn toc_trees(&self) -> anyhow::Result<String> {
+        let mut out = String::new();
+        if let Some(t) = self.odix.toc()? {
+            for tree in t.trees() {
+                let tree = tree?;
+                toc_row(&mut out, &[&tree.root.to_string(), tree.name]);
+            }
+        }
+        Ok(out)
+    }
+
+    fn contents(&self) -> anyhow::Result<Toc<'_>> {
+        self.odix.toc()?.ok_or_else(|| anyhow::anyhow!("the dictionary has no contents trees"))
+    }
+
+    /// The nodes directly below `node`, each as a row of [`toc_node_row`].
+    pub fn toc_children(&self, node: u32) -> anyhow::Result<String> {
+        let mut out = String::new();
+        for n in self.contents()?.children(node) {
+            toc_node_row(&mut out, &n?);
+        }
+        Ok(out)
+    }
+
+    /// The way to `node`, likewise: the root of its tree first, itself last.
+    pub fn toc_path(&self, node: u32) -> anyhow::Result<String> {
+        let mut out = String::new();
+        self.contents()?.path(node)?.iter().for_each(|n| toc_node_row(&mut out, n));
+        Ok(out)
+    }
+
+    /// The nodes that open this entry, in the order of the trees.
+    pub fn toc_nodes_of_entry(&self, id: u32) -> anyhow::Result<Vec<u32>> {
+        let Some(t) = self.odix.toc()? else { return Ok(Vec::new()) };
+        Ok(t.by_entry(id).map(|n| n.map(|n| n.number)).collect::<Result<_, _>>()?)
+    }
+
+    /// The node that a link `toc://slug` opens. `link` is the link or only its slug.
+    pub fn toc_node_of_slug(&self, link: &str) -> anyhow::Result<Option<u32>> {
+        let slug = match link.get(..6) {
+            Some(s) if s.eq_ignore_ascii_case("toc://") => link[6..].trim_end_matches('/'),
+            _ => link,
+        };
+        let Some(t) = self.odix.toc()? else { return Ok(None) };
+        Ok(t.by_slug(slug)?.map(|n| n.number))
+    }
+
     /// Entry ids in `from..from + count` whose headword or content matches
     /// `re`. Content is the entry as HTML, or its text when `strip_html`.
     pub fn scan(&self, from: u32, count: u32, re: &regex::Regex, in_word: bool, in_content: bool, strip_html: bool) -> anyhow::Result<Vec<u32>> {
@@ -254,6 +304,24 @@ impl Dict {
     }
 }
 
+/// A row whose fields can't be mistaken for more fields or rows, whatever the author wrote.
+fn toc_row(out: &mut String, fields: &[&str]) {
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(FIELD);
+        }
+        out.extend(f.chars().map(|c| if c == FIELD || c == ROW { ' ' } else { c }));
+    }
+    out.push(ROW);
+}
+
+/// A node as a row of number, entry id ("" for a heading), title, anchor ("" for the entry's start)
+/// and flags: 1 when it has nodes below it, 2 when it is open at the start.
+fn toc_node_row(out: &mut String, n: &Node) {
+    let flags = n.first_child.is_some() as u32 | (n.expanded as u32) << 1;
+    toc_row(out, &[&n.number.to_string(), &n.entry.map_or(String::new(), |e| e.to_string()), n.title, n.anchor.unwrap_or_default(), &flags.to_string()]);
+}
+
 // ----- background prefetch ---------------------------------------------------
 
 /// Reads the lookup sections of queued files into the page cache, one file at
@@ -318,7 +386,8 @@ pub fn queue_prefetch(d: &Dict) {
 /// 0 folds case, 1 keeps it. Accents stay. The rules are the ones `odix-cli convert` applies, through the
 /// same code. `fts` adds the full-text index;
 /// `resources` packs the MDD files (or `<stem>.res.zip` files) and loose files next to the MDX into
-/// `<out_dir>/<stem>.res.zip` (otherwise resources stay in the MDD). Writes `<out_dir>/<mdx stem>.odix` and returns a JSON report.
+/// `<out_dir>/<stem>.res.zip` (otherwise resources stay in the MDD). A contents file that the apps would
+/// show for the MDX becomes contents trees ([`odix_tools::toc::find`]). Writes `<out_dir>/<mdx stem>.odix` and returns a JSON report.
 #[allow(clippy::too_many_arguments)]
 pub fn convert_for_app(mdx: &Path, out_dir: &Path, strip_chars: &str, case_mode: i32, level: i32, fts: bool, resources: bool) -> anyhow::Result<String> {
     let t = Instant::now();
@@ -333,6 +402,7 @@ pub fn convert_for_app(mdx: &Path, out_dir: &Path, strip_chars: &str, case_mode:
     o.strip_marks = false;
     o.casefold_from_source = case_mode < 0;
     o.casefold = if case_mode > 0 { CaseFold::None } else { CaseFold::Full };
+    o.toc = odix_tools::toc::find(mdx);
     let r = odix_tools::convert::convert(mdx, out_dir, &o)?;
     let size = std::fs::metadata(&r.odix_path).map(|m| m.len()).unwrap_or(0);
     Ok(serde_json::json!({
@@ -345,6 +415,7 @@ pub fn convert_for_app(mdx: &Path, out_dir: &Path, strip_chars: &str, case_mode:
         "dangling_redirects": r.dangling_redirects.len(),
         "redirect_hints": r.redirect_hints.len(),
         "anchors": r.anchors,
+        "toc": r.toc,
         "key_count": r.build.key_count,
         "empty_key_fallbacks": r.build.empty_key_fallbacks,
         "strip_chars": r.normalization.as_ref().map(|n| n.strip_chars.chars().map(String::from).collect::<Vec<_>>()),
@@ -625,6 +696,49 @@ pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_findResourceIgn
     guard(&mut env, std::ptr::null_mut(), |env| {
         let (path, names) = (jstr(env, &path)?, jstr(env, &names)?);
         find_resource_ignoring_case(&path, &names)?.map_or(Ok(std::ptr::null_mut()), |n| out_str(env, n))
+    })
+}
+
+/// Rows of (root node, name); "" when the file has no contents trees.
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_tocTrees(mut env: JNIEnv, _c: JClass, h: jlong) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let s = dict(h)?.toc_trees()?;
+        out_str(env, &s)
+    })
+}
+
+/// Rows of (node, entry id, title, anchor, flags): see [`toc_node_row`].
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_tocChildren(mut env: JNIEnv, _c: JClass, h: jlong, node: jint) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let s = dict(h)?.toc_children(node as u32)?;
+        out_str(env, &s)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_tocPath(mut env: JNIEnv, _c: JClass, h: jlong, node: jint) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let s = dict(h)?.toc_path(node as u32)?;
+        out_str(env, &s)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_tocNodesOfEntry(mut env: JNIEnv, _c: JClass, h: jlong, id: jint) -> jintArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let nodes = dict(h)?.toc_nodes_of_entry(id as u32)?;
+        int_array(env, &nodes)
+    })
+}
+
+/// -1 when no node has the slug.
+#[no_mangle]
+pub extern "system" fn Java_cn_jimex_dict_engine_odix_OdixNative_tocNodeOfSlug(mut env: JNIEnv, _c: JClass, h: jlong, link: JString) -> jint {
+    guard(&mut env, -1, |env| {
+        let link = jstr(env, &link)?;
+        Ok(dict(h)?.toc_node_of_slug(&link)?.map_or(-1, |n| n as jint))
     })
 }
 

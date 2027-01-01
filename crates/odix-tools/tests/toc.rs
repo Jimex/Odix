@@ -10,7 +10,8 @@ use odix_tools::convert::{convert_source, Options, Report, ResourcePlan};
 use odix_tools::export::{export_text, sidecar, ExportOptions, SourceMeta};
 use odix_tools::merge::{merge, MergeOptions, MergeReport};
 use odix_tools::source_text::TextSource;
-use odix_tools::toc::Toc;
+use odix_tools::resources::{first_member, for_each_member, pack, read_member};
+use odix_tools::toc::{find, Target, Toc};
 
 fn options(toc: &str) -> Options {
     // With given templates, which are none, the entries stay as they are.
@@ -130,6 +131,88 @@ fn nodes_lead_where_lookups_do() {
         }
     }
     assert!(with_anchor > 500 && found > 1000 && lost > 500, "{with_anchor} {found} {lost}");
+}
+
+/// The apps' files are found in the apps' order, and one that can't be read is said to be.
+#[test]
+fn contents_files_of_the_apps_are_found() {
+    let dir = tempdir::Dir::new();
+    let d = dir.path();
+    let (mdx, res) = (d.join("w.mdx"), d.join("res"));
+    std::fs::create_dir_all(&res).unwrap();
+    let json = |word: &str| format!("\u{feff}{{\"children\":[{{\"entry\":\"{word}\"}}]}}");
+    let ncx = |word: &str| format!("<ncx><navMap><navPoint><content src=\"{word}\"/></navPoint></navMap></ncx>");
+    let found = || {
+        let t = find(&mdx)?;
+        let word = t.trees.first().map(|t| match &t.children[0].target {
+            Some(Target::Word(w, None)) => w.clone(),
+            x => panic!("{x:?}"),
+        });
+        Some((word.unwrap_or_default(), t.found.unwrap(), t.unreadable))
+    };
+    assert!(found().is_none());
+
+    // From the last to the first place, in the second of two packages and in any case.
+    let zips = [d.join("w.res.zip"), d.join("w.res.1.zip")];
+    std::fs::write(res.join("other.json"), "{}").unwrap();
+    pack(std::slice::from_ref(&res), &zips[0], None).unwrap();
+    for (name, text) in [("W.toc.ncx", ncx("4")), ("_Table_of_content.ncx", ncx("3")), ("w.toc.json", json("2")), ("_table_of_content.json", json("1"))] {
+        std::fs::write(res.join(name), &text).unwrap();
+        pack(std::slice::from_ref(&res), &zips[1], None).unwrap();
+        let (word, at, bad) = found().unwrap();
+        assert!(text.contains(&word) && !word.is_empty() && bad.is_none(), "{name}: {word}");
+        assert!(at.starts_with(&format!("{name} in ")) && at.ends_with("w.res.1.zip"), "{at}");
+    }
+    // Beside the dictionary they win.
+    for (name, text) in [("w.toc.ncx", ncx("b")), ("w.toc.json", json("a"))] {
+        std::fs::write(d.join(name), &text).unwrap();
+        let (word, at, _) = found().unwrap();
+        assert!(text.contains(&word) && at == d.join(name).display().to_string());
+    }
+    // The first one counts, also when it is wrong.
+    std::fs::write(d.join("w.toc.json"), "{\"children\": 1}").unwrap();
+    let (word, _, bad) = found().unwrap();
+    assert!(word.is_empty() && bad.unwrap().contains("line 1"));
+
+    // Then the dictionary has no trees, and the report says why.
+    let mut o = options(r#"{"children":[]}"#);
+    o.toc = find(&mdx);
+    let r = build_as(d, WORDS, &o);
+    assert!(Odix::open(&r.odix_path).unwrap().toc().unwrap().is_none());
+    let t = r.toc.unwrap();
+    assert!(t.trees == 0 && t.unreadable.is_some() && t.found.unwrap().ends_with("w.toc.json"));
+    // So does a damaged package.
+    ["w.toc.json", "w.toc.ncx"].iter().for_each(|f| std::fs::remove_file(d.join(f)).unwrap());
+    std::fs::write(&zips[0], "no ZIP").unwrap();
+    assert!(found().unwrap().2.is_some());
+}
+
+/// One member is read as it is among all of them, from an MDD as from a folder.
+#[test]
+fn single_members_are_read() {
+    let dir = tempdir::Dir::new();
+    let mdd = dir.path().join("w.mdd");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/Test_Link.mdx"), &mdd).unwrap();
+    std::fs::create_dir(dir.path().join("f")).unwrap();
+    std::fs::write(dir.path().join("f/É.txt"), "e").unwrap();
+    for source in [mdd, dir.path().join("f")] {
+        let mut all: Vec<(String, Vec<u8>)> = Vec::new();
+        for_each_member(&source, |n, d| {
+            if !all.iter().any(|a| a.0 == n) {
+                all.push((n.into(), d.into()));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!all.is_empty());
+        for (n, d) in &all {
+            assert_eq!(read_member(&source, n).unwrap(), *d, "{n}");
+        }
+        assert!(read_member(&source, "none").is_err());
+        let (name, data) = &all[0];
+        let (at, n, d) = first_member(std::slice::from_ref(&source), &["none".into(), name.to_lowercase()]).unwrap().unwrap();
+        assert!(at == source && n.to_lowercase() == name.to_lowercase() && d == read_member(&source, &n).unwrap() && !data.is_empty());
+    }
 }
 
 #[test]

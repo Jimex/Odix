@@ -47,6 +47,25 @@ object OdixNative {
 
     @JvmStatic external fun headword(handle: Long, id: Int): String
 
+    /** The contents trees as rows of (root node, name); "" when the file has none. The name may be "". */
+    @JvmStatic external fun tocTrees(handle: Long): String
+
+    /**
+     * The nodes directly below [node] as rows of (node, entry id, title, anchor, flags). The entry id is "" for a
+     * heading. The anchor is the id of an element in the entry, or "". Flags: 1 when there are nodes below it, 2
+     * when it is open at the start. Nodes are numbers of this file and must not be stored.
+     */
+    @JvmStatic external fun tocChildren(handle: Long, node: Int): String
+
+    /** The way to [node] in the same rows: the root of its tree first, the node itself last. */
+    @JvmStatic external fun tocPath(handle: Long, node: Int): String
+
+    /** The nodes that open entry [id], in the order of the trees. */
+    @JvmStatic external fun tocNodesOfEntry(handle: Long, id: Int): IntArray
+
+    /** The node of a link `toc://slug` ([link] is all of it or only the slug), or -1 when there is none. */
+    @JvmStatic external fun tocNodeOfSlug(handle: Long, link: String): Int
+
     /** The entries' HTML: the dictionary's shared page head, then each entry with its header and footer. */
     @JvmStatic external fun entriesHtml(handle: Long, ids: IntArray): String
 

@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 
 use odix_core::CaseFold;
 use odix_tools::convert::{self, Options, Report};
+use odix_tools::toc::{self, Toc, TocReport};
 
 use crate::mb;
 
@@ -17,6 +18,14 @@ pub struct Args {
     /// Output folder (default: the MDX's folder).
     #[arg(short, long)]
     out: Option<PathBuf>,
+    /// Contents trees (TOCS) from a JSON file (docs/toc-input.md has the format) or an .ncx file.
+    /// Default: what the DictTango apps show, which is <name>.toc.json or <name>.toc.ncx beside the
+    /// MDX, else _table_of_content.json, <name>.toc.json or the same as .ncx in its resources.
+    #[arg(long, value_name = "FILE")]
+    toc: Option<PathBuf>,
+    /// Write no contents trees.
+    #[arg(long, conflicts_with = "toc")]
+    no_toc: bool,
     #[command(flatten)]
     flags: Flags,
 }
@@ -138,6 +147,11 @@ pub fn run(a: Args) -> Result<()> {
     } else {
         None
     };
+    o.toc = match &a.toc {
+        _ if a.no_toc => None,
+        Some(f) => Some(Toc::read(f)?),
+        None => toc::find(&a.mdx),
+    };
 
     let start = std::time::Instant::now();
     let r = convert::convert(&a.mdx, &out, &o)?;
@@ -158,8 +172,15 @@ pub fn print_anchors(r: &Report) {
 }
 
 /// What is wrong in the contents trees.
-pub fn print_toc(r: &Report) {
-    for (what, of) in r.toc.iter().flat_map(|t| t.remarks()) {
+pub fn print_toc(toc: Option<&TocReport>) {
+    if let Some((t, why)) = toc.and_then(|t| Some((t, t.unreadable.as_ref()?))) {
+        println!("  contents            left out, because {} can't be read: {why}", t.found.as_deref().unwrap_or("the file"));
+    }
+    toc.into_iter().for_each(print_toc_remarks);
+}
+
+pub fn print_toc_remarks(toc: &TocReport) {
+    for (what, of) in toc.remarks() {
         println!("  contents            {} {what}:", of.len());
         of.iter().take(20).for_each(|x| println!("    {x}"));
     }
@@ -202,8 +223,8 @@ pub fn print_report(title: &str, source: &Path, r: &Report, total: f64, a: &Flag
     if let Some((n, size)) = r.user_data {
         println!("  user data           {n} items, {}", mb(size));
     }
-    if let Some(t) = &r.toc {
-        println!("  contents            {}", count_trees(t.trees, t.nodes));
+    if let Some(t) = r.toc.as_ref().filter(|t| t.unreadable.is_none()) {
+        println!("  contents            {}{}", count_trees(t.trees, t.nodes), t.found.as_ref().map_or(String::new(), |f| format!(", from {f}")));
     }
     if let Some(t) = &r.templates_given {
         println!("  templates           given: {}", odix_tools::templates::describe(t));
@@ -250,7 +271,7 @@ pub fn print_report(title: &str, source: &Path, r: &Report, total: f64, a: &Flag
         println!("  dangling redirect: {d}");
     }
     print_anchors(r);
-    print_toc(r);
+    print_toc(r.toc.as_ref());
     if !r.redirect_hints.is_empty() || r.redirect_hints_ambiguous > 0 {
         println!(
             "  redirect hints      {} dangling redirects would match one entry with MDict's punctuation ignored, {} several (not applied)",

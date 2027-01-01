@@ -624,7 +624,7 @@ fn to_format_1(c: &rusqlite::Connection) {
         "PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON; BEGIN;
          CREATE TABLE old (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, options TEXT NOT NULL, source_note TEXT NOT NULL, body_rules TEXT NOT NULL, tool TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
          INSERT INTO old SELECT id, kind, '{\"expand_compact\":false}', source_note, body_rules, tool, at FROM import;
-         DROP TABLE import; ALTER TABLE old RENAME TO import; DROP TABLE moved_entry; DROP TABLE markup_move; ALTER TABLE redirect DROP COLUMN anchor; PRAGMA user_version = 1; COMMIT;",
+         DROP TABLE import; ALTER TABLE old RENAME TO import; DROP TABLE toc_node; DROP TABLE moved_entry; DROP TABLE markup_move; ALTER TABLE redirect DROP COLUMN anchor; PRAGMA user_version = 1; COMMIT;",
     )
     .unwrap();
 }
@@ -654,7 +654,7 @@ fn a_project_of_format_1() {
     let kept = snapshot::list(&dir.join("p")).unwrap();
     assert!(kept.len() == 1 && kept[0].kept);
     let copy = dir.join("p/backups").join(&kept[0].name).join("project.db");
-    assert_eq!((version(dir.sqlite()), version(rusqlite::Connection::open(&copy).unwrap())), (4, 1));
+    assert_eq!((version(dir.sqlite()), version(rusqlite::Connection::open(&copy).unwrap())), (5, 1));
     build(&path, "b2");
     assert_eq!(std::fs::read(dir.join("b1/v1.odix")).unwrap(), std::fs::read(dir.join("b2/v1.odix")).unwrap());
     let schema = |c: &rusqlite::Connection| c.prepare("SELECT name, type, pk, \"notnull\" FROM pragma_table_info('import')").unwrap().query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))).unwrap().map(Result::unwrap).collect::<Vec<_>>();
@@ -666,7 +666,7 @@ fn a_project_of_format_1() {
     run(&mut p, &dir, "v2.txt", NEWER);
     assert_ne!(content(&p, false), start);
     p.restore(&kept[0].name, &NoJob).unwrap();
-    assert_eq!((content(&p, false), version(dir.sqlite())), (start.clone(), 4));
+    assert_eq!((content(&p, false), version(dir.sqlite())), (start.clone(), 5));
     run(&mut p, &dir, "v2.txt", NEWER);
     drop(p);
     // A damaged one is replaced by the old copy, which is changed again.
@@ -674,7 +674,7 @@ fn a_project_of_format_1() {
     snapshot::recover(&path, &kept[0].name).unwrap();
     assert_eq!(version(dir.sqlite()), 1);
     let p = Project::open(&path, Mode::Write).unwrap();
-    assert_eq!((content(&p, false), version(dir.sqlite())), (start, 4));
+    assert_eq!((content(&p, false), version(dir.sqlite())), (start, 5));
 }
 
 /// META `source` says where the dictionary came from, whatever was added to it.

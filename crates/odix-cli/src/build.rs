@@ -64,9 +64,9 @@ pub struct Args {
     /// For entries in JSON: a folder with their views, entry.html and those it includes. Default: the <first source name>.views folder when it exists, then those of --like.
     #[arg(long, value_name = "FOLDER", conflicts_with = "stylesheet")]
     views: Option<PathBuf>,
-    /// Contents trees (TOCS) from a JSON file; docs/toc-input.md has the format. Default: <first
-    /// source name>.toc.json when it exists, then the trees of --like.
-    #[arg(long, value_name = "JSON")]
+    /// Contents trees (TOCS) from a JSON file (docs/toc-input.md has the format) or an .ncx file.
+    /// Default: <first source name>.toc.json when it exists, then the trees of --like.
+    #[arg(long, value_name = "FILE")]
     toc: Option<PathBuf>,
     /// Write no contents trees.
     #[arg(long, conflicts_with = "toc")]

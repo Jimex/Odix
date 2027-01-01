@@ -87,6 +87,26 @@ char *odix_resource_path(const char *link);
    1 when none matches, -1 on failure, also when several names differ only in case. */
 int32_t odix_find_resource_ignoring_case(const char *path, const char *names, char **found);
 
+/* Contents trees (the TOCS section), for browsing the dictionary. Nothing is read on open, and each
+   call reads only what it returns. Nodes are numbers of this file: like entry ids, they change with
+   every rebuild and must not be stored. */
+/* The trees as rows of (root node, name); "" when the file has none. The name is "" when the author
+   gave none: then show a word of your own. The root isn't shown, only the nodes below it. */
+char *odix_toc_trees(const OdixDict *d);
+/* The nodes directly below a node, as rows of (node, entry id, title, anchor, flags). The entry id is
+   "" for a heading, which opens nothing. The anchor is the id of an element in the entry to scroll to,
+   as from odix_anchor, or "". flags: 1 when the node has nodes below it, 2 when it is open at the
+   start; else it is closed. Titles are plain text. */
+char *odix_toc_children(const OdixDict *d, uint32_t node);
+/* The way to a node in the same rows: the root of its tree first, the node itself last. */
+char *odix_toc_path(const OdixDict *d, uint32_t node);
+/* The nodes that open an entry, in the order of the trees, to show where the reader is (free them with
+   odix_free_ids). None when the file has no trees. */
+int32_t odix_toc_nodes_of_entry(const OdixDict *d, uint32_t id, uint32_t **nodes, size_t *len);
+/* The node of a link toc://slug in an entry: 0 with the node, 1 when there is none, -1 on failure.
+   link is the whole link or only the slug. Open its entry; for a heading, show it in the tree. */
+int32_t odix_toc_node_of_slug(const OdixDict *d, const char *link, uint32_t *node);
+
 /* Reads the sections a lookup touches into the OS cache on a background thread. */
 void odix_prefetch(const OdixDict *d);
 /* text folded by the dictionary's key normalization, as its keys are. */
@@ -109,7 +129,8 @@ char *odix_check_pattern(const char *pattern);
 /* Converts an MDX file to <out_dir>/<mdx name>.odix; returns a JSON report. Keys ignore exactly the
    characters in strip_chars. case_mode: -1 follows the MDX's KeyCaseSensitive, 0 folds case, 1 keeps it.
    level: zstd level. fts: add a full-text index. resources: pack the MDD files and loose files next to
-   the MDX into <out_dir>/<mdx name>.res.zip. */
+   the MDX into <out_dir>/<mdx name>.res.zip. A contents file that belongs to the MDX (docs/toc-input.md)
+   becomes contents trees; "toc" in the report says what became of it, and is null without one. */
 char *odix_convert(const char *mdx, const char *out_dir, const char *strip_chars, int32_t case_mode,
                    int32_t level, int32_t fts, int32_t resources);
 /* Applies patch files (one path per line) to an ODIX file and rebuilds it in place; returns a JSON

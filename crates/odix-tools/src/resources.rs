@@ -347,6 +347,42 @@ pub fn member_names(path: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// The data of the member with this name, which is one of [`member_names`]; of several the first.
+pub fn read_member(path: &Path, name: &str) -> Result<Vec<u8>> {
+    let mut out = None;
+    if source_kind(path)? == SourceKind::Mdd {
+        // Only the block it is in is unpacked.
+        let mdd = mdx::Mdx::open(path, mdx::Inflater::Libdeflate).with_context(|| format!("opening {}", path.display()))?;
+        if let Some(i) = mdd.keys.iter().position(|k| clean_path(&k.key).nfc().eq(name.chars())) {
+            let (a, b) = mdd.record_range(i);
+            out = Some(mdd.read_range(a, b, &mut None).with_context(|| format!("reading {name} in {}", path.display()))?);
+        }
+    } else {
+        for_each_member_if(path, &|n| n == name, |_, data| {
+            out.get_or_insert_with(|| data.to_vec());
+            Ok(())
+        })?;
+    }
+    out.with_context(|| format!("{} has no {name}", path.display()))
+}
+
+/// The first of `names` that any of these MDDs, ZIPs and folders has: where it is, its name there and
+/// its data. Case doesn't count, as in the lookups of MDict readers.
+pub fn first_member(sources: &[PathBuf], names: &[String]) -> Result<Option<(PathBuf, String, Vec<u8>)>> {
+    let plain = |n: &str| n.nfc().collect::<String>().to_lowercase();
+    let names: Vec<String> = names.iter().map(|n| plain(n)).collect();
+    let mut best: Option<(usize, &PathBuf, String)> = None;
+    for s in sources {
+        for n in member_names(s)? {
+            let rank = names.iter().position(|w| *w == plain(&n));
+            if let Some(r) = rank.filter(|r| best.as_ref().is_none_or(|b| *r < b.0)) {
+                best = Some((r, s, n));
+            }
+        }
+    }
+    best.map(|(_, s, n)| Ok((s.clone(), n.clone(), read_member(s, &n)?))).transpose()
+}
+
 /// The size and CRC-32 of a member.
 pub type Sum = (u64, u32);
 

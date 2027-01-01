@@ -5,13 +5,16 @@ use std::sync::Mutex;
 
 use odix_core::NormProfile;
 use odix_tools::anchors::Anchors;
-use odix_tools::convert::{Link, Record, Source};
+use odix_tools::convert::{resolve_links, Link, Record, Resolved, Source};
 use odix_tools::export::SourceMeta;
+use odix_tools::job::Job;
+use odix_tools::toc::Toc;
 
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::layout::minify;
 use crate::manifest::Manifest;
+use crate::toc;
 
 /// The entries in list order, then the redirects.
 pub(crate) struct ProjectSource {
@@ -30,6 +33,8 @@ pub(crate) struct ProjectSource {
     /// Redirects to entries that were deleted, as `key → entry`. The pipeline can't be told of
     /// them: a headword would lead to other entries.
     pub to_deleted: Vec<String>,
+    /// With entries by record.
+    pub toc: Option<Toc>,
     /// The texts come without what doesn't show.
     pub minify: bool,
 }
@@ -72,11 +77,24 @@ impl ProjectSource {
             keys.push(key);
             links.push(link);
         }
-        Ok(ProjectSource { db: Mutex::new(db), header, file_name: m.file_name.clone(), keys, records, links, anchors, to_deleted, minify })
+        let toc = toc::for_build(&db, &|row| records.binary_search_by_key(&row, |r| r.0).ok().map(|at| records[at].1))?;
+        Ok(ProjectSource { toc, db: Mutex::new(db), header, file_name: m.file_name.clone(), keys, records, links, anchors, to_deleted, minify })
     }
 
     pub fn entry_count(&self) -> usize {
         self.records.len()
+    }
+
+    /// The ids of the entries' rows, by record.
+    pub fn rows(&self) -> Vec<i64> {
+        let mut out = vec![0; self.records.len()];
+        self.records.iter().for_each(|&(id, record)| out[record] = id);
+        out
+    }
+
+    /// Follows the redirects.
+    pub fn resolve(&self, rules: &NormProfile, job: &dyn Job) -> Result<Resolved> {
+        Ok(resolve_links(&|i| self.key(i), &self.all_links(), &self.anchors, rules, job)?)
     }
 
     /// By record, as [`odix_tools::convert::resolve_links`] takes them.

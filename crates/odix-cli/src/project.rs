@@ -1,8 +1,8 @@
 //! `odix-cli project`: dictionary projects (docs/project-format.md).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use odix_core::ContentType;
 use odix_project::build::{build, current, BuildOptions, Built, Generation};
@@ -14,8 +14,9 @@ use odix_project::path::resolve;
 use odix_project::update::{compare, is_own, Choice, Comparison, Group, Item, Reason, Relation, Updated};
 use odix_project::{media, Mode, Project, Target};
 use odix_tools::job::NoJob;
+use odix_tools::toc::Toc;
 
-use crate::convert::LinkAnchors;
+use crate::convert::{count_trees, print_toc, print_toc_remarks, LinkAnchors};
 use crate::mb;
 
 #[derive(clap::Args)]
@@ -38,6 +39,8 @@ enum Command {
     Update(UpdateArgs),
     /// Build a project's dictionary into a new numbered folder, build/<profile>/<number>.
     Build(BuildArgs),
+    /// Show, replace, write out or remove a project's contents trees.
+    Toc(TocArgs),
     /// Look for redirects that lead nowhere, missing media and words that can't be looked up.
     Check {
         /// The project's .odixproj file.
@@ -55,8 +58,8 @@ enum Command {
 
 #[derive(clap::Args)]
 struct ImportArgs {
-    /// One .mdx file, or source text files, read in order. The settings, templates, views and user
-    /// data `odix-cli export` writes beside the first text are used too.
+    /// One .mdx file, or source text files, read in order. The settings, templates, views, contents
+    /// trees and user data `odix-cli export` writes beside the first text are used too.
     #[arg(required = true, num_args = 1..)]
     sources: Vec<PathBuf>,
     /// The project's folder: a new or an empty one.
@@ -146,11 +149,32 @@ struct BuildArgs {
     no_media: bool,
 }
 
+#[derive(clap::Args)]
+#[command(group = clap::ArgGroup::new("what"))]
+struct TocArgs {
+    /// The project's .odixproj file.
+    project: PathBuf,
+    /// Put the trees of this file in the place of the project's: JSON (docs/toc-input.md has the
+    /// format) or an .ncx file. This is one step that ODIX Studio can undo.
+    #[arg(long, value_name = "FILE", group = "what")]
+    set: Option<PathBuf>,
+    /// Write the trees to this file, as `odix-cli export` does for a dictionary.
+    #[arg(long, value_name = "JSON", group = "what")]
+    get: Option<PathBuf>,
+    /// Remove the trees. ODIX Studio can undo this.
+    #[arg(long, group = "what")]
+    remove: bool,
+    /// Overwrite the file of --get if it exists.
+    #[arg(long, requires = "get")]
+    force: bool,
+}
+
 pub fn run(a: Args) -> Result<()> {
     match a.command {
         Command::Import(a) => run_import(a),
         Command::Update(a) => run_update(a),
         Command::Build(a) => run_build(a),
+        Command::Toc(a) => run_toc(a),
         Command::Check { project } => run_check(project),
         Command::Info { project, json } => run_info(project, json),
     }
@@ -180,11 +204,57 @@ fn run_import(a: ImportArgs) -> Result<()> {
     if r.user_items > 0 {
         println!("  user data {} items", r.user_items);
     }
+    if let Some(t) = r.toc.as_ref().filter(|t| t.unreadable.is_none()) {
+        println!("  contents  {}{}", count_trees(t.trees, t.nodes), t.found.as_ref().map_or(String::new(), |f| format!(", from {f}")));
+        print_toc_remarks(t);
+    }
     for w in &r.warnings {
         eprintln!("warning: {w}");
     }
     println!("  {}", p.manifest_path().display());
     Ok(())
+}
+
+fn run_toc(a: TocArgs) -> Result<()> {
+    let change = a.set.is_some() || a.remove;
+    let mut p = Project::open(&a.project, if change { Mode::Write } else { Mode::Read })?;
+    if change {
+        let toc = a.set.as_deref().map(Toc::read).transpose()?.unwrap_or_default();
+        if toc.trees.is_empty() && !a.remove {
+            bail!("there are no contents trees in the file (--remove takes those of the project away)");
+        }
+        let (r, changed) = p.set_toc(&toc, &NoJob)?;
+        println!("{}: {}{}", a.project.display(), count_trees(r.trees, r.nodes), if changed { "" } else { ", as before" });
+        print_toc(Some(&r));
+        return Ok(());
+    }
+    let toc = p.toc()?;
+    if let Some(f) = &a.get {
+        let toc = toc.context("the project has no contents trees")?;
+        if f.exists() && !a.force {
+            bail!("{} exists (use --force to overwrite it)", f.display());
+        }
+        std::fs::write(f, toc.to_json()?).with_context(|| format!("writing {}", f.display()))?;
+        for x in &toc.incomplete {
+            eprintln!("warning: written as a heading: {x}");
+        }
+        println!("Wrote {}", f.display());
+        return Ok(());
+    }
+    print_trees(&a.project, toc.as_ref(), p.db().toc_counts()?);
+    Ok(())
+}
+
+/// The trees of a project by name.
+fn print_trees(project: &Path, toc: Option<&Toc>, (trees, nodes): (usize, usize)) {
+    println!("{}: {}", project.display(), count_trees(trees, nodes));
+    for t in toc.iter().flat_map(|t| &t.trees) {
+        fn count(n: &odix_tools::toc::Node) -> usize {
+            n.children.iter().map(|c| 1 + count(c)).sum()
+        }
+        let n = count(t);
+        println!("  {}: {n} node{}", t.title.as_deref().unwrap_or("(no title)"), if n == 1 { "" } else { "s" });
+    }
 }
 
 fn run_update(a: UpdateArgs) -> Result<()> {
@@ -364,6 +434,10 @@ pub fn print_built(b: &Built) {
         println!("  {} redirects lead to a place in their entry", b.report.anchors);
     }
     list("redirects lead to a place that isn't in their entry, so it opens at its start", &b.report.anchors_missing);
+    if let Some(t) = &b.report.toc {
+        println!("  {}", count_trees(t.trees, t.nodes));
+        print_toc_remarks(t);
+    }
     if let Some(v) = &b.report.verify {
         println!("  checked {} entries and {} redirects", v.checked, v.redirects_checked);
     }
@@ -385,6 +459,8 @@ fn run_check(project: PathBuf) -> Result<()> {
     println!("{}: {} entries, {} redirects", project.display(), c.entries, c.redirects);
     list("redirects lead nowhere", &c.nowhere);
     list("redirects only lead to each other", &c.circles);
+    list("contents nodes lead to a word that nothing has, or to a deleted entry", &c.contents_nowhere);
+    list("links to contents nodes have a slug that no node has", &c.contents_links.iter().map(|l| format!("toc://{}  (linked {} times, first in {:?})", l.word, l.links, l.first)).collect::<Vec<_>>());
     for p in &c.view_problems {
         println!("  views: {p}");
     }
@@ -422,6 +498,10 @@ fn run_check(project: PathBuf) -> Result<()> {
         println!("  note: {} redirects lead to a place that isn't in their entry:", c.missing_anchors.len());
         c.missing_anchors.iter().take(10).for_each(|a| println!("    {a}"));
     }
+    if !c.contents_anchors.is_empty() {
+        println!("  note: {} contents nodes lead to a place that isn't in their entry:", c.contents_anchors.len());
+        c.contents_anchors.iter().take(10).for_each(|a| println!("    {a}"));
+    }
     if c.stale {
         println!("  note: the lists are sorted by other key rules than the project's; opening it for writing puts that right");
     }
@@ -436,6 +516,7 @@ fn run_info(project: PathBuf, json: bool) -> Result<()> {
     let p = Project::open(&project, Mode::Read)?;
     let (m, d) = (p.manifest(), &p.manifest().dictionary);
     let (entries, redirects) = p.db().counts()?;
+    let (trees, nodes) = p.db().toc_counts()?;
     let (imports, revision, modified) = (p.db().imports()?, p.db().revision()?, p.db().modified()?);
     let builds: Vec<(&String, Option<Generation>)> = m.profiles.keys().map(|n| Ok((n, current(p.folder(), n)?))).collect::<Result<_>>()?;
     let libraries: Vec<(PathBuf, odix_project::Result<LibraryFile>)> = m.resources.iter().filter(|r| r.kind == ResourceKind::Library).map(|r| (resolve(p.folder(), &r.path), media::library(p.folder(), r))).collect();
@@ -451,6 +532,7 @@ fn run_info(project: PathBuf, json: bool) -> Result<()> {
         let v = serde_json::json!({
             "manifest": p.manifest_path(), "project_id": m.project_id, "file_name": m.file_name, "dictionary": d,
             "entries": entries, "redirects": redirects, "revision": revision, "modified": modified,
+            "toc": { "trees": trees, "nodes": nodes },
             "imports": imports, "resources": m.resources, "libraries": libraries, "default_profile": m.default_profile, "profiles": profiles,
         });
         println!("{}", serde_json::to_string_pretty(&v)?);
@@ -459,6 +541,9 @@ fn run_info(project: PathBuf, json: bool) -> Result<()> {
     println!("{}", p.manifest_path().display());
     println!("  title      {}", d.title);
     println!("  entries    {entries}, {redirects} redirects");
+    if trees > 0 {
+        println!("  contents   {}", count_trees(trees, nodes));
+    }
     println!("  modified   {}", if modified.is_empty() { "(not since it was made)" } else { &modified });
     println!("  content    {:?}; keys ignore {}, case folding {:?}", d.content, odix_core::normalize::describe_chars(&d.strip_chars), d.casefold);
     if d.content == ContentType::Json {

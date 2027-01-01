@@ -1,10 +1,10 @@
 # Input format for contents trees
 
-**Status: step 1 of the [steps](#steps) is built:** `build`, `export`, `merge`, `info` and `verify`. `convert`, projects and the apps don't know the trees yet. The [specification](spec.md#table-of-contents) says how trees are stored in the `TOCS` section; this document says how an author gives them to the builder, in a JSON file, `<name>.toc.json`, and what each tool does with it.
+**Status: steps 1 to 3 of the [steps](#steps) are built:** everything `odix-cli` does with trees, the library calls, and the trees in both apps. ODIX Studio doesn't know them yet. The [specification](spec.md#table-of-contents) says how trees are stored in the `TOCS` section; this document says how an author gives them to the builder, in a JSON file, `<name>.toc.json`, and what each tool does with it.
 
-## What the apps do today
+## Contents files of the apps
 
-Both DictTango apps already show a contents tree in Reading Mode, for every kind of dictionary. They don't know `TOCS`; they read a file:
+Both DictTango apps showed a contents tree in Reading Mode before there was `TOCS`, for every kind of dictionary, and still do. They read it from a file:
 
 ```json
 {"title": "", "children": [
@@ -34,11 +34,11 @@ What follows from this:
 
 - **Such files exist,** so the new format must read them as they are.
 - **Words are looked up at each tap.** A wrong one is noticed only by the reader. `TOCS` holds entry ids, so a build finds it.
-- **Three things can't be said today:** a place in an entry (reliably), which of several entries with one headword is meant, and more than one tree.
+- **Three things can't be said in such a file:** a place in an entry (reliably), which of several entries with one headword is meant, and more than one tree.
 
 ## The file
 
-UTF-8 JSON, with or without a byte order mark. **A file with one tree is the apps' format with a few more fields,** which the apps of today ignore. So it also works as it is beside a dictionary in an app that doesn't know `TOCS`.
+UTF-8 JSON, with or without a byte order mark. **A file with one tree is the apps' format with a few more fields,** which the apps ignore. So it also works as it is beside a dictionary in an app that doesn't know `TOCS`.
 
 ```json
 {
@@ -116,6 +116,14 @@ The report counts each kind and names the first 20, by their path in the tree (`
 
 The limit of 32 levels is for readers, which walk trees recursively.
 
+### NCX files
+
+Wherever a file is named, it may also be the contents of an EPUB 2 book, with a name that ends in `.ncx`. Such files are read, never written.
+
+- `navLabel` becomes `title` and the `src` of `content` becomes `entry`, as in the apps. `docTitle` is the title of the tree.
+- Nodes stay in the order of the file, whatever `playOrder` says. Android sorts by it; the two are the same in files that follow the format.
+- Nothing else of the file is used, and the `DOCTYPE` isn't fetched.
+
 ## What each tool does
 
 | Command | Trees |
@@ -124,6 +132,7 @@ The limit of 32 levels is for readers, which walk trees recursively.
 | `export` | Writes `<name>.toc.json` when the file has trees. `build` then makes the same section, byte for byte. It doesn't overwrite such a file without `--force`, because it may be the author's. |
 | `convert` | `--toc <file>`, else what the apps would find, see below. `--no-toc` makes none. |
 | `merge` | Keeps the trees, see below |
+| `project …` | See [below](#in-a-project) |
 | `info` | The trees with their titles and numbers of nodes |
 | `verify` | Every index and offset is inside its table, parents and depths fit together, both indexes are sorted and complete, every entry id exists |
 
@@ -131,10 +140,10 @@ The limit of 32 levels is for readers, which walk trees recursively.
 
 It looks where the apps look, in Android's order: `<name>.toc.json` and `<name>.toc.ncx` beside the MDX, then in its resources `_table_of_content.json`, `<name>.toc.json`, `_table_of_content.ncx` and `<name>.toc.ncx`. The first one counts.
 
+- **In the resources** the case of the names doesn't count. They are looked for in all MDD files, or in all `.res.zip` files when there are any, as by MDict readers.
 - **Why by itself:** the file beside the MDX is lost today when the result goes to another folder.
-- **A file that was found, not named,** never stops a conversion. If it can't be read, the report says so and the dictionary has no trees.
+- **A file that was found, not named,** never stops a conversion. If it can't be read, the report says so and the dictionary has no trees. Later places aren't tried, because the apps don't either.
 - **Files in the resources stay there,** so older apps go on showing them.
-- **NCX is read, never written.** `navLabel` becomes `title` and the `src` of `content` becomes `entry`, as in the apps. Nodes stay in the order of the file.
 
 ### `merge`
 
@@ -158,6 +167,7 @@ CREATE TABLE toc_node (
   ord        INTEGER NOT NULL,                -- its place among its siblings
   title      TEXT,                            -- NULL: the headword
   target     TEXT,                            -- a word that nothing has yet
+  target_index INTEGER,                       -- its "index"
   target_uid BLOB REFERENCES entry (uid),     -- or the entry
   anchor     TEXT,
   slug       TEXT,
@@ -165,6 +175,8 @@ CREATE TABLE toc_node (
   CHECK (target IS NULL OR target_uid IS NULL)
 ) STRICT;
 ```
+
+[docs/project-format.md](project-format.md#contents-trees) has the table as it is, and what happens to a node when its entry is changed or deleted.
 
 | | Rows in the database | A file `toc.json` in the folder |
 |---|---|---|
@@ -174,9 +186,9 @@ CREATE TABLE toc_node (
 | Editing by hand, Git | Only through export and import | Directly |
 
 - `project import` takes the trees that `convert` or `build` would take, so that a project still builds to the same file as they do.
-- `project toc <x.odixproj> --set <file>` and `--get <file>` replace and write them all, until an editor can change single nodes.
+- `project toc <x.odixproj> --set <file>` and `--get <file>` replace and write them all, until an editor can change single nodes. `--remove` takes them away.
+- `project update` leaves them alone. It only mentions that a newer source has trees when the project has none.
 - A `target` that nothing has is kept, and `project check` lists it: nothing the author wrote is dropped. `check` also lists `toc://` links whose slug doesn't exist.
-- This needs a new `USER_VERSION` and a step in `migrate`.
 
 ## Changes to the specification
 
@@ -187,11 +199,29 @@ Made with step 1, before the first file with `TOCS` was written:
 3. **Reproducible:** nodes are in depth-first order already. The string pool holds each string once, in the order of first use.
 4. **Building:** a link to this format, and that a converter may take over existing contents files.
 
-## For the apps, later
+## For applications
 
-- **Which contents count:** the user's own contents entry, then a file beside the dictionary, which the user put there, then `TOCS`, then a file in the resources.
+The library reads trees a node at a time, so a tree of any size opens at once. Nodes are numbers of this one file. Like entry ids, they change with every rebuild and must not be stored.
+
+| C ([odix.h](../crates/odix-ffi/include/odix.h)) | JNI | |
+|---|---|---|
+| `odix_toc_trees(d)` | `tocTrees` | The trees as rows of root node and name; "" when the file has none |
+| `odix_toc_children(d, node)` | `tocChildren` | The nodes directly below a node, as rows of node, entry id, title, anchor and flags |
+| `odix_toc_path(d, node)` | `tocPath` | The way to a node in the same rows: the root first, the node last |
+| `odix_toc_nodes_of_entry(d, id, …)` | `tocNodesOfEntry` | The nodes that open an entry |
+| `odix_toc_node_of_slug(d, link, …)` | `tocNodeOfSlug` | The node of a link `toc://slug` |
+
+The entry id is empty for a heading. The flags are 1 when there are nodes below it and 2 when it is open at the start. The converter in the library takes over contents files as `odix-cli convert` does, and its report has the same `toc` part.
+
+What both DictTango apps do, in Reading Mode:
+
+- **Which contents count:** the user's own contents entry (Android), then a file beside the dictionary, which the user put there, then `TOCS`, then a file in the resources.
+- **One tree** shows its first level, without the tree's name. **Of several,** each is a row with its name, or "Table of contents" in the app's language when it has none.
 - **Opening a node** uses its entry id and anchor. Nothing is looked up.
-- **Showing the entry being read:** the entry-link index gives its nodes, also when the headword has several entries.
+- **The entry being read** is marked in the tree, and the way to it opened, also after a link or Back: the node it was opened from, else the one already marked, else its first one.
+- **A link `toc://slug`** opens the node's entry. One to a heading shows the heading in Reading Mode's tree, open. Outside Reading Mode, Android's links open the headword of the entry, as its other links do, so all entries with that headword are shown.
+
+Two places in the Android app don't follow `toc://` links yet: the PC Console and the entry cards of AI Chat.
 
 ## Left for later
 
@@ -202,9 +232,9 @@ Made with step 1, before the first file with `TOCS` was written:
 ## Steps
 
 1. **Done:** the section in `odix-core` and `odix-build`, and `build`, `export`, `merge`, `info` and `verify` together, because every tool that rebuilds a file would otherwise drop the trees.
-2. `convert` with the files of the apps, and projects at the same time, because a project must build what `convert` makes.
-3. The library calls, then both apps.
-4. A tree editor in ODIX Studio.
+2. **Done:** `convert` with the files of the apps, and projects at the same time, because a project must build what `convert` makes.
+3. **Done:** the library calls, contents files in the library's converter, and both apps.
+4. A tree editor in ODIX Studio, which also has to show what an import and `check` say about trees.
 
 ## Decided
 

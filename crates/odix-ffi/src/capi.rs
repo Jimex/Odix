@@ -302,6 +302,46 @@ pub extern "C" fn odix_find_resource_ignoring_case(path: *const c_char, names: *
     })
 }
 
+/// The contents trees as rows of (root node, name); "" when the file has none.
+#[no_mangle]
+pub extern "C" fn odix_toc_trees(d: *const Dict) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(dict(d)?.toc_trees()?)))
+}
+
+/// The nodes directly below `node` as rows of (node, entry id or "", title, anchor or "", flags).
+#[no_mangle]
+pub extern "C" fn odix_toc_children(d: *const Dict, node: u32) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(dict(d)?.toc_children(node)?)))
+}
+
+/// The way to `node` in the same rows, from the root of its tree to itself.
+#[no_mangle]
+pub extern "C" fn odix_toc_path(d: *const Dict, node: u32) -> *mut c_char {
+    guard(std::ptr::null_mut(), || Ok(out(dict(d)?.toc_path(node)?)))
+}
+
+/// The nodes that open entry `id`, in order. None when the file has no contents trees.
+#[no_mangle]
+pub extern "C" fn odix_toc_nodes_of_entry(d: *const Dict, id: u32, nodes: *mut *mut u32, len: *mut usize) -> i32 {
+    guard(-1, || out_ids(dict(d)?.toc_nodes_of_entry(id)?, nodes, len))
+}
+
+/// The node of a link `toc://slug`: 0 with it in `node`, 1 when no node has the slug, -1 on failure.
+#[no_mangle]
+pub extern "C" fn odix_toc_node_of_slug(d: *const Dict, link: *const c_char, node: *mut u32) -> i32 {
+    guard(-1, || {
+        if node.is_null() {
+            anyhow::bail!("node is null");
+        }
+        let found = dict(d)?.toc_node_of_slug(arg(link, "link")?)?;
+        if let Some(n) = found {
+            // SAFETY: checked above.
+            unsafe { *node = n };
+        }
+        Ok(if found.is_some() { 0 } else { 1 })
+    })
+}
+
 /// Queues a background read of the sections a lookup touches, so the first keystroke does not wait for storage.
 #[no_mangle]
 pub extern "C" fn odix_prefetch(d: *const Dict) {

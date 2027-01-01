@@ -39,7 +39,7 @@ fn creating_makes_a_whole_project_or_nothing() {
     let sql = include_str!("../../../docs/project-format.md").replace("\r\n", "\n");
     assert!(sql.contains(include_str!("../src/schema.sql").replace("\r\n", "\n").trim_end()), "docs/project-format.md shows another schema");
     let pragma = |n: &str| c.pragma_query_value(None, n, |r| r.get::<_, rusqlite::types::Value>(0)).unwrap();
-    assert_eq!((pragma("application_id"), pragma("user_version"), pragma("journal_mode")), (0x4F445850i64.into(), 4i64.into(), "wal".to_owned().into()));
+    assert_eq!((pragma("application_id"), pragma("user_version"), pragma("journal_mode")), (0x4F445850i64.into(), 5i64.into(), "wal".to_owned().into()));
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn databases_that_do_not_belong_are_refused_unchanged() {
         e[0].code()
     };
     assert_eq!(refused("UPDATE info SET value = '0197a1c2-0000-7000-8000-00000000ffff' WHERE key = 'project_id'"), "other-project");
-    assert_eq!(refused("PRAGMA user_version = 5"), "newer-version");
+    assert_eq!(refused("PRAGMA user_version = 6"), "newer-version");
     assert_eq!(refused("PRAGMA application_id = 7"), "not-a-project");
     dir.open(Mode::Write).unwrap();
     std::fs::write(&db, [b'x'; 5000]).unwrap();
