@@ -113,7 +113,8 @@ pub fn find_mdds(mdx: &Path) -> Vec<PathBuf> {
 
 /// Files next to the MDX that MDict readers load with it (css, js, fonts, images), sorted.
 pub fn loose_files(mdx_path: &Path) -> Vec<PathBuf> {
-    let Some(dir) = mdx_path.parent() else { return Vec::new() };
+    // The folder of a bare file name is "", which can't be read.
+    let dir = mdx_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut v: Vec<PathBuf> = rd
         .filter_map(|e| e.ok().map(|e| e.path()))

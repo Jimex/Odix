@@ -832,6 +832,31 @@ fn project_import_check_build_info() {
     assert!(fails(&["project", "build", s(&m), "--profile", "beta"]).contains("draft, release"));
 }
 
+/// The files beside a source are found when it is named without its folder.
+#[test]
+fn media_beside_a_bare_file_name() {
+    let dir = tempdir::Dir::new("cli-bare-name");
+    let run = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_odix-cli")).args(args).current_dir(dir.path()).output().expect("running odix-cli");
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(o.status.success(), "odix {args:?} failed:\n{out}\n{}", String::from_utf8_lossy(&o.stderr));
+        out
+    };
+    std::fs::copy(data().join("Test_Link.mdx"), dir.path().join("w.mdx")).unwrap();
+    std::fs::write(dir.path().join("x.txt"), "ant\n<img src=\"a.png\">\n</>\n").unwrap();
+    std::fs::write(dir.path().join("a.png"), "png").unwrap();
+
+    run(&["convert", "w.mdx"]);
+    assert!(run(&["res", "list", "w.res.zip"]).contains("a.png"));
+    std::fs::remove_file(dir.path().join("w.res.zip")).unwrap();
+
+    run(&["project", "import", "x.txt", "p"]);
+    assert!(run(&["project", "check", "p/x.odixproj"]).contains("OK"), "the picture is there");
+    std::fs::write(dir.path().join("b.png"), "png").unwrap();
+    let out = run(&["project", "update", "p/x.odixproj", "x.txt", "--newer"]);
+    assert!(out.contains("1 media files"), "{out}");
+}
+
 /// Build All builds what is marked, in order, and fails when one of them can't be built.
 #[test]
 fn solution_build() {
