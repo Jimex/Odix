@@ -1,0 +1,6 @@
+<h1>{{ headword }}</h1>
+<p class="pos">{{ entry.pos }}{% if entry.forms %} ({{ entry.forms|join(", ") }}){% endif %}</p>
+{% if entry.picture %}<img src="{{ entry.picture|res }}" alt="">{% endif %}
+<ol>
+{% for sense in entry.senses %}{% include "sense.html" %}{% endfor %}
+</ol>

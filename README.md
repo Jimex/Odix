@@ -62,7 +62,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 
 **Android sample.** [`examples/android`](examples/android) is a small app that looks words up in ODIX files through `libodix_ffi.so`: prefix and full-text search, entries in a WebView with their resources, and a bundled demo dictionary. Its `build-ffi.sh` builds the library on Linux, macOS or Windows; see its README.
 
-**CLI examples.** [`examples/cli`](examples/cli) has scripts (`build.sh` and `build.bat`) that build small dictionaries with `odix-cli`: the basics in [`Basic`](examples/cli/Basic), and page and entry templates in [`WithTemplates`](examples/cli/WithTemplates).
+**CLI examples.** [`examples/cli`](examples/cli) has scripts (`build.sh` and `build.bat`) that build small dictionaries with `odix-cli`: the basics in [`Basic`](examples/cli/Basic), page and entry templates in [`WithTemplates`](examples/cli/WithTemplates), and dictionary projects with entries in JSON in [`JsonProjects`](examples/cli/JsonProjects).
 
 ## The `odix-cli` command
 

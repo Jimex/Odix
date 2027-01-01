@@ -1,0 +1,82 @@
+boil
+{
+  "pos": "verb",
+  "forms": ["boiled", "boiling"],
+  "senses": [
+    {
+      "id": "boil-1",
+      "text": "to cook in water that is <b>bubbling</b>",
+      "celsius": 100,
+      "examples": ["Boil the eggs for 7 minutes.", "The kettle is boiling."],
+      "see": ["simmer"]
+    }
+  ]
+}
+</>
+chop
+{
+  "pos": "verb",
+  "forms": ["chopped", "chopping"],
+  "picture": "knife.svg",
+  "senses": [
+    {
+      "id": "chop-1",
+      "text": "to cut into <b>rough</b> pieces with a knife",
+      "examples": ["Chop the onions & the parsley."],
+      "see": ["dice"]
+    }
+  ]
+}
+</>
+dice
+{
+  "pos": "verb",
+  "senses": [
+    {
+      "id": "dice-1",
+      "text": "to cut into small, even <b>cubes</b>",
+      "examples": ["Dice the carrots so that they cook evenly."],
+      "see": ["chop"]
+    }
+  ]
+}
+</>
+simmer
+{
+  "pos": "verb",
+  "forms": ["simmered", "simmering"],
+  "senses": [
+    {
+      "id": "simmer-1",
+      "text": "to cook gently in a liquid that <b>hardly</b> bubbles",
+      "celsius": 95.0,
+      "examples": ["Simmer the soup until it thickens."],
+      "see": ["boil"]
+    },
+    {
+      "id": "simmer-2",
+      "text": "to be angry without showing it"
+    }
+  ]
+}
+</>
+steam
+{
+  "pos": "verb",
+  "forms": ["steamed", "steaming"],
+  "senses": [
+    {
+      "id": "steam-1",
+      "text": "to cook in the steam of <b>boiling</b> water",
+      "celsius": 100,
+      "see": ["boil"]
+    }
+  ]
+}
+</>
+cube
+@@@LINK=dice
+</>
+simmer down
+@@@LINK=simmer#simmer-2
+</>

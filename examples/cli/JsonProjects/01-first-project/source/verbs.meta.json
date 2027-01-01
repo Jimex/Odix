@@ -1,0 +1,12 @@
+{
+  "title": "Kitchen Verbs",
+  "description": "<p>A made-up dictionary whose entries are JSON.</p>",
+  "languages": ["en"],
+  "content": "json",
+  "casefold": "full",
+  "json": {
+    "no_search": ["/**/id", "/picture"],
+    "markup": ["/senses/*/text"],
+    "words": ["/senses/*/see/*"]
+  }
+}

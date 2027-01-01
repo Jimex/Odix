@@ -64,7 +64,7 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 
 **Android 示例。**[`examples/android`](examples/android) 是一个小应用，通过 `libodix_ffi.so` 在 ODIX 文件中查词：前缀搜索和全文搜索、在 WebView 中显示词条及其资源，并附带一部演示词典。它的 `build-ffi.sh` 可在 Linux、macOS 或 Windows 上构建该库；详见其 README。
 
-**命令行示例。**[`examples/cli`](examples/cli) 中的脚本（`build.sh` 和 `build.bat`）用 `odix-cli` 构建小型词典：基本用法见 [`Basic`](examples/cli/Basic)，页面和词条模板见 [`WithTemplates`](examples/cli/WithTemplates)。
+**命令行示例。**[`examples/cli`](examples/cli) 中的脚本（`build.sh` 和 `build.bat`）用 `odix-cli` 构建小型词典：基本用法见 [`Basic`](examples/cli/Basic)，页面和词条模板见 [`WithTemplates`](examples/cli/WithTemplates)，使用 JSON 词条的词典项目见 [`JsonProjects`](examples/cli/JsonProjects)。
 
 ## `odix-cli` 命令
 

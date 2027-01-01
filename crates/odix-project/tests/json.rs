@@ -369,3 +369,30 @@ fn a_project_from_nothing() {
     drop(p);
     assert_eq!(Project::open(&dir.join("p/example.odixproj"), Mode::Read).unwrap().views().unwrap().0.len(), 1);
 }
+
+/// The steps of `examples/cli/JsonProjects`.
+#[test]
+fn the_examples_work() {
+    let dir = Dir::new();
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/cli/JsonProjects");
+    let mut p = import(&[examples.join("01-first-project/source/verbs.txt")], &dir.join("p"), &ImportOptions::default(), &NoJob).unwrap().0;
+    let clean = |p: &Project| {
+        let found = check(p.manifest_path(), &NoJob).unwrap();
+        assert_eq!((found.problems(), found.dead_links.len(), &found.unused_fields), (0, 0, &Vec::new()));
+    };
+    clean(&p);
+    let first = built(&p).unwrap();
+    assert!(first.zip.is_some(), "the style sheet and the picture");
+    let chop = html(&Odix::open(&first.odix).unwrap(), "chop");
+    assert!(chop.contains("<img src=\"res://knife.svg\"") && chop.contains("onions &amp; the") && chop.contains("<b>rough</b>"), "{chop}");
+
+    for (file, relation) in [("edits.jsonl", Relation::Own), ("newer/verbs.txt", Relation::Newer(None))] {
+        let c = compare(&p, &[examples.join("02-update").join(file)], relation, &NoJob).unwrap();
+        p.update(&c, false, &NoJob).unwrap();
+    }
+    clean(&p);
+    let o = Odix::open(&built(&p).unwrap().odix).unwrap();
+    let simmer = html(&o, "simmer");
+    assert!(simmer.contains("lid off") && simmer.contains("just below") && simmer.contains("95.0"), "yours is kept: {simmer}");
+    assert!(html(&o, "boil").contains("kettle") && html(&o, "steam").contains("entry://boil"));
+}

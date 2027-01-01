@@ -1,0 +1,5 @@
+<li id="{{ sense.id }}">
+  {{ sense.text|markup }}{% if sense.celsius is defined %} <span class="heat">{{ sense.celsius }} °C</span>{% endif %}
+  {% for example in sense.examples %}<p class="example">{{ example }}</p>{% endfor %}
+  {% if sense.see %}<p class="see">See {% for word in sense.see %}<a href="{{ word|entry_link }}">{{ word }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</p>{% endif %}
+</li>
