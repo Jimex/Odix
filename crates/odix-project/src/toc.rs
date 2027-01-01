@@ -46,6 +46,8 @@ pub(crate) fn for_build(db: &Database, record: &dyn Fn(i64) -> Option<usize>) ->
         Ok(())
     }
     let mut trees = db.toc()?;
+    // An editor may have begun one that has nothing in it yet.
+    trees.retain(|t| !t.children.is_empty());
     change(&mut trees, db, record)?;
     Ok((!trees.is_empty()).then(|| Toc { trees, ..Default::default() }))
 }
@@ -60,7 +62,8 @@ pub(crate) fn resolve(t: &Toc, src: &ProjectSource, links: &convert::Resolved, r
 
 impl Project {
     /// The contents trees as a file would have them, with their entries by headword. `None` when there
-    /// are none. A node whose entry was deleted is a heading, and `incomplete` has it.
+    /// are none. A node whose entry was deleted is a heading, a tree without nodes is left out, and
+    /// `incomplete` has both.
     pub fn toc(&self) -> Result<Option<Toc>> {
         fn change(nodes: &mut [Node], db: &Database, lost: &mut Vec<String>) -> Result<()> {
             for n in nodes {
@@ -82,6 +85,10 @@ impl Project {
         }
         self.db().at_one_moment(|db| {
             let mut t = Toc { trees: db.toc()?, ..Default::default() };
+            for empty in t.trees.iter().filter(|t| t.children.is_empty()) {
+                t.incomplete.push(format!("{}: a tree without nodes, which was left out", empty.title.as_deref().unwrap_or("(no title)")));
+            }
+            t.trees.retain(|t| !t.children.is_empty());
             change(&mut t.trees, db, &mut t.incomplete)?;
             Ok((!t.trees.is_empty()).then_some(t))
         })

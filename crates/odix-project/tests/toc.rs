@@ -10,7 +10,7 @@ use odix_project::build::{build, BuildOptions};
 use odix_project::check::{check, check_with, CheckOptions, DeadLink};
 use odix_project::import::{import, ImportOptions, ImportReport};
 use odix_project::update::{compare, Relation};
-use odix_project::{snapshot, Edit, Error, Mode, Project, Target, Uuid};
+use odix_project::{snapshot, ContentsNode, Edit, Error, Mode, NodeTarget, Project, Target, Uuid};
 use odix_tools::convert::{convert, convert_source, Options, Report, ResourcePlan};
 use odix_tools::export::SourceMeta;
 use odix_tools::job::NoJob;
@@ -262,6 +262,185 @@ fn trees_are_undone_with_everything_else() {
     }
     // A step that changes only the trees names no entries.
     assert!(p.db().step_entries(false).unwrap().is_empty());
+}
+
+/// Every node in order: its depth, its uid and what it says.
+type Listed = Vec<(u16, Uuid, ContentsNode)>;
+
+fn listed(p: &Project) -> Listed {
+    p.db().contents().unwrap().into_iter().map(|r| (r.depth, r.uid, r.node)).collect()
+}
+
+fn heading(title: &str) -> ContentsNode {
+    ContentsNode { title: Some(title.into()), ..Default::default() }
+}
+
+/// Where the nodes below the one at `i` end.
+fn end(all: &Listed, i: usize) -> usize {
+    (i + 1..all.len()).find(|&j| all[j].0 <= all[i].0).unwrap_or(all.len())
+}
+
+#[test]
+fn single_nodes_are_changed_as_in_a_list() {
+    let mut rng = StdRng::seed_from_u64(7);
+    for round in 0..12 {
+        let dir = Dir::new();
+        let (mut p, entries) = example(&dir);
+        // One of the trees has neighbours that are numbered next to each other, as an older version did it.
+        set(&mut p, r#"{"trees":[{"title":"A","children":[{"title":"1"},{"title":"2"},{"title":"3","children":[{"entry":"cat"}]}]},{"title":"B","children":[{"entry":"bank"}]}]}"#);
+        if round % 2 == 0 {
+            dir.sqlite().execute_batch("UPDATE toc_node SET ord = ord >> 32").unwrap();
+        }
+        let mut want = listed(&p);
+        let (mut states, mut slugs) = (vec![want.clone()], 0);
+        for _ in 0..120 {
+            let any = |rng: &mut StdRng, want: &Listed| (!want.is_empty()).then(|| rng.gen_range(0..want.len()));
+            let content = |rng: &mut StdRng, slugs: &mut i32| {
+                let target = match rng.gen_range(0..4) {
+                    0 => None,
+                    1 => Some(NodeTarget::Word("later".into(), [None, Some(1)][rng.gen_range(0..2)])),
+                    _ => Some(NodeTarget::Entry(*entries.choose(rng).unwrap())),
+                };
+                *slugs += 1;
+                ContentsNode { title: (target.is_none() || rng.gen()).then(|| format!("t{slugs}")), anchor: target.as_ref().filter(|_| rng.gen()).map(|_| "r".into()), target, slug: rng.gen_bool(0.3).then(|| format!("s{slugs}")), expanded: rng.gen() }
+            };
+            // Where a node goes: below `parent`, in front of one of its children or last.
+            let place = |rng: &mut StdRng, list: &Listed, parent: Option<usize>| -> (Option<Uuid>, usize) {
+                let (from, to, depth) = parent.map_or((0, list.len(), 0), |i| (i + 1, end(list, i), list[i].0 + 1));
+                let children: Vec<usize> = (from..to).filter(|&j| list[j].0 == depth).collect();
+                match children.choose(rng) {
+                    Some(&c) if rng.gen_bool(0.7) => (Some(list[c].1), c),
+                    _ => (None, to),
+                }
+            };
+            let e = match (rng.gen_range(0..10), any(&mut rng, &want)) {
+                (0, _) | (_, None) => {
+                    let uid = Uuid::now_v7();
+                    let (before, at) = place(&mut rng, &want, None);
+                    want.insert(at, (0, uid, heading("tree")));
+                    Edit::AddNode { uid, parent: None, before, node: heading(" tree\n") }
+                }
+                (1..=4, Some(i)) => {
+                    let (uid, node) = (Uuid::now_v7(), content(&mut rng, &mut slugs));
+                    let (parent, depth) = (want[i].1, want[i].0 + 1);
+                    let (before, at) = place(&mut rng, &want, Some(i));
+                    want.insert(at, (depth, uid, node.clone()));
+                    Edit::AddNode { uid, parent: Some(parent), before, node }
+                }
+                (5..=6, Some(i)) => {
+                    let node = if want[i].0 == 0 { heading("other") } else { content(&mut rng, &mut slugs) };
+                    want[i].2 = node.clone();
+                    Edit::SetNode { uid: want[i].1, node }
+                }
+                (7..=8, Some(i)) => {
+                    let (moved, was) = (want[i].1, want[i].0);
+                    let gone: Listed = want.splice(i..end(&want, i), []).collect();
+                    let parent = if was == 0 { None } else { any(&mut rng, &want) };
+                    let (before, at) = place(&mut rng, &want, parent);
+                    let (up, depth) = parent.map_or((None, 0), |j| (Some(want[j].1), want[j].0 + 1));
+                    want.splice(at..at, gone.into_iter().map(|(d, u, n)| (d - was + depth, u, n)));
+                    Edit::MoveNode { uid: moved, parent: up, before }
+                }
+                (_, Some(i)) => {
+                    let uid = want[i].1;
+                    want.splice(i..end(&want, i), []);
+                    Edit::DeleteNode { uid }
+                }
+            };
+            let changed = p.db_mut().apply("edit", std::slice::from_ref(&e)).unwrap();
+            assert_eq!(listed(&p), want, "round {round}: {e:?}");
+            assert_eq!(changed, states.last() != Some(&want), "round {round}: {e:?}");
+            if changed {
+                assert!(p.db().step_entries(false).unwrap().is_empty() && !p.db().step_contents(false).unwrap().is_empty());
+                states.push(want.clone());
+            }
+        }
+        // Each was one step.
+        for want in states.iter().rev().skip(1) {
+            assert!(p.undo(false, &NoJob).unwrap());
+            assert_eq!(listed(&p), *want);
+        }
+        for want in &states[1..] {
+            assert!(p.redo(false, &NoJob).unwrap());
+            assert_eq!(listed(&p), *want);
+        }
+        // A build has all of it but trees without nodes.
+        let want = states.last().unwrap();
+        let full = |i: usize| want[i].0 > 0 || end(want, i) > i + 1;
+        let titles: Vec<String> = (0..want.len()).filter(|&i| want[i].0 > 0 && full(i)).map(|i| match &want[i].2 {
+            ContentsNode { title: Some(t), .. } => t.clone(),
+            ContentsNode { target: Some(NodeTarget::Entry(u)), .. } => p.db().entry(*u).unwrap().unwrap().headword,
+            _ => "later".into(),
+        }).collect();
+        assert_eq!(nodes(&p, &dir).into_iter().map(|n| n.0).collect::<Vec<_>>(), titles);
+    }
+}
+
+#[test]
+fn nodes_that_cannot_be_are_refused() {
+    let dir = Dir::new();
+    let (mut p, [a, ..]) = example(&dir);
+    let [t, g, n, x, other] = ids();
+    let word = |w: &str| ContentsNode { target: Some(NodeTarget::Word(w.into(), None)), ..Default::default() };
+    let entry = ContentsNode { target: Some(NodeTarget::Entry(a)), anchor: Some("r".into()), ..Default::default() };
+    let add = |uid, parent, node: &ContentsNode| Edit::AddNode { uid, parent, before: None, node: node.clone() };
+    let slug = |s: &str| ContentsNode { slug: Some(s.into()), ..heading("s") };
+    p.db_mut().apply("tree", &[add(t, None, &heading("T")), add(g, Some(t), &slug("g")), add(n, Some(g), &entry), add(other, None, &heading("U"))]).unwrap();
+    let before = listed(&p);
+    let mut no = |e: Edit, why: &str| {
+        let e = p.db_mut().apply("no", &[e]).unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+        assert_eq!(listed(&p), before);
+    };
+    no(add(x, None, &entry), "a contents tree itself can't");
+    no(Edit::SetNode { uid: t, node: word("cat") }, "a contents tree itself can't");
+    no(add(x, Some(t), &ContentsNode::default()), "needs a title or an entry");
+    no(add(x, Some(t), &heading(" \n ")), "needs a title or an entry");
+    no(add(x, Some(t), &word(" ")), "is empty");
+    no(add(x, Some(t), &word("a\nb")), "control character");
+    no(add(x, Some(t), &ContentsNode { anchor: Some("r".into()), ..heading("x") }), "an anchor needs an entry");
+    no(add(x, Some(t), &ContentsNode { anchor: Some(" r".into()), ..word("cat") }), "anchor");
+    no(add(x, Some(t), &slug("a b")), "can't be a slug");
+    no(add(x, Some(t), &slug("g")), "another contents node has the slug \"g\"");
+    no(Edit::SetNode { uid: n, node: slug("g") }, "another contents node has the slug");
+    no(add(x, Some(t), &ContentsNode { target: Some(NodeTarget::Entry(x)), ..Default::default() }), &x.to_string());
+    no(add(g, Some(t), &heading("x")), "there already is a contents node");
+    no(add(x, Some(x), &heading("x")), "below itself");
+    no(Edit::AddNode { uid: x, parent: Some(t), before: Some(n), node: heading("x") }, &n.to_string());
+    no(Edit::MoveNode { uid: g, parent: Some(n), before: None }, "below itself");
+    no(Edit::MoveNode { uid: g, parent: Some(g), before: None }, "below itself");
+    no(Edit::MoveNode { uid: g, parent: None, before: None }, "and a node no tree");
+    no(Edit::MoveNode { uid: t, parent: Some(other), before: None }, "can't become a node");
+    no(Edit::DeleteNode { uid: x }, &x.to_string());
+
+    // 32 levels are the most, also for a node that has some below it.
+    let mut up = n;
+    for _ in 3..=32 {
+        let uid = Uuid::now_v7();
+        edit(&mut p, add(uid, Some(up), &heading("deep")));
+        up = uid;
+    }
+    let err = |p: &mut Project, e: Edit| p.db_mut().apply("no", &[e]).unwrap_err().to_string();
+    assert!(err(&mut p, add(x, Some(up), &heading("x"))).contains("32 levels"));
+    edit(&mut p, add(x, Some(t), &heading("x")));
+    assert!(err(&mut p, Edit::MoveNode { uid: g, parent: Some(x), before: None }).contains("32 levels"));
+    edit(&mut p, Edit::MoveNode { uid: n, parent: Some(x), before: None });
+    nodes(&p, &dir);
+
+    // A node keeps an entry that was deleted until it gets another one, and its slug while it is changed.
+    edit(&mut p, Edit::DeleteEntry { uid: a });
+    let row = p.db().contents().unwrap().into_iter().find(|r| r.uid == n).unwrap();
+    assert_eq!((row.headword.as_deref(), row.deleted, &row.node), (Some("bank"), true, &entry));
+    edit(&mut p, Edit::SetNode { uid: n, node: ContentsNode { title: Some("River".into()), slug: Some("n".into()), ..entry.clone() } });
+    assert!(err(&mut p, Edit::SetNode { uid: g, node: entry.clone() }).contains(&a.to_string()));
+    edit(&mut p, Edit::SetNode { uid: n, node: ContentsNode { slug: Some("n".into()), ..word("cat") } });
+    assert_eq!(p.db().node_of_slug("n").unwrap().unwrap(), (n, ContentsNode { slug: Some("n".into()), ..word("cat") }));
+    assert!(p.db().node_of_slug("N").unwrap().is_none());
+    // A tree that has nothing in it is kept, but not built or exported.
+    assert_eq!(p.toc().unwrap().unwrap().incomplete, ["U: a tree without nodes, which was left out"]);
+    drop(p);
+    let mut p = dir.open(Mode::Read).unwrap();
+    assert!(matches!(p.db_mut().apply("no", &[Edit::DeleteNode { uid: t }]), Err(Error::ReadOnly)));
 }
 
 #[test]

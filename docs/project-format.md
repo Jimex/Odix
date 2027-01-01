@@ -252,6 +252,8 @@ The trees of the [`TOCS` section](spec.md#table-of-contents) are rows of `toc_no
 - **A word that nothing has** stays in `target`, with its index, and is looked up again by every build, as in a file. So it finds its entry as soon as there is one.
 - **When its entry is deleted,** the row keeps `target_uid`. A build makes the node a heading, with its title or else the headword, even when another entry has the same headword. Undo brings the entry back, and the node with it.
 - **Setting trees** replaces all rows at once, as one step that can be undone. The same trees again change nothing. The words of a file become entries then, and a redirect becomes the entry and the place it leads to.
+- **Single nodes** are added, changed, moved and deleted like entries, each as one step that can be undone. A node is moved and deleted with all that is below it. The limits are those of a file: 32 levels, a title or an entry, and a slug only once. A tree can't become a node, nor a node a tree.
+- **`ord` may have gaps,** so that moving one node writes one row. Only the order of the numbers counts.
 - **Databases before format 5** have no such table. They are read and built as if there were no trees, and get it when they are opened for writing.
 
 ### Order
@@ -476,7 +478,7 @@ A failed or cancelled import leaves no project behind.
 - **a newer version** of an earlier import, or **another dictionary**: an MDX file, source text or an `.odix` file. The author says which.
 - **changes to the project's own dictionary**: a [patch](#patches), or an `.odix` file with the project's own UUID, such as a build into which DictTango merged edits. These are recognised.
 
-**Contents trees aren't compared.** They stay as they are, whatever the source has. When it has some and the project has none, a warning says so; `project toc --set` can take them.
+**Contents trees aren't compared.** They stay as they are, whatever the source has. When it has some and the project has none, a warning says so; `project toc --set` and ODIX Studio can take them from a file.
 
 First the source is compared, which changes nothing. Then the differences are taken as chosen, all in one step. **What the author did is never changed or deleted unless they choose it.** An import doesn't stop for open conflicts, which can be hundreds: they keep the author's text.
 
@@ -856,6 +858,7 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 **Contents trees**
 - Random dictionaries with random trees: a project made of the source builds the same `TOCS` section as `convert`, and so do the trees when they are written out and set again, which changes nothing.
 - Nodes stay with their entries when those are renamed, reordered, deleted and brought back.
+- Single nodes added, changed, moved and deleted at random give what the same steps give in a plain list, in the project, after undo and redo, and in the built file.
 - Undo and redo of trees between edits of entries restore each state; cancelled at every check, they and setting trees leave the database as it was.
 - A project of format 4 is read, checked, built and changed.
 
@@ -876,7 +879,6 @@ Every other `META` field, every other section and the whole `.res.zip` must be t
 - Importing into a project: headwords that were renamed in the source (they show as one gone and one new), mixing two texts, and the source's settings, templates, contents trees and author's data.
 - A new project from an `.odix` file. `odix-cli export` and `project import` do it in two steps.
 - Moving markup from the templates back into the entries, other than by undo, and moving it with `odix-cli`.
-- Changing single nodes of contents trees, for an editor.
 - Page entries: the format has them, but the pipeline doesn't write them yet.
 - A text form of the entries for Git, project packages.
 - Importing entries from JSON Lines.

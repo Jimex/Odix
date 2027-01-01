@@ -455,7 +455,7 @@ pub fn compare(p: &Project, files: &[PathBuf], relation: Relation, job: &dyn Job
     let keys: Vec<Box<str>> = (0..src.len()).map(|i| src.key(i).into()).collect();
     if let Some(t) = if follows.is_some() && db.toc_counts()?.0 == 0 { toc::of_source(&files[0], first_of(files)?.1).ok().flatten() } else { None } {
         if !t.trees.is_empty() {
-            warnings.push("the source has contents trees and the project has none; an update leaves them out, but they can be imported on their own (`odix-cli project toc --set`)".into());
+            warnings.push("the source has contents trees and the project has none; an update leaves them out, but a file of them can be imported on its own".into());
         }
     }
     let note = convert::source_note(&*src, prepared.links.iter().flatten().count());

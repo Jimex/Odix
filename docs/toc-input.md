@@ -1,6 +1,6 @@
 # Input format for contents trees
 
-**Status: steps 1 to 3 of the [steps](#steps) are built:** everything `odix-cli` does with trees, the library calls, and the trees in both apps. ODIX Studio doesn't know them yet. The [specification](spec.md#table-of-contents) says how trees are stored in the `TOCS` section; this document says how an author gives them to the builder, in a JSON file, `<name>.toc.json`, and what each tool does with it.
+**Status: all four [steps](#steps) are built:** everything `odix-cli` does with trees, the library calls, the trees in both apps, and the editor in ODIX Studio. The [specification](spec.md#table-of-contents) says how trees are stored in the `TOCS` section; this document says how an author gives them to the builder, in a JSON file, `<name>.toc.json`, and what each tool does with it.
 
 ## Contents files of the apps
 
@@ -186,7 +186,7 @@ CREATE TABLE toc_node (
 | Editing by hand, Git | Only through export and import | Directly |
 
 - `project import` takes the trees that `convert` or `build` would take, so that a project still builds to the same file as they do.
-- `project toc <x.odixproj> --set <file>` and `--get <file>` replace and write them all, until an editor can change single nodes. `--remove` takes them away.
+- `project toc <x.odixproj> --set <file>` and `--get <file>` replace and write them all. `--remove` takes them away. Single nodes are changed in ODIX Studio, on the tab **Contents**.
 - `project update` leaves them alone. It only mentions that a newer source has trees when the project has none.
 - A `target` that nothing has is kept, and `project check` lists it: nothing the author wrote is dropped. `check` also lists `toc://` links whose slug doesn't exist.
 
@@ -234,7 +234,7 @@ Two places in the Android app don't follow `toc://` links yet: the PC Console an
 1. **Done:** the section in `odix-core` and `odix-build`, and `build`, `export`, `merge`, `info` and `verify` together, because every tool that rebuilds a file would otherwise drop the trees.
 2. **Done:** `convert` with the files of the apps, and projects at the same time, because a project must build what `convert` makes.
 3. **Done:** the library calls, contents files in the library's converter, and both apps.
-4. A tree editor in ODIX Studio, which also has to show what an import and `check` say about trees.
+4. **Done:** a tree editor in ODIX Studio, which also shows what an import and `check` say about trees.
 
 ## Decided
 

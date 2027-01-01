@@ -27,7 +27,7 @@ pub mod text;
 mod toc;
 pub mod update;
 
-pub use db::{Database, Edit, Entry, EntryStatus, Import, Redirect, Target};
+pub use db::{ContentsNode, ContentsRow, Database, Edit, Entry, EntryStatus, Import, NodeTarget, Redirect, Target};
 pub use error::{Error, Result};
 pub use file::Document;
 pub use library::Library;

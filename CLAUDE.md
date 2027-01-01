@@ -102,11 +102,11 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 
 ### Contents trees
 
-[docs/toc-input.md](docs/toc-input.md) is the contract for `<name>.toc.json` and says what isn't implemented yet (Studio).
+[docs/toc-input.md](docs/toc-input.md) is the contract for `<name>.toc.json`.
 
 - [odix-core's toc.rs](crates/odix-core/src/toc.rs) reads `TOCS` without parsing it first, [odix-build's](crates/odix-build/src/toc.rs) writes it, and [odix-tools'](crates/odix-tools/src/toc.rs) has the file and finds the entries.
 - Entries are found before there is a file, so `Words` there repeats the order of `Odix::lookup` and the choice of `Odix::anchor`. A change to either needs the same change there; `tests/toc.rs` compares them with random dictionaries, and every build checks its own nodes.
-- In a merge, nodes follow entries, not words. In a project they are rows with the entry's `uid` ([toc.rs](crates/odix-project/src/toc.rs)); only a word that nothing has stays a word.
+- In a merge, nodes follow entries, not words. In a project they are rows with the entry's `uid` ([toc.rs](crates/odix-project/src/toc.rs)); only a word that nothing has stays a word. An editor changes single nodes through `Edit::{AddNode, SetNode, MoveNode, DeleteNode}`; `db.rs` checks them by the rules of a file.
 - `toc::find` is the one place that says which contents file of the apps belongs to an MDX. `convert` and `project import` both use it, so that a project builds what `convert` makes. The library's converter (`convert_for_app`) uses it too.
 
 ### Pages

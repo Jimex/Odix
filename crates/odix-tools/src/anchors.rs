@@ -22,7 +22,7 @@ use crate::convert::Link;
 pub type Anchors = BTreeMap<usize, String>;
 
 /// The ways a target can be a word and an anchor, the longest word first: `C##x` is `x` in `C#`.
-pub(crate) fn ways(target: &str) -> impl Iterator<Item = (&str, &str)> {
+pub fn ways(target: &str) -> impl Iterator<Item = (&str, &str)> {
     target.rmatch_indices('#').map(|(p, _)| (target[..p].trim_end(), target[p + 1..].trim_start())).filter(|(w, a)| !w.is_empty() && !a.is_empty())
 }
 

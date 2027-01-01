@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use odix_core::toc::MAX_DEPTH;
+use odix_core::toc::{is_slug, MAX_DEPTH};
 use odix_core::NormProfile;
 use odix_tools::job::{check, Job, Meter, NoJob, Phase};
 use odix_tools::merge::check_anchor;
@@ -136,6 +136,47 @@ pub enum Edit {
     /// Leads a redirect to a place in its entry, the element with this `id`, or to its start.
     SetAnchor { uid: Uuid, anchor: Option<String> },
     DeleteRedirect { uid: Uuid },
+    /// Adds a node below `parent`, or a tree when there is none: in front of its sibling `before`, or
+    /// as the last.
+    AddNode { uid: Uuid, parent: Option<Uuid>, before: Option<Uuid>, node: ContentsNode },
+    SetNode { uid: Uuid, node: ContentsNode },
+    /// With everything below it. A tree stays one, and a node stays in one.
+    MoveNode { uid: Uuid, parent: Option<Uuid>, before: Option<Uuid> },
+    /// With everything below it.
+    DeleteNode { uid: Uuid },
+}
+
+/// What a node of a contents tree says. `docs/toc-input.md` has the meaning of the fields. A tree
+/// itself has only a title and a slug.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContentsNode {
+    /// None: the headword of the entry.
+    pub title: Option<String>,
+    pub target: Option<NodeTarget>,
+    pub anchor: Option<String>,
+    pub slug: Option<String>,
+    pub expanded: bool,
+}
+
+/// What a contents node opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeTarget {
+    /// A word that nothing has yet, and which of its entries when not the first.
+    Word(String, Option<u32>),
+    Entry(Uuid),
+}
+
+/// A node or a tree as [`Database::contents`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentsRow {
+    pub uid: Uuid,
+    /// 0: a tree.
+    pub depth: u16,
+    pub node: ContentsNode,
+    /// The headword of its entry, also of one that was deleted.
+    pub headword: Option<String>,
+    /// Its entry was deleted.
+    pub deleted: bool,
 }
 
 /// An open project database.
@@ -604,6 +645,62 @@ impl Database {
         if left > 0 { Err(Error::Corrupt(format!("{left} contents nodes are in no tree"))) } else { Ok(trees) }
     }
 
+    /// Every contents tree with its nodes, each after the one above it.
+    pub fn contents(&self) -> Result<Vec<ContentsRow>> {
+        if self.version()? < 5 {
+            return Ok(Vec::new());
+        }
+        let mut s = self.conn.prepare("SELECT n.uid, n.parent, n.title, n.target, n.target_index, n.target_uid, n.anchor, n.slug, n.expanded, e.headword, e.deleted_at IS NOT NULL FROM toc_node n LEFT JOIN entry e ON e.uid = n.target_uid ORDER BY n.parent, n.ord, n.id")?;
+        let mut rows = s.query([])?;
+        let (mut below, mut left): (HashMap<Option<[u8; 16]>, Vec<ContentsRow>>, usize) = (HashMap::new(), 0);
+        while let Some(r) = rows.next()? {
+            let word = r.get::<_, Option<String>>(3)?.map(|w| Ok::<_, rusqlite::Error>(NodeTarget::Word(w, r.get(4)?))).transpose()?;
+            let target = word.or(r.get::<_, Option<[u8; 16]>>(5)?.map(|u| NodeTarget::Entry(Uuid::from_bytes(u))));
+            let node = ContentsNode { title: r.get(2)?, target, anchor: r.get(6)?, slug: r.get(7)?, expanded: r.get(8)? };
+            below.entry(r.get(1)?).or_default().push(ContentsRow { uid: uid_at(r, 0)?, depth: 0, node, headword: r.get(9)?, deleted: r.get(10)? });
+            left += 1;
+        }
+        let mut out = Vec::with_capacity(left);
+        // The rows that are still to come at each level, the next one last.
+        let mut open = vec![below.remove(&None).unwrap_or_default()];
+        open[0].reverse();
+        while let Some(level) = open.last_mut() {
+            let Some(mut row) = level.pop() else {
+                open.pop();
+                continue;
+            };
+            row.depth = open.len() as u16 - 1;
+            if row.depth > MAX_DEPTH {
+                return Err(Error::Corrupt(format!("a contents tree has more than {MAX_DEPTH} levels")));
+            }
+            if let Some(mut b) = below.remove(&Some(*row.uid.as_bytes())) {
+                b.reverse();
+                open.push(b);
+            }
+            out.push(row);
+        }
+        if out.len() < left { Err(Error::Corrupt(format!("{} contents nodes are in no tree", left - out.len()))) } else { Ok(out) }
+    }
+
+    pub fn contents_node(&self, uid: Uuid) -> Result<Option<ContentsNode>> {
+        if self.version()? < 5 {
+            return Ok(None);
+        }
+        Ok(TocRow::load(&self.conn, uid)?.map(TocRow::node))
+    }
+
+    /// The node of this slug, and what it says.
+    pub fn node_of_slug(&self, slug: &str) -> Result<Option<(Uuid, ContentsNode)>> {
+        if self.version()? < 5 {
+            return Ok(None);
+        }
+        let uid = self.conn.prepare_cached("SELECT uid FROM toc_node WHERE slug = ?1")?.query_row([slug], |r| uid_at(r, 0)).optional()?;
+        Ok(match uid {
+            Some(u) => self.contents_node(u)?.map(|n| (u, n)),
+            None => None,
+        })
+    }
+
     /// How many contents trees there are, and how many nodes in them.
     pub fn toc_counts(&self) -> Result<(usize, usize)> {
         if self.version()? < 5 {
@@ -839,6 +936,14 @@ impl Database {
         let mut s = self.conn.prepare_cached("SELECT uid FROM change_item WHERE set_id = ?1 AND kind = 0 ORDER BY ord")?;
         let uids = s.query_map([set], |r| r.get::<_, [u8; 16]>(0))?.map(|u| Ok(Uuid::from_bytes(u?))).collect();
         uids
+    }
+
+    /// The same for nodes of the contents trees.
+    pub fn step_contents(&self, redo: bool) -> Result<Vec<Uuid>> {
+        let Some((set, _)) = next_set(&self.conn, redo)? else { return Ok(Vec::new()) };
+        let mut s = self.conn.prepare_cached("SELECT uid FROM change_item WHERE set_id = ?1 AND kind = 2 ORDER BY ord")?;
+        let uids = s.query_map([set], |r| uid_at(r, 0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(uids)
     }
 
     /// Undoes the newest step that isn't undone; false when there is none. One that moved markup
@@ -1414,8 +1519,14 @@ impl RedirectRow {
     }
 }
 
+/// Between the `ord` of two siblings when they are numbered anew, so that one can go between them
+/// without changing others.
+const APART: i64 = 1 << 32;
+/// How far behind its neighbour a node goes that is put between two: many can follow it there.
+const BEHIND: i64 = 1 << 16;
+
 /// A row of `toc_node`, likewise, but without `id`, which nothing refers to.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 struct TocRow {
     parent: Option<uuid::fmt::Simple>,
     ord: i64,
@@ -1444,7 +1555,7 @@ impl TocRow {
                 };
                 let target_uid = id.map(|id| c.prepare_cached("SELECT uid FROM entry WHERE id = ?1")?.query_row([id as i64], |r| uid_at(r, 0))).transpose()?;
                 let uid = Uuid::now_v7();
-                out.push((uid, TocRow { parent: parent.map(Uuid::simple), ord: i as i64, title: n.title.clone(), target, target_index, target_uid: target_uid.map(Uuid::simple), anchor: n.anchor.clone(), slug: n.slug.clone(), expanded: n.expanded }));
+                out.push((uid, TocRow { parent: parent.map(Uuid::simple), ord: i as i64 * APART, title: n.title.clone(), target, target_index, target_uid: target_uid.map(Uuid::simple), anchor: n.anchor.clone(), slug: n.slug.clone(), expanded: n.expanded }));
                 add(c, &n.children, Some(uid), depth + 1, out)?;
             }
             Ok(())
@@ -1458,6 +1569,20 @@ impl TocRow {
         let simple = |r: &Row, i| Ok::<_, rusqlite::Error>(r.get::<_, Option<[u8; 16]>>(i)?.map(|u| Uuid::from_bytes(u).simple()));
         let row = |r: &Row| Ok(TocRow { parent: simple(r, 0)?, ord: r.get(1)?, title: r.get(2)?, target: r.get(3)?, target_index: r.get(4)?, target_uid: simple(r, 5)?, anchor: r.get(6)?, slug: r.get(7)?, expanded: r.get(8)? });
         Ok(c.prepare_cached("SELECT parent, ord, title, target, target_index, target_uid, anchor, slug, expanded FROM toc_node WHERE uid = ?1")?.query_row([uid.as_bytes()], row).optional()?)
+    }
+
+    fn node(self) -> ContentsNode {
+        let word = self.target.map(|w| NodeTarget::Word(w, self.target_index));
+        ContentsNode { title: self.title, target: word.or(self.target_uid.map(|u| NodeTarget::Entry(*u.as_uuid()))), anchor: self.anchor, slug: self.slug, expanded: self.expanded }
+    }
+
+    fn with(self, n: ContentsNode) -> TocRow {
+        let (target, target_index, target_uid) = match n.target {
+            Some(NodeTarget::Word(w, i)) => (Some(w), i, None),
+            Some(NodeTarget::Entry(u)) => (None, None, Some(u.simple())),
+            None => (None, None, None),
+        };
+        TocRow { title: n.title, target, target_index, target_uid, anchor: n.anchor, slug: n.slug, expanded: n.expanded, ..self }
     }
 
     fn store(&self, c: &Connection, uid: Uuid) -> Result<()> {
@@ -1692,8 +1817,157 @@ impl<'a> Changes<'a> {
                 row.store(self.tx, *uid, self.keys)?;
                 self.built = true;
             }
+            Edit::AddNode { uid, parent, before, node } => {
+                if self.seen.contains_key(&(Kind::Contents, *uid)) || TocRow::load(self.tx, *uid)?.is_some() {
+                    return Err(Error::Invalid(format!("there already is a contents node {uid}")));
+                }
+                let node = self.checked_node(*uid, node, parent.is_none(), None)?;
+                self.check_depth(*uid, *parent)?;
+                let (_, ord, _) = self.place(*uid, *parent, *before)?;
+                self.remember(Kind::Contents, *uid, None)?;
+                let empty = TocRow { parent: parent.map(Uuid::simple), ord, title: None, target: None, target_index: None, target_uid: None, anchor: None, slug: None, expanded: false };
+                empty.with(node).store(self.tx, *uid)?;
+                self.built = true;
+            }
+            Edit::SetNode { uid, node } => {
+                let old = self.node(*uid)?;
+                let was = old.clone().node();
+                if was == *node {
+                    return Ok(());
+                }
+                let node = self.checked_node(*uid, node, old.parent.is_none(), Some(&was))?;
+                let row = old.clone().with(node);
+                if row == old {
+                    return Ok(());
+                }
+                self.remember(Kind::Contents, *uid, Some(json(&old)))?;
+                row.store(self.tx, *uid)?;
+                self.built = true;
+            }
+            Edit::MoveNode { uid, parent, before } => {
+                let old = self.node(*uid)?;
+                if old.parent.is_none() != parent.is_none() {
+                    return Err(Error::Invalid("a contents tree can't become a node, and a node no tree".into()));
+                }
+                self.check_depth(*uid, *parent)?;
+                if *before == Some(*uid) {
+                    return Ok(());
+                }
+                let parent = parent.map(Uuid::simple);
+                let (after, ord, next) = self.place(*uid, parent.map(|p| *p.as_uuid()), *before)?;
+                // It is there already.
+                if old.parent == parent && after.is_none_or(|a| a < old.ord) && next.is_none_or(|n| old.ord < n) {
+                    return Ok(());
+                }
+                self.remember(Kind::Contents, *uid, Some(json(&old)))?;
+                TocRow { parent, ord, ..old }.store(self.tx, *uid)?;
+                self.built = true;
+            }
+            Edit::DeleteNode { uid } => {
+                self.node(*uid)?;
+                for (uid, _) in self.nodes_from(*uid)?.into_iter().rev() {
+                    let row = self.node(uid)?;
+                    self.remember(Kind::Contents, uid, Some(json(&row)))?;
+                    self.tx.prepare_cached("DELETE FROM toc_node WHERE uid = ?1")?.execute([uid.as_bytes()])?;
+                }
+                self.built = true;
+            }
         }
         Ok(())
+    }
+
+    fn node(&self, uid: Uuid) -> Result<TocRow> {
+        TocRow::load(self.tx, uid)?.ok_or(Error::NotFound(uid))
+    }
+
+    /// A node with all below it, by depth, and how far below it each is.
+    fn nodes_from(&self, uid: Uuid) -> Result<Vec<(Uuid, u16)>> {
+        // The limit ends a circle, which only a damaged database has.
+        let sql = format!("WITH RECURSIVE b (uid, depth) AS (VALUES (?1, 0) UNION ALL SELECT n.uid, b.depth + 1 FROM b JOIN toc_node n ON n.parent = b.uid WHERE b.depth <= {MAX_DEPTH}) SELECT uid, depth FROM b ORDER BY depth");
+        let all = self.tx.prepare_cached(&sql)?.query_map([uid.as_bytes()], |r| Ok((uid_at(r, 0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(all)
+    }
+
+    /// Whether a node, with all below it, may be below `parent`.
+    fn check_depth(&self, uid: Uuid, parent: Option<Uuid>) -> Result<()> {
+        let (mut depth, mut up) = (0, parent);
+        while let Some(u) = up {
+            if u == uid {
+                return Err(Error::Invalid("a contents node can't be below itself".into()));
+            }
+            depth += 1;
+            if depth > MAX_DEPTH {
+                break;
+            }
+            up = self.node(u)?.parent.map(|p| *p.as_uuid());
+        }
+        let below = self.nodes_from(uid)?.last().map_or(0, |n| n.1);
+        if depth + below > MAX_DEPTH {
+            return Err(Error::Invalid(format!("a contents tree can't have more than {MAX_DEPTH} levels")));
+        }
+        Ok(())
+    }
+
+    /// The node as it is stored, if it can be. `was`: what it was before.
+    fn checked_node(&self, uid: Uuid, n: &ContentsNode, is_tree: bool, was: Option<&ContentsNode>) -> Result<ContentsNode> {
+        // As in a file, a tree itself is always open.
+        let n = ContentsNode { title: n.title.as_deref().map(toc::clean).filter(|t| !t.is_empty()), expanded: n.expanded && !is_tree, ..n.clone() };
+        let no = |why: &str| Err(Error::Invalid(why.into()));
+        if is_tree && (n.target.is_some() || n.anchor.is_some()) {
+            return no("a contents tree itself can't open an entry");
+        }
+        if !is_tree && n.title.is_none() && n.target.is_none() {
+            return no("a contents node needs a title or an entry");
+        }
+        match &n.target {
+            Some(NodeTarget::Word(w, _)) => check_word("word of the contents node", w)?,
+            // One that was deleted may stay.
+            Some(NodeTarget::Entry(u)) if was.is_none_or(|w| w.target != n.target) => drop(self.live(*u)?),
+            Some(_) => {}
+            None if n.anchor.is_some() => return no("an anchor needs an entry"),
+            None => {}
+        }
+        if let Some(a) = &n.anchor {
+            check_anchor(a).map_err(|e| Error::Invalid(e.to_string()))?;
+        }
+        if let Some(s) = n.slug.as_deref().filter(|s| was.is_none_or(|w| w.slug.as_deref() != Some(s))) {
+            if !is_slug(s) {
+                return no(&format!("{s:?} can't be a slug: only ASCII letters, digits, - and _ can be in one"));
+            }
+            if self.tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM toc_node WHERE slug = ?1 AND uid <> ?2)")?.query_row(params![s, uid.as_bytes()], |r| r.get(0))? {
+                return no(&format!("another contents node has the slug {s:?}"));
+            }
+        }
+        Ok(n)
+    }
+
+    /// The `ord` with which a node comes before its new sibling `before`, or last, between those of
+    /// its neighbours.
+    fn place(&mut self, uid: Uuid, parent: Option<Uuid>, before: Option<Uuid>) -> Result<(Option<i64>, i64, Option<i64>)> {
+        let parent = parent.map(|p| *p.as_bytes());
+        loop {
+            let next = match before {
+                None => None,
+                Some(b) => Some(self.node(b).ok().filter(|r| r.parent.map(|p| *p.as_uuid().as_bytes()) == parent).ok_or(Error::NotFound(b))?.ord),
+            };
+            let after: Option<i64> = self.tx.prepare_cached("SELECT max(ord) FROM toc_node WHERE parent IS ?1 AND uid <> ?2 AND ord < ?3")?.query_row(params![parent, uid.as_bytes(), next.unwrap_or(i64::MAX)], |r| r.get(0))?;
+            let ord = match (after, next) {
+                (None, None) => 0,
+                (Some(a), None) => a + APART,
+                (None, Some(n)) => n - APART,
+                (Some(a), Some(n)) if n - a > 1 => a + ((n - a) / 2).min(BEHIND),
+                _ => {
+                    let all: Vec<Uuid> = self.tx.prepare_cached("SELECT uid FROM toc_node WHERE parent IS ?1 AND uid <> ?2 ORDER BY ord, id")?.query_map(params![parent, uid.as_bytes()], |r| uid_at(r, 0))?.collect::<rusqlite::Result<_>>()?;
+                    for (i, u) in all.into_iter().enumerate() {
+                        let old = self.node(u)?;
+                        self.remember(Kind::Contents, u, Some(json(&old)))?;
+                        TocRow { ord: i as i64 * APART, ..old }.store(self.tx, u)?;
+                    }
+                    continue;
+                }
+            };
+            return Ok((after, ord, next));
+        }
     }
 
     /// Adds an entry as the last of its headword and returns its row's id.
