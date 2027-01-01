@@ -1,6 +1,6 @@
 # JSON as a content type
 
-**Status: phases 1 to 4 are built:** JSON entries can be stored, read, searched, built, exported, verified and merged, both apps show and search them, without editing them, and dictionary projects and ODIX Studio can hold them. The rules are in the [format specification](spec.md#json) and, for projects, in the [project format](project-format.md), which count where they differ from this; this document says why they are as they are, and what is still to come. The [phases](#phases) after them aren't started. [Phase 0](#phase-0) was a prototype on the branch `json-phase-0`, which is local: it is not published in this repository and not merged.
+**Status: phases 1 to 5 are built:** JSON entries can be stored, read, searched, built, exported, verified and merged, dictionary projects and ODIX Studio can hold them, and both apps show, search and edit them. The rules are in the [format specification](spec.md#json) and, for projects, in the [project format](project-format.md), which count where they differ from this; this document says why they are as they are, and what is still to come. The last of the [phases](#phases) isn't started. [Phase 0](#phase-0) was a prototype on the branch `json-phase-0`, which is local: it is not published in this repository and not merged.
 
 A dictionary's entries can be JSON, stored in the `.odix` file and made into HTML when they are shown. The author chooses the fields and writes the templates, here called **views**. ODIX has no schema of its own.
 
@@ -131,7 +131,7 @@ So whatever means a place stores a **location**: a bookmark of one sense, a link
 One function in the core for the apps, `Odix::find_entry`. The merge follows the same rules on its own list of entries, because the changes before in the same patch count:
 
 1. Take the entries with exactly this headword. None: **gone**.
-2. Of these, take those with the content hash. If there are more of them than the occurrence says, the one that it names: **found**.
+2. Of these, take those with the content hash. If there are any, the one that the occurrence names, or the last of them when there are fewer now: **found**.
 3. Otherwise **changed**, with the entry at the hint's place as a proposal.
 
 Only *found* applies an edit. For *changed* and *gone*, the edit stays stored, isn't shown in the page, and is listed for the user to look at. Nothing is searched for under other headwords: that would read the whole dictionary, and equal JSON there is no sign of the same entry.
@@ -424,10 +424,14 @@ In `odix.h`, and the same in JNI and in the sample app's copy of `OdixNative`. T
 ### DictTango, Android and Windows
 
 - **Showing** needs nothing but the new library, because both apps ask for `entries_html`.
-- **Editing is blocked for JSON until there is an editor for it.** Today's editors would open the HTML and save it as a replacement. Edits that an earlier edition of the dictionary with HTML entries left are kept, but not shown or merged.
-- Then: a JSON editor with errors and a preview, no visual editor, and new columns in both apps' tables: the kind of content, the original JSON and the occurrence. Existing rows are HTML.
+- **Editing** is of the JSON, in lines as `odix_format_json` lays it out: what is wrong with it stands below the editor while it is typed, with its place, and a preview shows the page, with its scripts. There is no visual editor. Only what `odix_check_source` accepts can be saved, and it is kept as it was typed.
+- **The tables of both apps** have three new columns: the kind of content, the original JSON and the occurrence. The hint is in the column that held the entry's place. Rows from before are HTML.
+- **An edit counts only in a dictionary whose entries are of its kind.** What an earlier edition with other entries left is kept, but not shown or merged.
+- **Two edits never share an entry.** When the dictionary has fewer equal entries than before, each of them takes the edit of one, the lowest occurrence first. The edits left over count as changed.
+- **An edit of an entry that has changed** is offered by the editor on the entry that the hint proposes, together with the original and the entry as it is now. Saving it there makes an edit of that entry and deletes the old one.
+- **A merge** takes the edits that are found. It leaves out those that the dictionary, as it is now, doesn't accept any more, and keeps them.
 - Android's search with Java's regular expressions looks at the text of the entries, as the library's own search does. Its list of the characters used goes on reading the HTML: fonts are made from it, and they have to show what the views add.
-- An edit that no longer fits its entry isn't shown and nobody is told. Both apps should list such edits.
+- Both apps list all edits of a dictionary, for every content type, those that aren't shown first and with the reason.
 
 ## Changing the views later
 
@@ -460,7 +464,7 @@ These are from a trial on a desktop computer with made-up entries. On a phone no
 | **2**, built | `merge` and patches; library calls | A merge keeps every entry it doesn't change, byte for byte. A failed or cancelled one changes nothing. |
 | **3**, built | Both apps **show and search** JSON, and don't edit it. Release. | Both show the entries of phase 0 as `odix-cli` renders them |
 | **4**, built | Projects and Studio | A project's build equals what `build` makes of the same source |
-| **5** | Editing in both apps, with the original kept | Changing a view keeps the edits; two words with equal JSON keep theirs apart |
+| **5**, built | Editing in both apps, with the original kept | Changing a view keeps the edits; two words with equal JSON keep theirs apart |
 | **6** | Later, if wanted: joining edits field by field, schemas in the apps, exchanging views alone | |
 
 Phase 3 comes before 4, so that readers can open JSON dictionaries by the time authors can easily make them.

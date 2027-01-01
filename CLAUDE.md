@@ -89,7 +89,7 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 
 ### Entries in JSON
 
-[docs/spec.md](docs/spec.md#json) has the rules, [docs/json-content.md](docs/json-content.md) the design and the phases that are still to come (editing in the apps).
+[docs/spec.md](docs/spec.md#json) has the rules, [docs/json-content.md](docs/json-content.md) the design and what may still come.
 
 - Entries are stored as JSON and made into HTML at reading time by `odix-view`. `base_hash` is of the stored JSON, never of the HTML.
 - Never pass an entry through `serde_json` or another general library: it loses the order of fields and the characters of numbers. `odix_view::json` is the only reader of entries.
