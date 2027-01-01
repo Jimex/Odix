@@ -832,6 +832,53 @@ fn project_import_check_build_info() {
     assert!(fails(&["project", "build", s(&m), "--profile", "beta"]).contains("draft, release"));
 }
 
+/// Contents trees from a file, through build, info, verify, export, merge and --like.
+#[test]
+fn contents_trees() {
+    let dir = tempdir::Dir::new("cli-toc");
+    let d = dir.path();
+    let txt = d.join("w.txt");
+    std::fs::write(&txt, "cat\n<p id=\"a\">1</p>\n</>\ndog\n2\n</>\n").unwrap();
+    std::fs::write(d.join("w.toc.json"), r#"{"title":"Animals","children":[{"title":"Small","children":[{"entry":"cat","anchor":"a"},{"entry":"cow"}]},{"entry":"dog","colour":"red"}]}"#).unwrap();
+    let report = d.join("r.json");
+    let out = ok(&["build", s(&txt), "--json", s(&report)]);
+    assert!(out.contains("Contents trees from") && out.contains("1 contents tree, 4 nodes"), "{out}");
+    assert!(out.contains("1 lead to nothing and became headings:\n    Animals › Small › cow") && out.contains("Animals › dog: colour"), "{out}");
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!((&v["toc"]["nodes"], &v["verify"]["toc_failures"]), (&4.into(), &0.into()));
+    let o = d.join("w.odix");
+    let trees = |o: &Path| serde_json::from_str::<serde_json::Value>(&ok(&["info", s(o), "--json"])).unwrap()["toc"].clone();
+    assert_eq!(trees(&o), serde_json::json!([{ "title": "Animals", "nodes": 4 }]));
+    assert!(ok(&["info", s(&o)]).contains("contents      Animals (4 nodes)"));
+    assert!(ok(&["verify", s(&o), "--quick"]).contains("1 contents tree, 4 nodes OK"));
+
+    // An author's file isn't overwritten unasked.
+    std::fs::remove_file(&txt).unwrap();
+    assert!(fails(&["export", s(&o)]).contains("w.toc.json exists") && !txt.exists());
+    assert!(ok(&["export", s(&o), "--force"]).contains("(1 contents tree)"));
+
+    // --like gives the trees; a file named or beside the source wins; --no-toc makes none.
+    let (plain, other, x) = (d.join("plain.txt"), d.join("other.json"), d.join("x.odix"));
+    std::fs::write(&plain, "cat\n3\n</>\n").unwrap();
+    std::fs::write(&other, r#"{"trees":[{"title":"A","children":[{"entry":"cat"}]},{"title":"B","children":[{"title":"x"}]}]}"#).unwrap();
+    ok(&["build", s(&plain), "-o", s(&x), "--like", s(&o)]);
+    assert_eq!(trees(&x), trees(&o));
+    ok(&["build", s(&plain), "-o", s(&x), "--like", s(&o), "--toc", s(&other), "--force"]);
+    assert_eq!(trees(&x).as_array().unwrap().len(), 2);
+    ok(&["build", s(&txt), "-o", s(&x), "--like", s(&o), "--no-toc", "--force"]);
+    assert_eq!(trees(&x), serde_json::json!([]));
+    assert!(fails(&["build", s(&plain), "-o", s(&x), "--force", "--toc", s(&d.join("none.json"))]).contains("none.json"));
+    std::fs::write(&other, "{\"children\": [\n{\"title\": 1}]}").unwrap();
+    assert!(fails(&["build", s(&plain), "-o", s(&x), "--force", "--toc", s(&other)]).contains("line 2"));
+
+    // A merge that removes an entry says which node lost it.
+    let patch = d.join("p.txt");
+    std::fs::write(&patch, "dog\n@@@DELETE\n</>\n").unwrap();
+    let out = ok(&["merge", s(&o), s(&patch), "--no-backup"]);
+    assert!(out.contains("1 lead to nothing and became headings:\n    Animals › dog"), "{out}");
+    assert_eq!(trees(&o)[0]["nodes"], 4);
+}
+
 /// The files beside a source are found when it is named without its folder.
 #[test]
 fn media_beside_a_bare_file_name() {

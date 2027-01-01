@@ -39,6 +39,15 @@ fn zip_facts(path: &Path, odix: &Odix) -> Vec<(PathBuf, bool, u64, Option<String
         .collect()
 }
 
+/// The name of each contents tree and how many nodes it has.
+fn toc_facts(odix: &Odix) -> Result<Vec<(String, u32)>> {
+    let Some(t) = odix.toc()? else { return Ok(Vec::new()) };
+    let trees = t.trees().collect::<Result<Vec<_>, _>>()?;
+    // The nodes of a tree are between its root and the next one.
+    let end = |i: usize| trees.get(i + 1).map_or(t.node_count(), |x| x.root);
+    Ok(trees.iter().enumerate().map(|(i, x)| (x.name.to_owned(), end(i).saturating_sub(x.root + 1))).collect())
+}
+
 pub fn run(a: Args) -> Result<()> {
     let odix = Odix::open(&a.odix).with_context(|| format!("opening {}", a.odix.display()))?;
     let h = &odix.header;
@@ -61,6 +70,7 @@ pub fn run(a: Args) -> Result<()> {
             "user_data": odix.user_items()?.iter().map(|i| serde_json::json!({
                 "name": i.name, "size": i.size, "stored": i.stored_len,
             })).collect::<Vec<_>>(),
+            "toc": toc_facts(&odix)?.iter().map(|(name, nodes)| serde_json::json!({ "title": name, "nodes": nodes })).collect::<Vec<_>>(),
             "templates": odix_tools::templates::PARTS.iter()
                 .map(|n| (n.to_string(), serde_json::Value::from(odix_tools::templates::part(tmpl, n).as_str())))
                 .collect::<serde_json::Map<_, _>>(),
@@ -144,6 +154,9 @@ pub fn run(a: Args) -> Result<()> {
         let names: Vec<&str> = items.iter().take(5).map(|i| i.name.as_str()).collect();
         let more = if items.len() > 5 { ", …" } else { "" };
         println!("  user data     {} items, {} ({}{more})", items.len(), mb(size), names.join(", "));
+    }
+    for (name, nodes) in toc_facts(&odix)? {
+        println!("  contents      {} ({nodes} nodes)", if name.is_empty() { "(no title)" } else { &name });
     }
     let tm = odix.templates()?;
     let how = if tm.is_empty() { "" } else if odix_tools::templates::is_given(&odix) { "given: " } else { "found in the entries: " };

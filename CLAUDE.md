@@ -74,7 +74,8 @@ A 64-byte header (starting with the 9-byte magic `ODIX\0\r\n\x1a\n`), a section 
 - `FTSI`/`FTSP`/`FTSN`: full-text index
 - `VIEW`: the views of entries in JSON (critical)
 - `USER`: the author's own large data, read only on request
-- `RANK`, `TOCS`: specified, but not implemented by the reader or writer
+- `TOCS`: contents trees
+- `RANK`: specified, but not implemented by the reader or writer
 
 Invariants to preserve:
 - **Constant-time open:** opening parses the header, section table and META and maps the file. Nothing is decompressed, and no cost grows with dictionary size. A lookup decompresses at most one ~16 KB block.
@@ -98,6 +99,14 @@ Rebuild paths drop anything they aren't told about. A new META field or section 
 - [identity.rs](crates/odix-core/src/identity.rs) says which entry a stored edit belongs to. A merge follows the same rules for a change with `base_hash`, but on its own records, because earlier changes of the patch count.
 - `markup` puts out what the author wrote or fails; it must never change a tag or attribute.
 - Everything that renders or takes text out of an entry goes through `Renderer` in [render.rs](crates/odix-core/src/render.rs), which knows every content type.
+
+### Contents trees
+
+[docs/toc-input.md](docs/toc-input.md) is the contract for `<name>.toc.json` and says what isn't implemented yet (`convert`, projects, the apps).
+
+- [odix-core's toc.rs](crates/odix-core/src/toc.rs) reads `TOCS` without parsing it first, [odix-build's](crates/odix-build/src/toc.rs) writes it, and [odix-tools'](crates/odix-tools/src/toc.rs) has the file and finds the entries.
+- Entries are found before there is a file, so `Words` there repeats the order of `Odix::lookup` and the choice of `Odix::anchor`. A change to either needs the same change there; `tests/toc.rs` compares them with random dictionaries, and every build checks its own nodes.
+- In a merge, nodes follow entries, not words.
 
 ### Pages
 

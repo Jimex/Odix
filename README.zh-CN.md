@@ -73,9 +73,9 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | 命令 | 作用 |
 |---|---|
 | `odix-cli convert <x.mdx> [-o folder]` | MDX（及其 MDD 文件，或其 `x.res.zip` 文件）→ `x.odix` + `x.res.zip`，未给出 `-o` 时放在 MDX 旁边，然后对照 MDX 做完整检查。选项：块大小、zstd 训练字典大小和压缩级别、`--no-fts`、`--expand-compact`、`--casefold`（默认跟随 MDX 的 KeyCaseSensitive）、`--strip-chars`（键中要忽略的字符；默认不忽略任何字符，见[键](#键)）、`--link-anchors keep` 或 `ignore`（默认 keep，见[重定向](#键)）、`--no-redirect-hints`、`--no-templates`、`--no-resources`、`--no-verify`、`--json report.json`，以及覆盖 `.odix` 的 `--force`。 `--user-data <文件夹>`（或 MDX 旁边的 `x.user` 文件夹）会把该文件夹中的每个文件存入 [`USER` 段](docs/spec.zh-CN.md#作者数据user)，即作者自己的数据。 |
-| `odix-cli build <source.txt…> [-o x.odix]` | MDict 源文本（MdxBuilder 读取的格式）→ `.odix`，然后像 `convert` 一样对照源文本检查。设置依次来自 `--like x.odix`、`--meta x.meta.json`，或存在时的 `<source>.meta.json`（其中的 `custom` 对象可放任意 JSON，会原样写入 META，见 [META `custom`](docs/spec.zh-CN.md#构建器输出)），再由以下选项覆盖：`--title`、`--description` 或 `--description-file`、`--stylesheet`（MDict 紧凑 HTML 样式表）、`--format html, text, markdown or json`、`--languages`、`--author`、`--licence`、`convert` 的键选项和 `--link-anchors`、`--templates <文件夹>`（页面和词条模板，见[模板](#模板)），以及生成 `<名称>.res.zip` 的 `--resources <sources…>`（来源写法同 `odix-cli res pack`）。 作者数据依次来自 `--user-data <文件夹>`、`<source>.user` 文件夹或 `--like` 指定的文件。 |
-| `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict 源文本：先是所有词条，然后把每个变体键或重定向键写成 `@@@LINK=` 词条（连同锚点），UTF-8 编码，CRLF 换行。`res://` 链接还原为 MDict 使用的相对链接和 `sound://` 链接，共用的样式表和脚本链接也放回每个词条开头（用 `--keep-links`、`--no-page-head` 可保持原样）。同时在旁边写出 `x.meta.json`（`build` 读取的设置），紧凑 HTML 词典还会写出 `x.stylesheet.txt`，并打印可重新生成该词典的 `build` 命令。用给出的模板构建的词典会写成不含模板的词条，外加 `x.templates` 文件夹。 作者数据写入 `x.user` 文件夹，每个条目一个文件。 |
-| `odix-cli merge <x.odix> <patch…> [-o out.odix]` | 应用修改并原地重建文件，旧文件保留为 `x.odix.bak`（`--no-backup` 则不保留）。UUID、设置、给出的模板、`created` 日期、`source` 说明和资源 ZIP 保持不变；META 会加上 `modified` 日期，并在 `source.merges` 中记录这次合并。补丁按顺序应用（见下文）。`--dry-run` 只报告不写入，`--strict` 在有修改找不到目标或冲突时什么也不写，`--force` 会应用有冲突的修改（例如 `base_hash` 已不匹配的），`--resources-add <sources…>` 向资源 ZIP 添加文件。结果检查不通过时，不替换任何文件。 作者数据保持不变。 |
+| `odix-cli build <source.txt…> [-o x.odix]` | MDict 源文本（MdxBuilder 读取的格式）→ `.odix`，然后像 `convert` 一样对照源文本检查。设置依次来自 `--like x.odix`、`--meta x.meta.json`，或存在时的 `<source>.meta.json`（其中的 `custom` 对象可放任意 JSON，会原样写入 META，见 [META `custom`](docs/spec.zh-CN.md#构建器输出)），再由以下选项覆盖：`--title`、`--description` 或 `--description-file`、`--stylesheet`（MDict 紧凑 HTML 样式表）、`--format html, text, markdown or json`、`--languages`、`--author`、`--licence`、`convert` 的键选项和 `--link-anchors`、`--templates <文件夹>`（页面和词条模板，见[模板](#模板)），以及生成 `<名称>.res.zip` 的 `--resources <sources…>`（来源写法同 `odix-cli res pack`）。 作者数据依次来自 `--user-data <文件夹>`、`<source>.user` 文件夹或 `--like` 指定的文件；[目录树](#目录树)依次来自 `--toc x.toc.json`、`<source>.toc.json` 或 `--like` 指定的文件（`--no-toc` 表示不要）。 |
+| `odix-cli export <x.odix> [-o x.txt]` | ODIX → MDict 源文本：先是所有词条，然后把每个变体键或重定向键写成 `@@@LINK=` 词条（连同锚点），UTF-8 编码，CRLF 换行。`res://` 链接还原为 MDict 使用的相对链接和 `sound://` 链接，共用的样式表和脚本链接也放回每个词条开头（用 `--keep-links`、`--no-page-head` 可保持原样）。同时在旁边写出 `x.meta.json`（`build` 读取的设置），紧凑 HTML 词典还会写出 `x.stylesheet.txt`，并打印可重新生成该词典的 `build` 命令。用给出的模板构建的词典会写成不含模板的词条，外加 `x.templates` 文件夹。 作者数据写入 `x.user` 文件夹，每个条目一个文件；目录树写入 `x.toc.json`。 |
+| `odix-cli merge <x.odix> <patch…> [-o out.odix]` | 应用修改并原地重建文件，旧文件保留为 `x.odix.bak`（`--no-backup` 则不保留）。UUID、设置、给出的模板、`created` 日期、`source` 说明和资源 ZIP 保持不变；META 会加上 `modified` 日期，并在 `source.merges` 中记录这次合并。补丁按顺序应用（见下文）。`--dry-run` 只报告不写入，`--strict` 在有修改找不到目标或冲突时什么也不写，`--force` 会应用有冲突的修改（例如 `base_hash` 已不匹配的），`--resources-add <sources…>` 向资源 ZIP 添加文件。结果检查不通过时，不替换任何文件。 作者数据保持不变。目录树的节点跟随各自的词条；词条被删除的节点变成标题节点，并在报告中列出。 |
 | `odix-cli lookup <x.odix> <word> [--brief] [--html] [--json] [--prefix n] [--page]` | 按词典的键规则查词，并按查询顺序以文本形式打印查到的每个词条：保留段落、换行和列表项，去掉标签。每个词条的标题行给出词条编号和 JSON Lines 修改可携带的 `base_hash`。查不到时会列出单词列表中最接近的词。`--brief` 只列出词条而不打印内容，`--html` 打印存储的 HTML，`--json` 输出编号、词头、`base_hash` 和文本。`--prefix n` 则改为列出单词列表的前 n 行，与应用中显示的一样；`--page` 则改为打印整个页面，即套上模板的词条。 |
 | `odix-cli res pack <sources…> (-o x.zip or --for x.odix)` | 把 MDD 文件（含其 `.1.mdd`、`.2.mdd` 分卷）、MDX 的资源（其 MDD 文件及旁边零散的 css、js、字体和图片文件）、ZIP 和文件夹打包成一个资源 ZIP。多个来源中有同名文件时，以先出现的为准。`--for` 在 ODIX 文件旁边写出带 `ODIX-UUID=` 注释的 `<名称>.res.zip`；`--uuid` 可手动设置该注释。没有 `--force` 时不覆盖已有文件。 |
 | `odix-cli res list <x.mdd, x.zip or folder> [--json]` | 列出文件及其大小。 |
@@ -88,10 +88,10 @@ python bench/readmdict_baseline.py path/to/example.mdx out/bench/queries.json ou
 | `odix-cli project check <x.odixproj>` | 报告无法到达词条或循环的重定向、已链接但缺少的媒体文件、无法使用的共享库、任何查询都查不到的词头，以及 JSON 词典中有错误的词条和视图、不符合 `views/schema.json`（JSON Schema）的词条。指向没有词条的词的链接，以及指向词条中不存在的位置的重定向，也会提及。 |
 | `odix-cli project info <x.odixproj> [--json]` | 项目的设置、词条数量、来源，以及共享库和最新构建的路径。 |
 | `odix-cli solution build <x.odixsln> [--profile 名称]` | 依次构建解决方案中的项目，每个项目的构建方式与 `project build` 相同。只要有项目未能构建，命令就会失败。 |
-| `odix-cli info <x.odix> [--json]` | 文件头、META、模板、视图、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 还会列出作者数据条目。 |
+| `odix-cli info <x.odix> [--json]` | 文件头、META、模板、视图、各节，以及资源 ZIP（是否存在、UUID 是否匹配）。 还会列出作者数据条目和目录树。 |
 | `odix-cli user list <x.odix> [--json]` | 列出作者数据条目（`USER` 段中作者自己的数据）：大小、存储大小和名称。 |
 | `odix-cli user get <x.odix> <name> [-o file]` | 把一个作者数据条目写入文件，或输出到标准输出。 |
-| `odix-cli verify <x.odix> [--quick] [--no-resource-read] [--against x.mdx]` | 检查各节的校验和，解码每个词条，确认每个词头和变体键都能查到，读取资源 ZIP 并检查其 UUID。`--against` 还会查询 MDX 的每个键。 读取每个作者数据条目并核对其校验和。 |
+| `odix-cli verify <x.odix> [--quick] [--no-resource-read] [--against x.mdx]` | 检查各节的校验和，解码每个词条，确认每个词头和变体键都能查到，读取资源 ZIP 并检查其 UUID。`--against` 还会查询 MDX 的每个键。 读取每个作者数据条目并核对其校验和，并检查目录树。 |
 | `odix-cli bench --mdx x.mdx --odix x.odix --out folder` | 把 ODIX 与优化过的 MDX 读取器对比：打开、查询、前缀、模糊和全文搜索。 |
 
 ### 键
@@ -189,6 +189,22 @@ ran
 ```
 
 `build` 会渲染每个词条。如果有词条出错，它会列出前 20 个，并且不写出任何文件。`export` 会写出词条、设置和视图，`build` 可以用它们生成同一部词典。`merge` 也接受 JSON 形式的修改，见[下文](#odix-cli-merge-的补丁)。[词典项目](#词典项目)也可以包含 JSON 词条，视图放在项目的 `views` 文件夹中。早于此功能的 `odix-cli` 和应用会拒绝打开这样的文件。
+
+### 目录树
+
+词典可以有一棵或多棵供浏览的树，例如“目录”或“专题”，存放在 [`TOCS` 段](docs/spec.zh-CN.md#目录)中。`build` 从 JSON 文件读取它们：源文件旁的 `<源文件名>.toc.json`，或用 `--toc` 给出的文件：
+
+```json
+{"title": "目录", "children": [
+  {"title": "使用说明", "entry": "guide"},
+  {"title": "语法", "expanded": true, "children": [
+    {"title": "不规则动词", "entry": "verbs", "anchor": "irregular"},
+    {"entry": "bank", "index": 1}
+  ]}
+]}
+```
+
+`entry` 按词典的[键规则](#键)查找，也可以是重定向；词头相同的词条用 `index` 区分，从 0 开始。没有 `entry` 的节点是标题节点，没有 `title` 的节点显示词头。报告会列出词条或位置不存在的节点。全部字段以及含多棵树的文件见 [docs/toc-input.md](docs/toc-input.md)。`convert` 和词典项目目前还不读取这种文件，应用也还不显示目录树。
 
 ### 词典项目
 

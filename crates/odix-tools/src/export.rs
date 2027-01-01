@@ -13,6 +13,7 @@ use odix_core::{CaseFold, Odix};
 
 use crate::links;
 use crate::source_text::END;
+use crate::toc::Toc;
 
 /// What `odix-cli build` needs besides the entries: written by `odix-cli export` as `<name>.meta.json`,
 /// or taken from an existing ODIX file with `--like`.
@@ -145,6 +146,8 @@ pub struct ExportReport {
     pub user_dir: Option<(PathBuf, usize, u64)>,
     /// For entries in JSON: the `<name>.views` folder written, and its files.
     pub views_dir: Option<(PathBuf, Vec<String>)>,
+    /// For a dictionary with contents trees: the `<name>.toc.json` written, and how many trees.
+    pub toc: Option<(PathBuf, usize)>,
     pub bytes: u64,
 }
 
@@ -152,7 +155,8 @@ pub struct ExportReport {
 /// as an `@@@LINK=` entry, `<out stem>.meta.json`, and for compact HTML `<out stem>.stylesheet.txt`.
 /// A dictionary built from given templates keeps them apart: its entries are written as stored
 /// and the templates go to `<out stem>.templates/`, where `odix-cli build` finds them. The
-/// author's own data (USER) goes to `<out stem>.user/`, one file for each item.
+/// author's own data (USER) goes to `<out stem>.user/`, one file for each item, and the contents
+/// trees to `<out stem>.toc.json`.
 pub fn export_text(odix: &Odix, out: &Path, opts: &ExportOptions) -> Result<ExportReport> {
     let mut rep = ExportReport { text_path: out.to_path_buf(), ..Default::default() };
     if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -243,6 +247,11 @@ pub fn export_text(odix: &Odix, out: &Path, opts: &ExportOptions) -> Result<Expo
         let dir = sidecar(out, "views");
         let files = crate::views::write_dir(&dir, &v)?;
         rep.views_dir = Some((dir, files));
+    }
+    if let Some(t) = Toc::from_odix(odix)? {
+        let p = sidecar(out, "toc.json");
+        std::fs::write(&p, t.to_json()?)?;
+        rep.toc = Some((p, t.trees.len()));
     }
     Ok(rep)
 }

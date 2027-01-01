@@ -157,6 +157,20 @@ pub fn print_anchors(r: &Report) {
     list("not used, because the same key leads to another place in the entry:", &r.anchors_conflicting);
 }
 
+/// What is wrong in the contents trees.
+pub fn print_toc(r: &Report) {
+    for (what, of) in r.toc.iter().flat_map(|t| t.remarks()) {
+        println!("  contents            {} {what}:", of.len());
+        of.iter().take(20).for_each(|x| println!("    {x}"));
+    }
+}
+
+/// "2 contents trees, 30 nodes"
+pub fn count_trees(trees: usize, nodes: usize) -> String {
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    format!("{trees} contents tree{}, {nodes} node{}", s(trees), s(nodes))
+}
+
 /// The conversion report, and with --json the same as JSON.
 pub fn print_report(title: &str, source: &Path, r: &Report, total: f64, a: &Flags, from_mdx: bool) -> Result<()> {
     println!("{title}");
@@ -187,6 +201,9 @@ pub fn print_report(title: &str, source: &Path, r: &Report, total: f64, a: &Flag
     println!("  content             {:?}, {} compact styles", r.content, r.styles);
     if let Some((n, size)) = r.user_data {
         println!("  user data           {n} items, {}", mb(size));
+    }
+    if let Some(t) = &r.toc {
+        println!("  contents            {}", count_trees(t.trees, t.nodes));
     }
     if let Some(t) = &r.templates_given {
         println!("  templates           given: {}", odix_tools::templates::describe(t));
@@ -233,6 +250,7 @@ pub fn print_report(title: &str, source: &Path, r: &Report, total: f64, a: &Flag
         println!("  dangling redirect: {d}");
     }
     print_anchors(r);
+    print_toc(r);
     if !r.redirect_hints.is_empty() || r.redirect_hints_ambiguous > 0 {
         println!(
             "  redirect hints      {} dangling redirects would match one entry with MDict's punctuation ignored, {} several (not applied)",
@@ -274,7 +292,8 @@ pub fn print_report(title: &str, source: &Path, r: &Report, total: f64, a: &Flag
             "sort_check": { "available": r.sort.available, "mode": r.sort.mode, "pairs": r.sort.pairs, "out_of_order": r.sort.out_of_order, "examples": r.sort.examples },
             "verify": r.verify.as_ref().map(|v| serde_json::json!({
                 "checked": v.checked, "lookup_failures": v.lookup_failures, "body_mismatches": v.body_mismatches,
-                "headword_mismatches": v.headword_mismatches, "redirects": v.redirects_checked, "redirect_failures": v.redirect_failures })),
+                "headword_mismatches": v.headword_mismatches, "redirects": v.redirects_checked, "redirect_failures": v.redirect_failures, "toc_failures": v.toc_failures })),
+            "toc": r.toc,
             "timings": r.timings, "total_seconds": total,
             "settings": { "block_kb": a.block_kb, "dict_kb": a.dict_kb, "level": a.level, "fts": !a.no_fts, "expand_compact": a.expand_compact },
         });

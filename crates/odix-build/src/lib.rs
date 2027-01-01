@@ -18,6 +18,7 @@ use odix_core::view::{Limits, Views};
 use odix_core::{fts, text, varint};
 
 pub mod job;
+pub mod toc;
 
 use job::{Job, Meter, NoJob, Phase};
 
@@ -114,6 +115,8 @@ pub struct BuildInput {
     pub resources: bool,
     /// The USER section, as `odix_core::user::encode` makes it (the author's own data).
     pub user_data: Option<Vec<u8>>,
+    /// The contents trees (TOCS).
+    pub toc: Vec<toc::Node>,
     /// The views of entries in JSON, which must have them. The entries must be in their normal form.
     pub views: Option<Views>,
 }
@@ -558,6 +561,10 @@ pub fn build_with(mut input: BuildInput, settings: &Settings, out_path: &Path, j
         sections.push((sec::FTSP, 0, ftsp.into()));
         sections.push((sec::FTSN, 0, ftsn.into()));
         flags |= format::FLAG_FTS;
+    }
+    if !input.toc.is_empty() {
+        // Not critical: a reader that doesn't know it has no contents to show.
+        sections.push((sec::TOCS, 0, toc::encode(&input.toc, &entry_id_of)?.into()));
     }
     if let Some(u) = input.user_data.take() {
         sections.push((sec::USER, 0, u.into()));

@@ -10,6 +10,7 @@ pub mod resources;
 pub mod sortcheck;
 pub mod source_text;
 pub mod templates;
+pub mod toc;
 pub mod user_data;
 pub mod views;
 

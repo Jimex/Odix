@@ -14,6 +14,7 @@ use crate::format::{self, sec, ContentType, Header, Meta, SectionEntry, SectionT
 use crate::lev;
 use crate::page::{HostPage, PageContent, PageEntry};
 use crate::render::{Renderer, Templates};
+use crate::toc::Toc;
 use crate::user::{self, UserItem};
 use crate::varint;
 use crate::views;
@@ -72,6 +73,7 @@ pub struct Odix {
     zdic: Option<Range>,
     tmpl: Option<Range>,
     view: Option<Range>,
+    tocs: Option<Range>,
     user: Option<Range>,
     pub(crate) ftsi: Option<Map<Bytes>>,
     pub(crate) ftsp: Range,
@@ -250,6 +252,7 @@ impl Odix {
             zdic: find(sec::ZDIC),
             tmpl: find(sec::TMPL),
             view: find(sec::VIEW),
+            tocs: find(sec::TOCS),
             user: find(sec::USER),
             ftsp: find(sec::FTSP).unwrap_or((0, 0)),
             ftsn: find(sec::FTSN).unwrap_or((0, 0)),
@@ -841,6 +844,13 @@ impl Odix {
     }
 
     // ----- templates and pages ---------------------------------------------
+
+    // ----- contents trees (TOCS) -------------------------------------------
+
+    /// The contents trees, when the file has any. Reads only the section's header.
+    pub fn toc(&self) -> Result<Option<Toc<'_>>> {
+        self.tocs.map(|r| Toc::parse(self.slice(r))).transpose()
+    }
 
     // ----- the author's own data (USER) ------------------------------------
 

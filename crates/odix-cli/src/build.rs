@@ -9,6 +9,7 @@ use odix_core::Odix;
 use odix_tools::convert::{convert_source, ResourcePlan};
 use odix_tools::export::{sidecar, SourceMeta};
 use odix_tools::source_text::TextSource;
+use odix_tools::toc::Toc;
 
 use crate::convert::{casefold, print_report, Flags};
 
@@ -63,6 +64,13 @@ pub struct Args {
     /// For entries in JSON: a folder with their views, entry.html and those it includes. Default: the <first source name>.views folder when it exists, then those of --like.
     #[arg(long, value_name = "FOLDER", conflicts_with = "stylesheet")]
     views: Option<PathBuf>,
+    /// Contents trees (TOCS) from a JSON file; docs/toc-input.md has the format. Default: <first
+    /// source name>.toc.json when it exists, then the trees of --like.
+    #[arg(long, value_name = "JSON")]
+    toc: Option<PathBuf>,
+    /// Write no contents trees.
+    #[arg(long, conflicts_with = "toc")]
+    no_toc: bool,
     /// Resource sources for <name>.res.zip: MDD, MDX, ZIP files or folders (see `odix-cli res pack`).
     #[arg(long, num_args = 1.., value_name = "SOURCE")]
     resources: Vec<PathBuf>,
@@ -85,10 +93,14 @@ pub fn run(a: Args) -> Result<()> {
     let mut like_templates = None;
     let mut like_user = None;
     let mut like_views = None;
+    let mut like_toc = None;
     let base: Option<SourceMeta> = if let Some(o) = &a.like {
         let odix = Odix::open(o).with_context(|| format!("opening {}", o.display()))?;
         like_user = odix.user_section().map(|s| s.to_vec());
         like_views = odix.views()?;
+        if !a.no_toc {
+            like_toc = Toc::from_odix(&odix)?;
+        }
         if odix_tools::templates::is_given(&odix) {
             like_templates = Some(odix_tools::templates::map(odix.templates()?, |x| odix_tools::links::unrewrite(x).into_owned()));
         }
@@ -197,6 +209,19 @@ pub fn run(a: Args) -> Result<()> {
         like_user
     };
 
+    // Contents trees: --toc, <source>.toc.json, then --like's.
+    let auto_toc = sidecar(first, "toc.json");
+    o.toc = if a.no_toc {
+        None
+    } else if let Some(f) = &a.toc {
+        Some(Toc::read(f)?)
+    } else if auto_toc.is_file() {
+        println!("Contents trees from {}", auto_toc.display());
+        Some(Toc::read(&auto_toc)?)
+    } else {
+        like_toc
+    };
+
     // Entries in JSON: --views, <source>.views, then --like's.
     if meta.content == ContentType::Json {
         let views = if let Some(d) = &a.views {
@@ -231,7 +256,7 @@ pub fn run(a: Args) -> Result<()> {
     let label = a.sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
     print_report(&format!("Built {} from {label}", out.display()), Path::new(first), &r, total, &a.flags, false)?;
     if let Some(v) = &r.verify {
-        if v.lookup_failures + v.body_mismatches + v.redirect_failures > 0 {
+        if v.lookup_failures + v.body_mismatches + v.redirect_failures + v.toc_failures > 0 {
             anyhow::bail!("the check against the source found problems (see above)");
         }
     }

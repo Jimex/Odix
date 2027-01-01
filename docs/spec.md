@@ -505,11 +505,11 @@ Front matter, usage guides and appendices are entries without headwords, called 
 All parts are uncompressed and fixed-width, so no part needs parsing before use.
 
 1. **Header, 24 bytes:** `u32` tree count, node count, slug count, entry-link count and string pool size, then 4 reserved bytes.
-2. **Tree table, 8 bytes per tree:** `u32` root node index, `u32` name (string pool offset).
+2. **Tree table, 8 bytes per tree:** `u32` root node index, `u32` name (string pool offset). The root node stands for the tree itself: it has depth 0, no target and no anchor, and its title is the name, at the same offset. An empty name means that the author gave none.
 3. **Node table, 32 bytes per node,** in depth-first order. A node's whole subtree is the run of nodes after it with greater depth.
 4. **Slug index:** pairs of `u32` slug offset and `u32` node index, sorted by slug bytes, for `toc://` links.
-5. **Entry-link index:** pairs of `u32` entry id and `u32` node index, sorted by entry id, for breadcrumbs.
-6. **String pool:** UTF-8 strings, each preceded by its length as a varint.
+5. **Entry-link index:** pairs of `u32` entry id and `u32` node index, sorted by both, for breadcrumbs.
+6. **String pool:** UTF-8 strings, each preceded by its length as a varint. Each string is there once, in the order in which the nodes first use them: title, anchor, slug.
 
 Node record:
 
@@ -522,13 +522,14 @@ Node record:
 | 16 | 4 | Title | String pool offset |
 | 20 | 4 | Anchor | String pool offset of an id inside the target entry; `0xFFFFFFFF` if none |
 | 24 | 4 | Slug | String pool offset; `0xFFFFFFFF` if none |
-| 28 | 2 | Depth | 0 for a root |
-| 30 | 2 | Flags | Bit 0: collapsed by default |
+| 28 | 2 | Depth | 0 for a root, at most 32 |
+| 30 | 2 | Flags | Bit 0: expanded at the start; without it, collapsed. The other bits are 0. |
 
 A tree of 100,000 nodes takes 3.2 MB of node records plus its strings, and opening it reads nothing until the reader shows it.
 
 ### Reader operations
 
+- **Show a tree:** its name, then the children of its root. The root itself isn't shown as a node.
 - **Show children:** follow first child, then next sibling.
 - **Breadcrumbs for the current entry:** binary-search the entry-link index, then follow parent links up to the root.
 - **Open a node:** load its target entry and scroll to its anchor. An HTML anchor is an element `id`; a Markdown anchor is a heading id written `{#id}`.
@@ -540,8 +541,9 @@ A tree of 100,000 nodes takes 3.2 MB of node records plus its strings, and openi
 
 ### Building
 
-- MDX has no table of contents, so the converter makes none by default. It can optionally generate an A–Z tree, one node per initial letter pointing at the first entry under it.
-- New dictionaries supply their trees in the builder's input. The builder's input format is outside this spec.
+- Authors give their trees to the reference builder in a JSON file, [`<name>.toc.json`](toc-input.md), which names entries by words.
+- MDX has no table of contents, so a converter makes none of its own. It may take over a contents file that comes with the source.
+- A tool that rebuilds a file keeps its trees on their entries, whose ids change. A node whose entry is gone becomes a heading.
 
 ## Full-text index
 

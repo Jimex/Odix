@@ -9,6 +9,7 @@ use odix_core::{Odix, Templates};
 use odix_tools::convert::{convert_source, convert_source_with, Options, Record, ResourcePlan, Source};
 use odix_tools::job::{Cancelled, Job, NoJob, Phase, Progress};
 use odix_tools::merge::{merge, merge_with, MergeOptions};
+use odix_tools::toc::Toc;
 
 /// Records held in memory.
 struct Records(Vec<(String, Record)>, BTreeMap<String, String>);
@@ -249,6 +250,23 @@ fn a_cancelled_merge_changes_nothing() {
     let mut o = MergeOptions::default();
     o.convert.settings.level = 1;
     cancel_everywhere(dir.path(), |job| merge_with(&r.odix_path, std::slice::from_ref(&p), &o, &mut |w| panic!("{w}"), job).map(|_| ()));
+}
+
+/// Contents trees are resolved and checked in between, which can be cancelled at each node.
+#[test]
+fn a_cancelled_job_with_contents_trees_changes_nothing() {
+    let dir = tempdir::Dir::new();
+    let toc = Toc::parse(r#"{"children":[{"entry":"bank","index":1},{"title":"x","children":[{"entry":"banks","anchor":"none"},{"entry":"gone"}]}]}"#).unwrap();
+    let with = Options { toc: Some(toc), ..options() };
+    let run = |o: &Options, job: &dyn Job| convert_source_with(&banks(), "x", &ResourcePlan::Sources(vec![]), dir.path(), o, job);
+    let r = run(&options(), &NoJob).unwrap();
+    cancel_everywhere(dir.path(), |job| run(&with, job).map(|_| ()));
+    let p = dir.path().join("p.jsonl");
+    std::fs::write(&p, r#"{"op":"delete","headword":"bank","index":1}"#).unwrap();
+    let mut o = MergeOptions::default();
+    o.convert.settings.level = 1;
+    cancel_everywhere(dir.path(), |job| merge_with(&r.odix_path, std::slice::from_ref(&p), &o, &mut |w| panic!("{w}"), job).map(|_| ()));
+    assert_eq!(Odix::open(&r.odix_path).unwrap().toc().unwrap().unwrap().node_count(), 5);
 }
 
 /// So does one into entries in JSON, with changes that are conflicts beside the others.

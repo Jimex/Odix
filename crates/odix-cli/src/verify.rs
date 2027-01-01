@@ -65,6 +65,15 @@ pub fn run(a: Args) -> Result<()> {
         Err(e) => p.add(format!("views: {e}")),
     }
 
+    match odix.toc() {
+        Ok(Some(t)) => match t.check(odix.entry_count()) {
+            Ok(()) => println!("  {} OK", crate::convert::count_trees(t.tree_count() as usize, (t.node_count() - t.tree_count()) as usize)),
+            Err(e) => p.add(format!("contents trees: {e}")),
+        },
+        Ok(None) => {}
+        Err(e) => p.add(format!("contents trees: {e}")),
+    }
+
     if !a.quick {
         let n = odix.entry_count();
         let pages = odix.meta.page_count.min(n);

@@ -21,6 +21,7 @@ use crate::anchors::{self, Anchors};
 use crate::links;
 use crate::resources::{self, ResReport};
 use crate::sortcheck::{self, SortCheck};
+use crate::toc::{self, Toc, TocReport};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -64,6 +65,8 @@ pub struct Options {
     pub custom: serde_json::Map<String, serde_json::Value>,
     /// The USER section to write (the author's own data), as `odix_core::user::encode` makes it.
     pub user_data: Option<Vec<u8>>,
+    /// The contents trees.
+    pub toc: Option<Toc>,
     /// The entries are JSON: META `json`, and their views. Whatever the source's header says.
     pub json: Option<(JsonMeta, Views)>,
 }
@@ -92,6 +95,7 @@ impl Default for Options {
             source_note: None,
             custom: serde_json::Map::new(),
             user_data: None,
+            toc: None,
             json: None,
         }
     }
@@ -105,6 +109,8 @@ pub struct Verify {
     pub headword_mismatches: usize,
     pub redirects_checked: usize,
     pub redirect_failures: usize,
+    /// Nodes of the contents trees that don't lead where a lookup of their word does.
+    pub toc_failures: usize,
     pub examples: Vec<String>,
 }
 
@@ -145,6 +151,8 @@ pub struct Report {
     pub templates_given: Option<Templates>,
     /// The USER items written: how many, and their total size.
     pub user_data: Option<(usize, u64)>,
+    /// What became of the contents trees, when there were any.
+    pub toc: Option<TocReport>,
     pub entry_header_len: usize,
     /// Entries whose leading head tags moved to the page head.
     pub head_moved: usize,
@@ -1146,6 +1154,8 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
             extra_keys.push(InputKey { key: src.key(*i).to_owned(), entry: input_index[*t], anchor: anchor.map(str::to_owned) });
         }
     }
+    let records = toc::Records { key: &|i| src.key(i), count: n_keys, redirects: &resolved, anchors: &anchors, norm: &norm, input_index: &input_index };
+    let mut contents = opts.toc.as_ref().map(|t| toc::resolve(t, &records, job)).transpose()?;
     rep.anchors = places.iter().map(|p| p.0).collect::<HashSet<_>>().len();
     rep.redirect_keys = extra_keys.len();
     rep.entries = entries.len();
@@ -1193,6 +1203,7 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
             uuid: *uuid.as_bytes(),
             resources: with_res,
             user_data: opts.user_data.clone(),
+            toc: contents.as_mut().map(|c| std::mem::take(&mut c.trees)).unwrap_or_default(),
             views: opts.json.as_ref().map(|j| j.1.clone()),
         },
         &opts.settings,
@@ -1304,9 +1315,19 @@ pub fn convert_source_with(src: &dyn Source, stem: &str, res: &ResourcePlan, out
                 rep.anchors_missing.push(name(&p.0));
             }
         }
+        if let Some(c) = &mut contents {
+            for x in c.check(&odix, &build.entry_id_of, job)? {
+                v.toc_failures += 1;
+                if v.examples.len() < 20 {
+                    v.examples.push(x);
+                }
+            }
+        }
         rep.verify = Some(v);
         lap(&mut rep, &mut t, "verify");
     }
+
+    rep.toc = contents.map(|c| c.report);
 
     // 6. Move the new files into place; from here on the job can't be cancelled.
     job::check(job)?;

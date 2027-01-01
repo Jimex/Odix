@@ -41,6 +41,7 @@ use odix_core::{ContentType, Odix};
 use crate::convert::{convert_source_with, Link, Options, Record, Report, ResourcePlan, Source};
 use crate::export::SourceMeta;
 use crate::source_text::TextSource;
+use crate::toc::Toc;
 
 /// The hash a change's `base_hash` is checked against: [`Odix::entry_hash`].
 pub fn entry_hash(odix: &Odix, id: u32) -> Result<String> {
@@ -274,6 +275,8 @@ pub struct Model<'a> {
     by_norm: HashMap<String, Vec<usize>>,
     /// Record → the links that lead to it alone ([`Rec::only`]).
     only_links: HashMap<usize, Vec<usize>>,
+    /// Entry → the one that took its place, for the contents trees.
+    instead: HashMap<usize, usize>,
     /// Apply changes that are conflicts too.
     pub force: bool,
     pub report: MergeReport,
@@ -287,6 +290,7 @@ impl<'a> Model<'a> {
             by_key: HashMap::new(),
             by_norm: HashMap::new(),
             only_links: HashMap::new(),
+            instead: HashMap::new(),
             force: false,
             report: MergeReport { entries_before: odix.entry_count(), ..Default::default() },
         };
@@ -639,6 +643,7 @@ impl<'a> Model<'a> {
                 self.report.deleted += old_entries.len();
                 self.report.redirects_removed += old_links.len();
             } else {
+                let first_new = self.recs.len();
                 for &i in recs {
                     let body = src.body(i);
                     match body.trim_start().strip_prefix("@@@LINK=") {
@@ -649,7 +654,11 @@ impl<'a> Model<'a> {
                         None => self.push(k.to_owned(), Body::Text(stored.remove(&i).unwrap_or_else(|| body.to_owned()))),
                     }
                 }
-                let new_entries = recs.iter().filter(|&&i| !is_link_text(src.body(i))).count();
+                let fresh: Vec<usize> = (first_new..self.recs.len()).filter(|&i| !self.recs[i].body.is_link()).collect();
+                let new_entries = fresh.len();
+                if let Some(&first) = fresh.first() {
+                    self.instead.extend(old_entries.iter().enumerate().map(|(n, &i)| (i, fresh.get(n).copied().unwrap_or(first))));
+                }
                 let replaced = new_entries.min(old_entries.len());
                 self.report.replaced += replaced;
                 self.report.added += new_entries - replaced;
@@ -687,12 +696,20 @@ impl<'a> Model<'a> {
         for (n, (i, _)) in self.recs.iter().enumerate().filter(|(_, r)| r.live).enumerate() {
             number[i] = Some(n);
         }
+        // The nodes of the contents trees follow the entries, whose ids are the numbers of their records.
+        let toc = Toc::by_record(self.odix, &|id| {
+            let mut i = id as usize;
+            while let Some(&n) = self.instead.get(&i) {
+                i = n;
+            }
+            number[i]
+        })?;
         let mut recs: Vec<Rec> = self.recs.into_iter().filter(|r| r.live).collect();
         for r in &mut recs {
             r.only = r.only.and_then(|i| number[i]);
         }
         report.entries_after = recs.iter().filter(|r| !r.body.is_link()).count();
-        Ok((MergeSource { odix: self.odix, recs, header: meta.to_header(), given, tm, content: self.odix.meta.content, name: "merge".into() }, report))
+        Ok((MergeSource { odix: self.odix, recs, header: meta.to_header(), given, tm, content: self.odix.meta.content, name: "merge".into(), toc }, report))
     }
 }
 
@@ -706,6 +723,7 @@ pub struct MergeSource<'a> {
     tm: Templates,
     content: ContentType,
     name: String,
+    toc: Option<Toc>,
 }
 
 impl Source for MergeSource<'_> {
@@ -853,7 +871,7 @@ pub fn merge_with(base: &Path, patches: &[PathBuf], opts: &MergeOptions, warn: &
         if opts.strict && (!model.report.not_found.is_empty() || !model.report.conflicts.is_empty()) {
             bail!("{} changes not found and {} conflicts; nothing written (--strict)", model.report.not_found.len(), model.report.conflicts.len());
         }
-        let (src, mut report) = model.into_source()?;
+        let (mut src, mut report) = model.into_source()?;
         if opts.dry_run {
             report.seconds = start.elapsed().as_secs_f64();
             return Ok(report);
@@ -877,6 +895,7 @@ pub fn merge_with(base: &Path, patches: &[PathBuf], opts: &MergeOptions, warn: &
         o.custom = meta.custom;
         o.json = odix.meta.json.clone().zip(odix.views()?);
         o.user_data = odix.user_section().map(|s| s.to_vec());
+        o.toc = src.toc.take();
         o.uuid = Some(odix.header.uuid);
         // Where the dictionary came from and when it was made stay; the merge is dated and
         // noted in source.merges (the last MAX_MERGES).
@@ -932,9 +951,9 @@ pub fn merge_with(base: &Path, patches: &[PathBuf], opts: &MergeOptions, warn: &
             }
         };
         if let Some(v) = &r.verify {
-            if v.lookup_failures + v.body_mismatches + v.redirect_failures > 0 {
+            if v.lookup_failures + v.body_mismatches + v.redirect_failures + v.toc_failures > 0 {
                 let _ = std::fs::remove_dir_all(&work);
-                bail!("the merged file failed its check ({} lookup failures, {} body mismatches, {} redirect failures); nothing replaced: {:?}", v.lookup_failures, v.body_mismatches, v.redirect_failures, v.examples);
+                bail!("the merged file failed its check ({} lookup failures, {} body mismatches, {} redirect failures, {} contents failures); nothing replaced: {:?}", v.lookup_failures, v.body_mismatches, v.redirect_failures, v.toc_failures, v.examples);
             }
         }
         report.build = Some(r);
